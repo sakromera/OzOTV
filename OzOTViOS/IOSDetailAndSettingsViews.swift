@@ -320,9 +320,12 @@ struct IOSSeriesDetailView: View {
     let store: IPTVStore
     let userStore: UserLibraryStore
     let credentials: ProviderCredentials
+    let appSettings: AppSettings
     let onPlayEpisode: (StreamItem, String, [StreamItem], Double?) -> Void
+    let onRequirePIN: (@escaping () -> Void) -> Void
 
     @State private var details: SeriesDetails?
+    @State private var mediaInfo: MediaInfoDetails?
     @State private var selectedSeason: String = ""
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -333,30 +336,50 @@ struct IOSSeriesDetailView: View {
     private var savedEntry: WatchHistoryEntry? { userStore.historyEntry(for: series.id, in: .series) }
     private var seasons: [String] { details?.seasons ?? [] }
     private var episodesInSeason: [StreamItem] { details?.episodes[selectedSeason] ?? [] }
+    private var isRestricted: Bool {
+        guard appSettings.hasParentalPIN else { return false }
+        return ParentalRatingGuard.isRestricted(ageRating: mediaInfo?.parentsGuide?.ageRating, maxAllowed: appSettings.maxMovieRating)
+    }
+
+    private func attemptPlay(_ episode: StreamItem, season: String, queue: [StreamItem], override: Double?) {
+        if isRestricted {
+            onRequirePIN { onPlayEpisode(episode, season, queue, override) }
+        } else {
+            onPlayEpisode(episode, season, queue, override)
+        }
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 ZStack(alignment: .bottomLeading) {
                     IOSArtworkImage(
-                        url: details?.info?.backdropURL ?? series.backdrop ?? details?.info?.cover ?? series.artwork,
+                        url: details?.info?.backdropURL ?? mediaInfo?.backdropURL ?? series.backdrop ?? details?.info?.cover ?? series.artwork,
                         title: series.name,
                         aspectRatio: 16 / 9
                     )
                     LinearGradient(colors: [.clear, Color(red: 0.04, green: 0.05, blue: 0.08)], startPoint: .center, endPoint: .bottom)
                     HStack(alignment: .bottom, spacing: 14) {
-                        IOSArtworkImage(url: details?.info?.cover ?? series.artwork, title: series.name, aspectRatio: 2 / 3)
+                        IOSArtworkImage(url: details?.info?.cover ?? mediaInfo?.artwork ?? series.artwork, title: series.name, aspectRatio: 2 / 3)
                             .frame(width: 92)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(details?.info?.name ?? series.name)
+                            Text(details?.info?.name ?? mediaInfo?.title ?? series.name)
                                 .font(.title3.bold())
                                 .foregroundStyle(.white)
                             HStack(spacing: 8) {
-                                if let rating = MediaInfoParser.cleanRating(details?.info?.rating) ?? TopShelfEntry.formatRating(series.rating) {
+                                if let year = mediaInfo?.releaseYear { Text(year) }
+                                if let rating = mediaInfo?.rating ?? MediaInfoParser.cleanRating(details?.info?.rating) ?? TopShelfEntry.formatRating(series.rating) {
                                     Label(rating, systemImage: "star.fill").foregroundStyle(.yellow)
                                 }
-                                if let genre = details?.info?.genre, !genre.isEmpty {
+                                if let age = mediaInfo?.parentsGuide?.ageRating {
+                                    Text(age)
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                                }
+                                if let genre = details?.info?.genre ?? mediaInfo?.genre, !genre.isEmpty {
                                     Text(genre).lineLimit(1)
                                 }
                             }
@@ -373,11 +396,11 @@ struct IOSSeriesDetailView: View {
                         let seasonForEp = details?.seasonNumber(containing: resumeEp.id) ?? selectedSeason
                         let queue = details?.allEpisodes ?? episodesInSeason
                         Button {
-                            onPlayEpisode(resumeEp, seasonForEp, queue, nil)
+                            attemptPlay(resumeEp, season: seasonForEp, queue: queue, override: nil)
                         } label: {
                             Label(
                                 savedEntry?.episode != nil ? t("Resume") : t("Play"),
-                                systemImage: "play.fill"
+                                systemImage: isRestricted ? "lock.fill" : "play.fill"
                             )
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -402,11 +425,40 @@ struct IOSSeriesDetailView: View {
                 }
                 .padding(.horizontal)
 
-                if let plot = details?.info?.plot, !plot.isEmpty {
+                if let plot = details?.info?.plot ?? mediaInfo?.plot, !plot.isEmpty {
                     Text(plot)
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.84))
                         .padding(.horizontal)
+                }
+
+                if let guide = mediaInfo?.parentsGuide, guide.hasContent {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label(t("Parents Guide"), systemImage: "figure.2.and.child.holdinghands")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(theme.accent)
+                            Spacer()
+                            if let score = guide.safetyScore {
+                                Text("\(score)/100")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(score >= 75 ? .green : (score >= 50 ? .orange : .red))
+                            }
+                        }
+                        if let watchFor = guide.watchFor {
+                            Text(watchFor).font(.footnote).foregroundStyle(.white.opacity(0.82))
+                        }
+                        if let summary = guide.safetySummary {
+                            Text(summary).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let themes = guide.themesSummary {
+                            Text(themes).font(.caption).foregroundStyle(.secondary.opacity(0.85))
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal)
                 }
 
                 if isLoading {
@@ -439,7 +491,7 @@ struct IOSSeriesDetailView: View {
                         ForEach(episodesInSeason) { ep in
                             let isCurrentSaved = savedEntry?.episode?.id == ep.id
                             Button {
-                                onPlayEpisode(ep, selectedSeason, details?.allEpisodes ?? episodesInSeason, nil)
+                                attemptPlay(ep, season: selectedSeason, queue: details?.allEpisodes ?? episodesInSeason, override: nil)
                             } label: {
                                 HStack(spacing: 12) {
                                     IOSArtworkImage(url: ep.artwork ?? series.artwork, title: ep.name, aspectRatio: 16 / 9)
@@ -478,6 +530,7 @@ struct IOSSeriesDetailView: View {
         .task(id: series.id) {
             isLoading = true
             errorMessage = nil
+            var loadedDetails: SeriesDetails?
             do {
                 let loaded = try await store.fetchSeriesDetails(
                     seriesID: series.streamID ?? series.id,
@@ -485,6 +538,7 @@ struct IOSSeriesDetailView: View {
                     username: credentials.username,
                     password: credentials.password
                 )
+                loadedDetails = loaded
                 details = loaded
                 if let savedSeason = savedEntry?.seasonNumber, loaded.seasons.contains(savedSeason) {
                     selectedSeason = savedSeason
@@ -495,6 +549,14 @@ struct IOSSeriesDetailView: View {
                 errorMessage = error.localizedDescription
             }
             isLoading = false
+            mediaInfo = await store.fetchMediaInfo(
+                item: series,
+                section: .series,
+                seriesDetails: loadedDetails,
+                server: credentials.server,
+                username: credentials.username,
+                password: credentials.password
+            )
         }
     }
 }
@@ -767,6 +829,8 @@ struct IOSSettingsView: View {
     let onClearWatchHistory: () -> Void
     let onResetLearnedTimings: () -> Void
 
+    @State private var showAdvanced = false
+
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
     private var lastSyncRelative: String? {
@@ -779,32 +843,8 @@ struct IOSSettingsView: View {
 
     var body: some View {
         Form {
-            Section(t("LANGUAGE")) {
-                Picker(t("App Language"), selection: $settings.appLanguage) {
-                    ForEach(AppLanguage.allCases, id: \.rawValue) { language in
-                        Text(language == .system ? t("System Default") : language.displayName)
-                            .tag(language.rawValue)
-                    }
-                }
-            }
-
-            Section(t("STARTUP & APPEARANCE")) {
-                Picker(t("Start Screen on Launch"), selection: $settings.startScreen) {
-                    Text(t("Home")).tag("home")
-                    Text(t("Live TV")).tag("live")
-                    Text(t("Favourites")).tag("favourites")
-                }
-                Toggle(t("Default Category Sort"), isOn: $settings.defaultSortAlphabetically)
-                Toggle(t("Continue Watching on Home"), isOn: $settings.showContinueWatchingOnHome)
-                Picker(t("Accent Theme"), selection: $settings.accentTheme) {
-                    Text(t("Cyan Cinema")).tag("cyan")
-                    Text(t("Crimson")).tag("crimson")
-                    Text(t("Amber Gold")).tag("amber")
-                    Text(t("Emerald")).tag("emerald")
-                }
-            }
-
-            Section(t("PROVIDER & SYNC")) {
+            // 1. Provider & Library
+            Section(t("PROVIDER & LIBRARY")) {
                 HStack {
                     Text(t("Server"))
                     Spacer()
@@ -813,95 +853,6 @@ struct IOSSettingsView: View {
                         .lineLimit(1)
                 }
                 Button(t("Edit Provider"), action: onEditProvider)
-                if credentials.isComplete {
-                    Button(t("Sign Out"), role: .destructive, action: onSignOutProvider)
-                }
-            }
-
-            Section(t("PARENTAL CONTROLS")) {
-                Button(action: onConfigurePIN) {
-                    HStack {
-                        Text(t("Parental PIN"))
-                        Spacer()
-                        Text(settings.hasParentalPIN ? t("Enabled") : t("Off"))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .foregroundStyle(.primary)
-
-                Picker(t("Allowed Movie Rating"), selection: $settings.maxMovieRating) {
-                    Text(t("All Movies")).tag("all")
-                    Text(t("Up to PG-13")).tag("PG-13")
-                    Text(t("Up to PG")).tag("PG")
-                }
-                .disabled(!settings.hasParentalPIN)
-            }
-
-            Section(t("PLAYBACK & AUDIO")) {
-                Picker(t("Skip Step"), selection: $settings.skipStepSeconds) {
-                    Text("15s").tag(15)
-                    Text("30s").tag(30)
-                    Text("60s").tag(60)
-                    Text("120s").tag(120)
-                }
-                Picker(t("Default Aspect Ratio"), selection: $settings.defaultAspectRatio) {
-                    Text(t("Auto (Default)")).tag("default")
-                    Text("16:9").tag("16:9")
-                    Text("4:3").tag("4:3")
-                    Text("21:9").tag("21:9")
-                }
-                Picker(t("Preferred Audio Language"), selection: $settings.preferredAudioLanguage) {
-                    Text(t("System Default")).tag("system")
-                    Text(t("English")).tag("en")
-                    Text(t("Arabic")).tag("ar")
-                }
-                Picker(t("Preferred Subtitle Language"), selection: $settings.preferredSubtitleLanguage) {
-                    Text(t("Off")).tag("off")
-                    Text(t("System Default")).tag("system")
-                    Text(t("English")).tag("en")
-                    Text(t("Arabic")).tag("ar")
-                }
-                Picker(t("Subtitle Size"), selection: $settings.subtitleSize) {
-                    Text(t("Small")).tag("small")
-                    Text(t("Medium")).tag("medium")
-                    Text(t("Large")).tag("large")
-                }
-                Picker(t("Live Stream Buffer"), selection: $settings.liveCachingMs) {
-                    Text(t("Low Latency (0.6s)")).tag(600)
-                    Text(t("Balanced (1.5s)")).tag(1500)
-                    Text(t("Stable (3.0s)")).tag(3000)
-                }
-                Picker(t("HUD Auto-Hide"), selection: $settings.hudAutoHideSeconds) {
-                    Text("4s").tag(4)
-                    Text("6s").tag(6)
-                    Text("10s").tag(10)
-                    Text(t("Never")).tag(0)
-                }
-                Toggle(t("Hardware Video Decoding"), isOn: $settings.hardwareDecoding)
-            }
-
-            Section(t("SMART SKIP & SERIES")) {
-                Picker(t("End Credits Lead Time"), selection: $settings.endCreditsLeadSeconds) {
-                    Text(t("Off")).tag(0)
-                    Text("1m").tag(60)
-                    Text("2m").tag(120)
-                    Text("4m").tag(240)
-                }
-                Toggle(t("Auto-Play Next Episode"), isOn: $settings.autoPlayNextEpisode)
-                Button(t("Learned Series Timings"), role: .destructive, action: onResetLearnedTimings)
-                    .disabled(learnedSeriesCount == 0)
-            }
-
-            Section(t("LIBRARY & DATA")) {
-                Picker(t("Library Auto-Refresh"), selection: $settings.libraryRefreshHours) {
-                    Text(t("Every 6 Hours")).tag(6)
-                    Text(t("Every 12 Hours")).tag(12)
-                    Text(t("Every 24 Hours")).tag(24)
-                    Text(t("Every 3 Days")).tag(72)
-                    Text(t("Weekly")).tag(168)
-                    Text(t("Manual Only")).tag(-1)
-                    Text(t("Every Launch")).tag(0)
-                }
 
                 Button {
                     Task { await onRefreshLibrary() }
@@ -925,33 +876,165 @@ struct IOSSettingsView: View {
                 }
                 .disabled(isRefreshingLibrary || !credentials.isComplete)
 
-                Toggle(t("Movie Details Screen"), isOn: $settings.showMovieDetailsScreen)
-
-                Button {
-                    onUnhideAllCategories()
-                } label: {
-                    HStack {
-                        Text(t("Hidden Categories"))
-                        Spacer()
-                        Text(hiddenCategoriesCount > 0 ? "\(hiddenCategoriesCount)" : t("None Hidden"))
-                            .foregroundStyle(.secondary)
-                    }
+                if credentials.isComplete {
+                    Button(t("Sign Out"), role: .destructive, action: onSignOutProvider)
                 }
-                .disabled(hiddenCategoriesCount == 0)
-
-                Button(role: .destructive) {
-                    onClearWatchHistory()
-                } label: {
-                    HStack {
-                        Text(t("Watch History & Continue Watching"))
-                        Spacer()
-                        Text(watchHistoryCount > 0 ? "\(watchHistoryCount)" : t("Empty"))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(watchHistoryCount == 0)
             }
 
+            // 2. Everyday Playback Essentials
+            Section(t("PLAYBACK")) {
+                Picker(t("Preferred Audio Language"), selection: $settings.preferredAudioLanguage) {
+                    Text(t("System Default")).tag("system")
+                    Text(t("English")).tag("en")
+                    Text(t("Arabic")).tag("ar")
+                }
+                Picker(t("Preferred Subtitle Language"), selection: $settings.preferredSubtitleLanguage) {
+                    Text(t("Off")).tag("off")
+                    Text(t("System Default")).tag("system")
+                    Text(t("English")).tag("en")
+                    Text(t("Arabic")).tag("ar")
+                }
+                Picker(t("Subtitle Size"), selection: $settings.subtitleSize) {
+                    Text(t("Small")).tag("small")
+                    Text(t("Medium")).tag("medium")
+                    Text(t("Large")).tag("large")
+                }
+                Picker(t("Low Data Mode"), selection: $settings.lowDataMode) {
+                    Text(t("Off")).tag("off")
+                    Text(t("Auto (Cellular / System)")).tag("cellular")
+                    Text(t("Always On")).tag("on")
+                }
+                Toggle(t("Auto-Play Next Episode"), isOn: $settings.autoPlayNextEpisode)
+            }
+
+            // 3. Appearance & Language
+            Section(t("APPEARANCE & LANGUAGE")) {
+                Picker(t("App Language"), selection: $settings.appLanguage) {
+                    ForEach(AppLanguage.allCases, id: \.rawValue) { language in
+                        Text(language == .system ? t("System Default") : language.displayName)
+                            .tag(language.rawValue)
+                    }
+                }
+                Picker(t("Accent Theme"), selection: $settings.accentTheme) {
+                    Text(t("Cyan Cinema")).tag("cyan")
+                    Text(t("Crimson")).tag("crimson")
+                    Text(t("Amber Gold")).tag("amber")
+                    Text(t("Emerald")).tag("emerald")
+                }
+            }
+
+            // 4. Parental Controls
+            Section(t("PARENTAL CONTROLS")) {
+                Button(action: onConfigurePIN) {
+                    HStack {
+                        Text(t("Parental PIN"))
+                        Spacer()
+                        Text(settings.hasParentalPIN ? t("Enabled") : t("Off"))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .foregroundStyle(.primary)
+
+                if settings.hasParentalPIN {
+                    Picker(t("Allowed Movie Rating"), selection: $settings.maxMovieRating) {
+                        Text(t("All Movies")).tag("all")
+                        Text(t("Up to PG-13")).tag("PG-13")
+                        Text(t("Up to PG")).tag("PG")
+                    }
+                }
+            }
+
+            // 5. Collapsed Advanced Settings
+            Section {
+                DisclosureGroup(isExpanded: $showAdvanced) {
+                    Picker(t("Start Screen on Launch"), selection: $settings.startScreen) {
+                        Text(t("Home")).tag("home")
+                        Text(t("Live TV")).tag("live")
+                        Text(t("Favourites")).tag("favourites")
+                    }
+                    Toggle(t("Default Category Sort"), isOn: $settings.defaultSortAlphabetically)
+                    Toggle(t("Continue Watching on Home"), isOn: $settings.showContinueWatchingOnHome)
+                    Toggle(t("Movie Details Screen"), isOn: $settings.showMovieDetailsScreen)
+
+                    Picker(t("Skip Step"), selection: $settings.skipStepSeconds) {
+                        Text("15s").tag(15)
+                        Text("30s").tag(30)
+                        Text("60s").tag(60)
+                        Text("120s").tag(120)
+                    }
+                    Picker(t("Live Stream Buffer"), selection: $settings.liveCachingMs) {
+                        Text(t("Low Latency (0.6s)")).tag(600)
+                        Text(t("Balanced (1.5s)")).tag(1500)
+                        Text(t("Stable (3.0s)")).tag(3000)
+                    }
+                    Stepper(value: $settings.audioDelayMs, in: -500...500, step: 50) {
+                        HStack {
+                            Text(t("Audio Delay"))
+                            Spacer()
+                            Text("\(settings.audioDelayMs > 0 ? "+" : "")\(settings.audioDelayMs) ms")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Picker(t("HUD Auto-Hide"), selection: $settings.hudAutoHideSeconds) {
+                        Text("4s").tag(4)
+                        Text("6s").tag(6)
+                        Text("10s").tag(10)
+                        Text(t("Never")).tag(0)
+                    }
+                    Toggle(t("Hardware Video Decoding"), isOn: $settings.hardwareDecoding)
+                    Picker(t("End Credits Lead Time"), selection: $settings.endCreditsLeadSeconds) {
+                        Text(t("Off")).tag(0)
+                        Text("1m").tag(60)
+                        Text("2m").tag(120)
+                        Text("4m").tag(240)
+                    }
+                    Picker(t("Library Auto-Refresh"), selection: $settings.libraryRefreshHours) {
+                        Text(t("Every 6 Hours")).tag(6)
+                        Text(t("Every 12 Hours")).tag(12)
+                        Text(t("Every 24 Hours")).tag(24)
+                        Text(t("Every 3 Days")).tag(72)
+                        Text(t("Weekly")).tag(168)
+                        Text(t("Manual Only")).tag(-1)
+                        Text(t("Every Launch")).tag(0)
+                    }
+
+                    Button {
+                        onUnhideAllCategories()
+                    } label: {
+                        HStack {
+                            Text(t("Hidden Categories"))
+                            Spacer()
+                            Text(hiddenCategoriesCount > 0 ? "\(hiddenCategoriesCount)" : t("None Hidden"))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(hiddenCategoriesCount == 0)
+
+                    Button(role: .destructive) {
+                        onClearWatchHistory()
+                    } label: {
+                        HStack {
+                            Text(t("Watch History & Continue Watching"))
+                            Spacer()
+                            Text(watchHistoryCount > 0 ? "\(watchHistoryCount)" : t("Empty"))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(watchHistoryCount == 0)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(t("Advanced Settings"))
+                            .font(.body.weight(.semibold))
+                        Text(t("Startup, buffering, audio delay & data"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text(t("ADVANCED"))
+            }
+
+            // 6. About & Legal
             Section(t("ABOUT & LEGAL")) {
                 let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
                 let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"

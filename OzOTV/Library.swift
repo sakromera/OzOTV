@@ -650,7 +650,11 @@ nonisolated enum MediaInfoParser {
         )
     }
 
-    static func decodeScreenwiseSearch(from data: Data, preferredIMDbID: String? = nil) -> ScreenwiseSearchHit? {
+    static func decodeScreenwiseSearch(
+        from data: Data,
+        preferredIMDbID: String? = nil,
+        preferredType: String = "movie"
+    ) -> ScreenwiseSearchHit? {
         guard let envelope = try? JSONDecoder().decode(ScreenwiseSearchEnvelope.self, from: data),
               let results = envelope.results, !results.isEmpty else {
             return nil
@@ -658,7 +662,7 @@ nonisolated enum MediaInfoParser {
         let chosen = results.first { result in
             guard let preferredIMDbID, !preferredIMDbID.isEmpty else { return false }
             return result.media?.externalIds?.imdbId == preferredIMDbID
-        } ?? results.first(where: { $0.media?.type == "movie" }) ?? results.first
+        } ?? results.first(where: { $0.media?.type == preferredType }) ?? results.first
         guard let slug = nonEmpty(chosen?.media?.slug) else { return nil }
         return ScreenwiseSearchHit(slug: slug, watchFor: nonEmpty(chosen?.media?.wise?.watchFor))
     }
@@ -2651,6 +2655,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
     var topShelfStyle: String = "poster"
     var topShelfContent: String = "featured"
     var libraryRefreshHours: Int = 24
+    var lowDataMode: String = "off"
 
     static let `default` = AppSettings()
 
@@ -2674,7 +2679,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         case hudAutoHideSeconds, defaultPlaybackSpeed, hardwareDecoding, audioDelayMs, sleepTimerMinutes
         case openingCreditsSeconds, endCreditsLeadSeconds, autoPlayNextEpisode
         case skipCardDismissSeconds, showMovieDetailsScreen, parentalPIN, maxMovieRating
-        case topShelfStyle, topShelfContent, libraryRefreshHours
+        case topShelfStyle, topShelfContent, libraryRefreshHours, lowDataMode
     }
 
     init() {}
@@ -2709,6 +2714,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         topShelfStyle = (try? c.decode(String.self, forKey: .topShelfStyle)) ?? "poster"
         topShelfContent = (try? c.decode(String.self, forKey: .topShelfContent)) ?? "featured"
         libraryRefreshHours = (try? c.decode(Int.self, forKey: .libraryRefreshHours)) ?? 24
+        lowDataMode = (try? c.decode(String.self, forKey: .lowDataMode)) ?? "off"
     }
 }
 
@@ -3116,5 +3122,130 @@ nonisolated enum DemoCatalog {
             ),
             episodes: ["1": [ep1, ep2, ep3]]
         )
+    }
+}
+
+// MARK: - Low Data Mode Stream Variant Matcher
+
+nonisolated enum LowDataVariantMatcher {
+    enum QualityTier: Int, Comparable, Sendable {
+        case low = 0
+        case sd = 1
+        case hd = 2
+        case fhd = 3
+        case uhd = 4
+
+        static func < (lhs: QualityTier, rhs: QualityTier) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+
+        var label: String {
+            switch self {
+            case .low: return "LOW"
+            case .sd: return "SD"
+            case .hd: return "HD"
+            case .fhd: return "FHD"
+            case .uhd: return "4K"
+            }
+        }
+    }
+
+    struct Match: Equatable, Sendable {
+        let item: StreamItem
+        let tier: QualityTier
+        var qualityLabel: String { tier.label }
+    }
+
+    static func qualityTier(of title: String) -> QualityTier? {
+        let upper = title.uppercased()
+        if matches(upper, pattern: #"(?:^|[^A-Z0-9])(?:8K|4K|UHD|2160P|RAW|REMUX)(?:$|[^A-Z0-9])"#) {
+            return .uhd
+        }
+        if matches(upper, pattern: #"(?:^|[^A-Z0-9])(?:FULL\s*HD|FHD|1080P)(?:$|[^A-Z0-9])"#) {
+            return .fhd
+        }
+        if matches(upper, pattern: #"(?:^|[^A-Z0-9])(?:HD|720P)(?:$|[^A-Z0-9])"#) {
+            return .hd
+        }
+        if matches(upper, pattern: #"(?:^|[^A-Z0-9])(?:SD|576P)(?:$|[^A-Z0-9])"#) {
+            return .sd
+        }
+        if matches(upper, pattern: #"(?:^|[^A-Z0-9])(?:LOW|LQ|480P|360P)(?:$|[^A-Z0-9])"#) {
+            return .low
+        }
+        return nil
+    }
+
+    static func isHighBandwidth(title: String) -> Bool {
+        qualityTier(of: title) == .uhd
+    }
+
+    static func normalizedBaseKey(for title: String) -> String {
+        var cleaned = title.uppercased()
+        let stripPatterns = [
+            #"(?:^|[^A-Z0-9])(?:DOLBY\s*VISION|FULL\s*HD|HDR10\+?|HDR|DOVI|ATMOS)(?:$|[^A-Z0-9])"#,
+            #"(?:^|[^A-Z0-9])(?:8K|4K|UHD|2160P|FHD|1080P|HD|720P|SD|576P|480P|360P|LOW|LQ|RAW|REMUX)(?:$|[^A-Z0-9])"#,
+            #"(?:^|[^A-Z0-9])(?:HEVC|H\.?265|H\.?264|60FPS|50FPS|VIP|BACKUP|BKUP|DV)(?:$|[^A-Z0-9])"#
+        ]
+        for pattern in stripPatterns {
+            // Repeat once so adjacent tokens separated by a single space both match
+            for _ in 0..<2 {
+                cleaned = cleaned.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+            }
+        }
+        cleaned = cleaned.replacingOccurrences(of: #"[\[\]\(\)\{\}\|•·\-:_/\\]+"#, with: " ", options: .regularExpression)
+        cleaned = cleaned.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Finds a lower-bandwidth sibling of `item` in `catalog` (e.g. `beIN Sports 1 4K` -> `beIN Sports 1 SD`).
+    /// Prefers SD, then LOW, then HD, then FHD (always strictly lower than the source item's quality tier).
+    static func preferredLowDataVariant(for item: StreamItem, in catalog: [StreamItem]) -> Match? {
+        let baseKey = normalizedBaseKey(for: item.name)
+        guard baseKey.count >= 3 else { return nil }
+
+        let sourceTier = qualityTier(of: item.name)
+        if sourceTier == .low { return nil }
+
+        // Preference order: SD (best data/clarity balance), then LOW, then HD, then FHD
+        let preferenceOrder: [QualityTier] = [.sd, .low, .hd, .fhd]
+        func preferenceRank(_ tier: QualityTier) -> Int {
+            preferenceOrder.firstIndex(of: tier) ?? 99
+        }
+
+        var best: Match?
+        for candidate in catalog {
+            guard candidate.id != item.id else { continue }
+            guard let candidateTier = qualityTier(of: candidate.name) else { continue }
+            if let sourceTier {
+                guard candidateTier < sourceTier else { continue }
+            } else {
+                // Only auto-downgrade unmarked streams when an explicit SD or LOW variant exists
+                guard candidateTier == .sd || candidateTier == .low else { continue }
+            }
+            guard normalizedBaseKey(for: candidate.name) == baseKey else { continue }
+
+            let match = Match(item: candidate, tier: candidateTier)
+            if let current = best {
+                let newRank = preferenceRank(match.tier)
+                let curRank = preferenceRank(current.tier)
+                if newRank < curRank {
+                    best = match
+                } else if newRank == curRank {
+                    let newSameCat = candidate.categoryID != nil && candidate.categoryID == item.categoryID
+                    let curSameCat = current.item.categoryID != nil && current.item.categoryID == item.categoryID
+                    if newSameCat && !curSameCat {
+                        best = match
+                    }
+                }
+            } else {
+                best = match
+            }
+        }
+        return best
+    }
+
+    private static func matches(_ text: String, pattern: String) -> Bool {
+        text.range(of: pattern, options: .regularExpression) != nil
     }
 }

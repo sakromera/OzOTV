@@ -735,7 +735,65 @@ enum LibrarySearchTests {
         precondition(DemoCatalog.movieItems.allSatisfy { $0.directSource != nil && DemoCatalog.movieDetails(for: $0.id) != nil })
         precondition((DemoCatalog.seriesDetails(for: DemoCatalog.seriesItems[0].id)?.allEpisodes.count ?? 0) >= 2)
 
-        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider & demo catalog: all checks passed.")
+        // Low Data Mode: settings default/Codable & smart lower-quality variant matching
+        var lowDataSettings = AppSettings.default
+        precondition(lowDataSettings.lowDataMode == "off")
+        lowDataSettings.lowDataMode = "cellular"
+        let decodedLowData = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(lowDataSettings))
+        precondition(decodedLowData.lowDataMode == "cellular")
+
+        precondition(LowDataVariantMatcher.qualityTier(of: "beIN Sports 1 4K HEVC") == .uhd)
+        precondition(LowDataVariantMatcher.qualityTier(of: "beIN Sports 1 FHD") == .fhd)
+        precondition(LowDataVariantMatcher.qualityTier(of: "beIN Sports 1 HD") == .hd)
+        precondition(LowDataVariantMatcher.qualityTier(of: "beIN Sports 1 SD") == .sd)
+        precondition(LowDataVariantMatcher.qualityTier(of: "beIN Sports 1 LOW") == .low)
+        precondition(LowDataVariantMatcher.isHighBandwidth(title: "Dune (2021) [4K HDR]"))
+        precondition(!LowDataVariantMatcher.isHighBandwidth(title: "Dune (2021) 1080p"))
+        precondition(
+            LowDataVariantMatcher.normalizedBaseKey(for: "beIN Sports 1 [4K HDR]")
+                == LowDataVariantMatcher.normalizedBaseKey(for: "beIN Sports 1 - SD")
+        )
+        precondition(
+            LowDataVariantMatcher.normalizedBaseKey(for: "beIN Sports 1 4K")
+                != LowDataVariantMatcher.normalizedBaseKey(for: "beIN Sports 2 SD")
+        )
+
+        let ch4K = StreamItem(id: "c1", name: "beIN Sports 1 4K", streamID: "c1", categoryID: "sports")
+        let chFHD = StreamItem(id: "c2", name: "beIN Sports 1 FHD", streamID: "c2", categoryID: "sports")
+        let chHD = StreamItem(id: "c3", name: "beIN Sports 1 HD", streamID: "c3", categoryID: "sports")
+        let chSD = StreamItem(id: "c4", name: "beIN Sports 1 SD", streamID: "c4", categoryID: "sports")
+        let chSDOtherCat = StreamItem(id: "c5", name: "beIN Sports 1 SD", streamID: "c5", categoryID: "other")
+        let ch2SD = StreamItem(id: "c6", name: "beIN Sports 2 SD", streamID: "c6", categoryID: "sports")
+        let chLow = StreamItem(id: "c7", name: "beIN Sports 1 LOW", streamID: "c7", categoryID: "sports")
+
+        // Prefers SD (same category) over LOW/HD/FHD when 4K is selected
+        let sdPick = LowDataVariantMatcher.preferredLowDataVariant(for: ch4K, in: [ch4K, chFHD, chHD, chSDOtherCat, chSD, ch2SD, chLow])
+        precondition(sdPick?.item.id == "c4" && sdPick?.qualityLabel == "SD")
+        // Falls back to HD when no SD/LOW exists
+        let hdPick = LowDataVariantMatcher.preferredLowDataVariant(for: ch4K, in: [ch4K, chFHD, chHD, ch2SD])
+        precondition(hdPick?.item.id == "c3" && hdPick?.qualityLabel == "HD")
+        // Already lowest tier returns nil
+        precondition(LowDataVariantMatcher.preferredLowDataVariant(for: chLow, in: [ch4K, chSD, chLow]) == nil)
+        // Does not cross-match different channels
+        precondition(LowDataVariantMatcher.preferredLowDataVariant(for: ch4K, in: [ch4K, ch2SD]) == nil)
+
+        // Screenwise Parents Guide for Series (prefers type == "show" over "movie" & enforces TV-MA parental guard)
+        let mixedScreenwiseJSON = """
+        {"results":[
+          {"media":{"slug":"fargo-movie","type":"movie","wise":{"watchFor":"Movie warning"}}},
+          {"media":{"slug":"fargo-show","type":"show","wise":{"watchFor":"Series warning"}}}
+        ]}
+        """
+        let showHit = MediaInfoParser.decodeScreenwiseSearch(
+            from: Data(mixedScreenwiseJSON.utf8),
+            preferredIMDbID: nil,
+            preferredType: "show"
+        )
+        precondition(showHit?.slug == "fargo-show" && showHit?.watchFor == "Series warning")
+        precondition(ParentalRatingGuard.isRestricted(ageRating: "TV-MA", maxAllowed: "PG-13"))
+        precondition(!ParentalRatingGuard.isRestricted(ageRating: "TV-PG", maxAllowed: "PG-13"))
+
+        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog & low data mode: all checks passed.")
     }
 
     private static func decode<T: Decodable>(_ json: String) throws -> T {

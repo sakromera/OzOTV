@@ -15,6 +15,7 @@ Native SwiftUI media player for **Apple TV (tvOS)**, **iPhone**, and **iPad (iOS
 - **Lean Cinema Options:** Sleep Timer, Audio Delay (`±50ms`), Subtitle Delay (`±100ms`), Subtitle Size (`Small`/`Medium`/`Large`), Aspect Ratio, and multi-track Audio & Subtitle switching.
 - **Chapter Navigation & Up Next:** Automatic chapter jump buttons & jump list when offered by the stream, plus configurable end-credits **Up Next** auto-advance.
 - **Smart Auto-Reconnect:** Quiet exponential-backoff reconnect (`1.5s → 3s → 6s`) on unexpected drops with a fallback **Retry** button.
+- **Low Data Mode (Auto-Switch):** `Off` / `Auto (Cellular / System)` / `Always On` — automatically plays lower-quality `SD`/`LOW`/`HD` sibling streams when available, caps adaptive HLS streams (`480p`), disables tvOS focus previews and automatic background refreshes, and lets you toggle **Full Quality** per stream in Player Options.
 
 ### Library, Discovery & Sync
 - **Instant Disk Library Cache:** Account-scoped local cache with configurable auto-refresh (`24h`, `72h`, manual) and instant startup.

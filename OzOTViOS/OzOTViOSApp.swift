@@ -43,6 +43,7 @@ private struct IOSRootView: View {
     @State private var credentials = ProviderCredentialsStore.load()
     @State private var syncWithICloud = ProviderCredentialsStore.isICloudSyncEnabled()
     @State private var appSettings = AppSettingsStore.load()
+    @State private var networkMonitor = NetworkConstrainedMonitor()
     @State private var store = IPTVStore()
     @State private var userStore = UserLibraryStore()
     @State private var lanSync = NearbyProviderSync()
@@ -71,6 +72,10 @@ private struct IOSRootView: View {
         OzAccentTheme(rawValue: appSettings.accentTheme) ?? .cyan
     }
 
+    private var isLowDataActive: Bool {
+        networkMonitor.isLowDataActive(setting: appSettings.lowDataMode)
+    }
+
     private func t(_ key: String) -> String { L10n.t(key, language: activeLanguage) }
 
     var body: some View {
@@ -97,6 +102,7 @@ private struct IOSRootView: View {
                             store: store,
                             userStore: userStore,
                             credentials: credentials,
+                            appSettings: appSettings,
                             onPlayEpisode: { episode, season, queue, override in
                                 launchPlayback(
                                     section: .series,
@@ -106,7 +112,8 @@ private struct IOSRootView: View {
                                     queue: queue,
                                     startOverride: override
                                 )
-                            }
+                            },
+                            onRequirePIN: requireParentalPIN
                         )
                     }
             }
@@ -224,6 +231,7 @@ private struct IOSRootView: View {
                 userStore: userStore,
                 credentials: credentials,
                 appSettings: appSettings,
+                isLowDataActive: isLowDataActive,
                 urlProvider: { item in
                     resolvePlaybackURL(for: item, section: session.section)
                 }
@@ -256,7 +264,8 @@ private struct IOSRootView: View {
             if syncWithICloud {
                 userStore.syncFromICloud()
             }
-            if credentials.isComplete,
+            if !isLowDataActive,
+               credentials.isComplete,
                !store.isLoading,
                appSettings.libraryRefreshHours > 0,
                let lastSync = store.lastLibrarySyncDate,
@@ -266,7 +275,8 @@ private struct IOSRootView: View {
                         server: credentials.server,
                         username: credentials.username,
                         password: credentials.password,
-                        refreshIntervalHours: appSettings.libraryRefreshHours
+                        refreshIntervalHours: appSettings.libraryRefreshHours,
+                        lowDataActive: isLowDataActive
                     )
                 }
             }
@@ -295,7 +305,8 @@ private struct IOSRootView: View {
                     server: credentials.server,
                     username: credentials.username,
                     password: credentials.password,
-                    refreshIntervalHours: appSettings.libraryRefreshHours
+                    refreshIntervalHours: appSettings.libraryRefreshHours,
+                    lowDataActive: isLowDataActive
                 )
             }
         }
@@ -666,6 +677,7 @@ private struct IOSRootView: View {
                         store: store,
                         userStore: userStore,
                         credentials: credentials,
+                        appSettings: appSettings,
                         onPlayEpisode: { episode, season, queue, override in
                             launchPlayback(
                                 section: .series,
@@ -675,7 +687,8 @@ private struct IOSRootView: View {
                                 queue: queue,
                                 startOverride: override
                             )
-                        }
+                        },
+                        onRequirePIN: requireParentalPIN
                     )
                 }
         }

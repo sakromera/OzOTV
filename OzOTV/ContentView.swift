@@ -15,6 +15,7 @@ struct ContentView: View {
     @State private var credentials = ProviderCredentialsStore.load()
     @State private var syncWithICloud = ProviderCredentialsStore.isICloudSyncEnabled()
     @State private var appSettings = AppSettingsStore.load()
+    @State private var networkMonitor = NetworkConstrainedMonitor()
     @State private var lanSync = NearbyProviderSync()
     @State private var store = IPTVStore()
     @State private var userStore = UserLibraryStore()
@@ -71,18 +72,24 @@ struct ContentView: View {
         case configure
         case unlockHiddenCategories
         case unlockMovie(StreamItem, Bool)
+        case unlockSeriesEpisode(StreamItem, String?, [StreamItem], StreamItem, Bool)
 
         var id: String {
             switch self {
             case .configure: return "configure"
             case .unlockHiddenCategories: return "unlockHiddenCategories"
             case .unlockMovie(let movie, let restart): return "unlockMovie-\(movie.id)-\(restart)"
+            case .unlockSeriesEpisode(let ep, _, _, _, let restart): return "unlockEpisode-\(ep.id)-\(restart)"
             }
         }
     }
 
     private var activeTheme: OzAccentTheme {
         OzAccentTheme(rawValue: appSettings.accentTheme) ?? .cyan
+    }
+
+    private var isLowDataActive: Bool {
+        networkMonitor.isLowDataActive(setting: appSettings.lowDataMode)
     }
 
     private var activeLanguage: AppLanguage {
@@ -408,6 +415,13 @@ struct ContentView: View {
                         playbackStartOverrideSeconds = startFromBeginning ? 0 : nil
                         playbackQueue = selectedMovieQueue.isEmpty ? [movie] : selectedMovieQueue
                         selectedItem = movie
+                    case .unlockSeriesEpisode(let episode, let season, let episodes, let resolvedSeries, let startFromBeginning):
+                        selectedPlaybackSection = .series
+                        activePlaybackSeries = resolvedSeries
+                        activeSeasonNumber = season
+                        playbackStartOverrideSeconds = startFromBeginning ? 0 : nil
+                        playbackQueue = episodes
+                        selectedItem = episode
                     }
                 },
                 onRemovePIN: {
@@ -464,6 +478,7 @@ struct ContentView: View {
                 }
             }
             if !triggeredConnect,
+               !isLowDataActive,
                credentials.isComplete,
                !store.isLoading,
                appSettings.libraryRefreshHours > 0,
@@ -474,7 +489,8 @@ struct ContentView: View {
                         server: credentials.server,
                         username: credentials.username,
                         password: credentials.password,
-                        refreshIntervalHours: appSettings.libraryRefreshHours
+                        refreshIntervalHours: appSettings.libraryRefreshHours,
+                        lowDataActive: isLowDataActive
                     )
                     userStore.syncTopShelf(store: store, credentials: credentials, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
                 }
@@ -501,7 +517,8 @@ struct ContentView: View {
                     server: credentials.server,
                     username: credentials.username,
                     password: credentials.password,
-                    refreshIntervalHours: appSettings.libraryRefreshHours
+                    refreshIntervalHours: appSettings.libraryRefreshHours,
+                    lowDataActive: isLowDataActive
                 )
                 userStore.syncTopShelf(store: store, credentials: credentials, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
                 if !didApplyStartupScreen && selectedItem == nil && selectedSeries == nil && selectedMovie == nil {
@@ -560,6 +577,8 @@ struct ContentView: View {
                 return savedHistory.resumeSeconds
             }()
             if let url = resolvePlaybackURL(for: item, section: selectedPlaybackSection) {
+                let lowDataMatch = isLowDataActive ? store.lowDataVariant(for: item, in: selectedPlaybackSection) : nil
+                let lowDataURL = lowDataMatch.flatMap { resolvePlaybackURL(for: $0.item, section: selectedPlaybackSection) }
                 let playerTitle: String = {
                     if selectedPlaybackSection == .series, let series = activePlaybackSeries {
                         let epLabel = item.episodeTitle()
@@ -582,6 +601,10 @@ struct ContentView: View {
                     : "dot.radiowaves.left.and.right"
                 PlayerView(
                     url: url,
+                    lowDataActive: isLowDataActive,
+                    lowDataFallbackURL: lowDataURL,
+                    lowDataQualityLabel: lowDataURL != nil ? lowDataMatch?.qualityLabel : nil,
+                    isHighBandwidthSource: LowDataVariantMatcher.isHighBandwidth(title: item.name),
                     streamIdentity: "\(selectedPlaybackSection.id)-\(item.id)",
                     title: playerTitle,
                     allowsSeeking: selectedPlaybackSection != .live,
@@ -703,6 +726,7 @@ struct ContentView: View {
                 series: series,
                 historyEntry: userStore.historyEntry(for: series.id, in: .series),
                 isFavourite: userStore.isFavourite(series, in: .series),
+                maxMovieRating: appSettings.hasParentalPIN ? appSettings.maxMovieRating : "all",
                 initialFocusedEpisodeID: lastFocusedEpisodeBySeries[series.id],
                 onEpisodeFocusChange: { episodeID in
                     lastFocusedEpisodeBySeries[series.id] = episodeID
@@ -720,12 +744,26 @@ struct ContentView: View {
                     activeSeriesDetails = details
                     return details
                 },
+                loadMediaInfo: { loadedDetails in
+                    await store.fetchMediaInfo(
+                        item: series,
+                        section: .series,
+                        seriesDetails: loadedDetails,
+                        server: credentials.server,
+                        username: credentials.username,
+                        password: credentials.password
+                    )
+                },
                 onBack: {
                     selectedSeries = nil
                     activePlaybackSeries = nil
                     activeSeriesDetails = nil
                 },
-                onPlayEpisode: { episode, season, episodes, resolvedSeries, startFromBeginning in
+                onPlayEpisode: { episode, season, episodes, resolvedSeries, startFromBeginning, isRestricted in
+                    if isRestricted && appSettings.hasParentalPIN {
+                        pinPromptMode = .unlockSeriesEpisode(episode, season, episodes, resolvedSeries, startFromBeginning)
+                        return
+                    }
                     selectedPlaybackSection = .series
                     activePlaybackSeries = resolvedSeries
                     activeSeasonNumber = season
@@ -938,46 +976,49 @@ struct ContentView: View {
                         ForEach(LibrarySection.allCases) { section in
                             let sectionResults = titles.filter { $0.section == section }
                             if !sectionResults.isEmpty {
-                                Text(section.localizedName(in: activeLanguage))
-                                    .font(.system(size: 32, weight: .bold, design: .rounded))
-                                LazyVGrid(columns: columns(for: section), spacing: 22) {
-                                    ForEach(sectionResults) { result in
-                                        let sectionQueue = sectionResults.map(\.item)
-                                        let favourited = userStore.isFavourite(result.item, in: result.section)
-                                        Button {
-                                            select(result.item, in: result.section, queue: sectionQueue)
-                                        } label: {
-                                            VStack(spacing: 10) {
-                                                StreamCard(
-                                                    item: result.item,
-                                                    section: result.section,
-                                                    isFavourite: favourited,
-                                                    progress: userStore.historyEntry(for: result.item.id, in: result.section)?.progress
-                                                )
-                                                if let category = store.categories[section]?.first(where: { $0.id == result.item.categoryID }) {
-                                                    Text(category.name)
-                                                        .font(.system(size: 22, weight: .medium))
-                                                        .foregroundStyle(.secondary)
-                                                        .lineLimit(1)
-                                                        .frame(maxWidth: .infinity)
+                                VStack(alignment: .leading, spacing: 18) {
+                                    Text(section.localizedName(in: activeLanguage))
+                                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                                    LazyVGrid(columns: columns(for: section), spacing: 22) {
+                                        ForEach(sectionResults) { result in
+                                            let sectionQueue = sectionResults.map(\.item)
+                                            let favourited = userStore.isFavourite(result.item, in: result.section)
+                                            Button {
+                                                select(result.item, in: result.section, queue: sectionQueue)
+                                            } label: {
+                                                VStack(spacing: 10) {
+                                                    StreamCard(
+                                                        item: result.item,
+                                                        section: result.section,
+                                                        isFavourite: favourited,
+                                                        progress: userStore.historyEntry(for: result.item.id, in: result.section)?.progress
+                                                    )
+                                                    if let category = store.categories[section]?.first(where: { $0.id == result.item.categoryID }) {
+                                                        Text(category.name)
+                                                            .font(.system(size: 22, weight: .medium))
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(1)
+                                                            .frame(maxWidth: .infinity)
+                                                    }
+                                                }
+                                                .accessibilityElement(children: .combine)
+                                            }
+                                            .buttonStyle(.card)
+                                            .contextMenu {
+                                                Button {
+                                                    toggleFavourite(result.item, in: result.section)
+                                                } label: {
+                                                    Label(
+                                                        favourited ? "Remove from Favourites" : "Add to Favourites",
+                                                        systemImage: favourited ? "heart.slash" : "heart"
+                                                    )
                                                 }
                                             }
-                                            .accessibilityElement(children: .combine)
+                                            .focused($focusedSearchResultID, equals: result.id)
                                         }
-                                        .buttonStyle(.card)
-                                        .contextMenu {
-                                            Button {
-                                                toggleFavourite(result.item, in: result.section)
-                                            } label: {
-                                                Label(
-                                                    favourited ? "Remove from Favourites" : "Add to Favourites",
-                                                    systemImage: favourited ? "heart.slash" : "heart"
-                                                )
-                                            }
-                                        }
-                                        .focused($focusedSearchResultID, equals: result.id)
                                     }
                                 }
+                                .focusSection()
                             }
                         }
                     }
@@ -1064,6 +1105,7 @@ struct ContentView: View {
         .padding(.horizontal, 54)
         .padding(.top, 24)
         .padding(.bottom, 10)
+        .focusSection()
     }
 
     private var homeScreen: some View {
@@ -1099,6 +1141,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity)
                 }
             }
+            .focusSection()
 
             if hasContinueWatching {
                 VStack(alignment: .leading, spacing: 14) {
@@ -1131,6 +1174,7 @@ struct ContentView: View {
                         }
                     }
                 }
+                .focusSection()
             }
 
             Spacer(minLength: 0)
@@ -1232,6 +1276,7 @@ struct ContentView: View {
                     .font(.system(size: 25, weight: .medium))
                     .foregroundStyle(.white.opacity(0.72))
             }
+            .focusSection()
 
             if favouriteEntries.isEmpty {
                 ContentUnavailableView(
@@ -1247,35 +1292,38 @@ struct ContentView: View {
                             ForEach(LibrarySection.allCases) { section in
                                 let sectionFavs = favouriteEntries.filter { $0.section == section }
                                 if !sectionFavs.isEmpty {
-                                    Text(section.localizedName(in: activeLanguage))
-                                        .font(.system(size: 32, weight: .bold, design: .rounded))
-                                    LazyVGrid(columns: columns(for: section), spacing: 22) {
-                                        ForEach(sectionFavs) { fav in
-                                            let queue = sectionFavs.map(\.item)
-                                            Button {
-                                                lastFocusedFavouriteID = fav.id
-                                                select(fav.item, in: fav.section, queue: queue)
-                                            } label: {
-                                                StreamCard(
-                                                    item: fav.item,
-                                                    section: fav.section,
-                                                    isFavourite: true,
-                                                    progress: userStore.historyEntry(for: fav.item.id, in: fav.section)?.progress
-                                                )
-                                                .frame(maxWidth: .infinity)
-                                            }
-                                            .buttonStyle(.card)
-                                            .focused($focusedFavouriteID, equals: fav.id)
-                                            .id(fav.id)
-                                            .contextMenu {
-                                                Button(role: .destructive) {
-                                                    toggleFavourite(fav.item, in: fav.section)
+                                    VStack(alignment: .leading, spacing: 18) {
+                                        Text(section.localizedName(in: activeLanguage))
+                                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                                        LazyVGrid(columns: columns(for: section), spacing: 22) {
+                                            ForEach(sectionFavs) { fav in
+                                                let queue = sectionFavs.map(\.item)
+                                                Button {
+                                                    lastFocusedFavouriteID = fav.id
+                                                    select(fav.item, in: fav.section, queue: queue)
                                                 } label: {
-                                                    Label(t("Remove from Favourites"), systemImage: "heart.slash")
+                                                    StreamCard(
+                                                        item: fav.item,
+                                                        section: fav.section,
+                                                        isFavourite: true,
+                                                        progress: userStore.historyEntry(for: fav.item.id, in: fav.section)?.progress
+                                                    )
+                                                    .frame(maxWidth: .infinity)
+                                                }
+                                                .buttonStyle(.card)
+                                                .focused($focusedFavouriteID, equals: fav.id)
+                                                .id(fav.id)
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        toggleFavourite(fav.item, in: fav.section)
+                                                    } label: {
+                                                        Label(t("Remove from Favourites"), systemImage: "heart.slash")
+                                                    }
                                                 }
                                             }
                                         }
                                     }
+                                    .focusSection()
                                 }
                             }
                         }
@@ -1391,6 +1439,7 @@ struct ContentView: View {
         .padding(.horizontal, 54)
         .padding(.top, 20)
         .padding(.bottom, 10)
+        .focusSection()
     }
 
     private func sectionScreen(_ section: LibrarySection) -> some View {
@@ -1457,10 +1506,12 @@ struct ContentView: View {
                         : Color.clear,
                     in: RoundedRectangle(cornerRadius: 24)
                 )
+                .focusSection()
             }
 
             library
                 .frame(maxHeight: .infinity, alignment: .top)
+                .focusSection()
         }
         .padding(.horizontal, 54)
         .padding(.top, selectedCategoryID == nil ? 6 : 30)
@@ -1583,7 +1634,7 @@ struct ContentView: View {
                         channels: visibleItems,
                         categoryName: categoryName,
                         initialFocusedChannelID: lastFocusedItemByCategory[categoryFocusKey],
-                        livePreviewEnabled: appSettings.livePreviewEnabled,
+                        livePreviewEnabled: appSettings.livePreviewEnabled && !isLowDataActive,
                         livePreviewMuted: appSettings.livePreviewMuted,
                         liveCachingMs: appSettings.liveCachingMs,
                         onFocusChange: { channelID in
@@ -1719,6 +1770,7 @@ private struct OzButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 14
     var horizontalPadding: CGFloat = 22
     var verticalPadding: CGFloat = 12
+    var focusScale: CGFloat = 1.04
 
     func makeBody(configuration: Configuration) -> some View {
         BodyView(
@@ -1726,7 +1778,8 @@ private struct OzButtonStyle: ButtonStyle {
             variant: variant,
             cornerRadius: cornerRadius,
             horizontalPadding: horizontalPadding,
-            verticalPadding: verticalPadding
+            verticalPadding: verticalPadding,
+            focusScale: focusScale
         )
     }
 
@@ -1739,6 +1792,7 @@ private struct OzButtonStyle: ButtonStyle {
         let cornerRadius: CGFloat
         let horizontalPadding: CGFloat
         let verticalPadding: CGFloat
+        let focusScale: CGFloat
 
         private var fillColor: Color {
             switch variant {
@@ -1788,7 +1842,7 @@ private struct OzButtonStyle: ButtonStyle {
                     radius: isFocused ? 14 : 0,
                     y: isFocused ? 4 : 0
                 )
-                .scaleEffect(configuration.isPressed ? 0.97 : (isFocused ? 1.04 : 1.0))
+                .scaleEffect(configuration.isPressed ? 0.985 : (isFocused ? focusScale : 1.0))
                 .animation(.easeOut(duration: 0.14), value: isFocused)
                 .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
                 .focusEffectDisabled()
@@ -2369,6 +2423,7 @@ private struct LiveChannelBrowserView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .focusSection()
         .task(id: previewChannel?.id) {
             stopPreview()
             previewEPG = []
@@ -2615,6 +2670,9 @@ private struct LiveChannelBrowserView: View {
 private struct SeriesDetailsView: View {
     @Environment(\.appLanguage) private var lang
     @State private var details: SeriesDetails?
+    @State private var mediaInfo: MediaInfoDetails?
+    @State private var isLoadingMediaInfo = true
+    @State private var showingParentsGuide = false
     @State private var selectedSeason: String?
     @State private var errorMessage: String?
     @FocusState private var focusedEpisodeID: String?
@@ -2622,15 +2680,21 @@ private struct SeriesDetailsView: View {
     let series: StreamItem
     let historyEntry: WatchHistoryEntry?
     let isFavourite: Bool
+    let maxMovieRating: String
     let initialFocusedEpisodeID: String?
     let onEpisodeFocusChange: (String) -> Void
     let onToggleFavourite: (StreamItem) -> Void
     let loadDetails: () async throws -> SeriesDetails
+    let loadMediaInfo: (SeriesDetails?) async -> MediaInfoDetails
     let onBack: () -> Void
-    let onPlayEpisode: (StreamItem, String?, [StreamItem], StreamItem, Bool) -> Void
+    let onPlayEpisode: (StreamItem, String?, [StreamItem], StreamItem, Bool, Bool) -> Void
 
     private var activeSeason: String? {
         selectedSeason ?? details?.seasons.first
+    }
+
+    private var isRestricted: Bool {
+        ParentalRatingGuard.isRestricted(ageRating: mediaInfo?.parentsGuide?.ageRating, maxAllowed: maxMovieRating)
     }
 
     private var resolvedSeries: StreamItem {
@@ -2650,16 +2714,20 @@ private struct SeriesDetailsView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 28) {
-                    Button {
-                        onBack()
-                    } label: {
-                        Label(L10n.t("Back", language: lang), systemImage: "chevron.left")
-                            .font(.system(size: 26, weight: .semibold))
+                    HStack {
+                        Button {
+                            onBack()
+                        } label: {
+                            Label(L10n.t("Back", language: lang), systemImage: "chevron.left")
+                                .font(.system(size: 26, weight: .semibold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
+                        Spacer()
                     }
-                    .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
+                    .focusSection()
 
                     HStack(alignment: .top, spacing: 36) {
-                        AsyncImage(url: details?.info?.cover ?? series.artwork) { image in
+                        AsyncImage(url: details?.info?.cover ?? mediaInfo?.artwork ?? series.artwork) { image in
                             image.resizable().scaledToFill()
                         } placeholder: {
                             RoundedRectangle(cornerRadius: 18)
@@ -2669,14 +2737,19 @@ private struct SeriesDetailsView: View {
                         .frame(width: 230, height: 325)
                         .clipShape(RoundedRectangle(cornerRadius: 18))
 
-                        VStack(alignment: .leading, spacing: 18) {
-                            Text(details?.info?.name ?? series.name)
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text(details?.info?.name ?? mediaInfo?.title ?? series.name)
                                 .font(.system(size: 44, weight: .bold, design: .rounded))
-                            if let plot = details?.info?.plot, !plot.isEmpty {
+
+                            if let mediaInfo {
+                                MediaMetadataChipsBar(info: mediaInfo)
+                            }
+
+                            if let plot = details?.info?.plot ?? mediaInfo?.plot, !plot.isEmpty {
                                 Text(plot)
-                                    .font(.system(size: 26))
-                                    .foregroundStyle(.white.opacity(0.80))
-                                    .lineLimit(4)
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(.white.opacity(0.82))
+                                    .lineLimit(3)
                             }
 
                             HStack(spacing: 18) {
@@ -2684,13 +2757,15 @@ private struct SeriesDetailsView: View {
                                     Button {
                                         let episodes = details?.allEpisodes ?? [episode]
                                         let season = historyEntry.seasonNumber ?? details?.seasonNumber(containing: episode.id)
-                                        onPlayEpisode(episode, season, episodes, resolvedSeries, false)
+                                        onPlayEpisode(episode, season, episodes, resolvedSeries, false, isRestricted)
                                     } label: {
                                         Label(
-                                            historyEntry.isCompleted
-                                                ? L10n.format("Watch {1}", episode.episodeTitle(), language: lang)
-                                                : L10n.format("Continue {1}", episode.episodeTitle(), language: lang),
-                                            systemImage: "play.fill"
+                                            isRestricted
+                                                ? L10n.t("Restricted · Enter PIN to Play", language: lang)
+                                                : (historyEntry.isCompleted
+                                                    ? L10n.format("Watch {1}", episode.episodeTitle(), language: lang)
+                                                    : L10n.format("Continue {1}", episode.episodeTitle(), language: lang)),
+                                            systemImage: isRestricted ? "lock.fill" : "play.fill"
                                         )
                                         .font(.system(size: 24, weight: .bold))
                                     }
@@ -2708,6 +2783,26 @@ private struct SeriesDetailsView: View {
                                     .foregroundStyle(isFavourite ? .pink : .white)
                                 }
                                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 24, verticalPadding: 14))
+
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showingParentsGuide.toggle()
+                                    }
+                                } label: {
+                                    let badgeSuffix: String = {
+                                        if let cert = mediaInfo?.parentsGuide?.ageRating {
+                                            return " · \(cert)"
+                                        }
+                                        return ""
+                                    }()
+                                    Label(
+                                        "\(L10n.t("Parents Guide", language: lang))\(badgeSuffix)",
+                                        systemImage: "shield.lefthalf.filled"
+                                    )
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .foregroundStyle(showingParentsGuide ? .cyan : .white)
+                                }
+                                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 24, verticalPadding: 14))
                             }
 
                             if details == nil && errorMessage == nil {
@@ -2722,6 +2817,13 @@ private struct SeriesDetailsView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .focusSection()
+
+                    if showingParentsGuide {
+                        ParentsGuideCardView(info: mediaInfo, isLoading: isLoadingMediaInfo)
+                            .focusable()
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
                     if let details, !details.seasons.isEmpty {
@@ -2747,6 +2849,7 @@ private struct SeriesDetailsView: View {
                             }
                             .padding(.vertical, 6)
                         }
+                        .focusSection()
 
                         let hasEpisodeSnapshots = seasonEpisodes.contains { $0.artwork != nil }
                         LazyVGrid(
@@ -2758,7 +2861,7 @@ private struct SeriesDetailsView: View {
                                 let isCurrentEpisode = historyEntry?.episode?.id == episode.id
                                 Button {
                                     onEpisodeFocusChange(episode.id)
-                                    onPlayEpisode(episode, activeSeason, allEpisodes, resolvedSeries, false)
+                                    onPlayEpisode(episode, activeSeason, allEpisodes, resolvedSeries, false, isRestricted)
                                 } label: {
                                     if hasEpisodeSnapshots {
                                         ZStack(alignment: .bottomLeading) {
@@ -2900,7 +3003,7 @@ private struct SeriesDetailsView: View {
                                     if isCurrentEpisode, (historyEntry?.resumeSeconds ?? 0) > 0 {
                                         Button {
                                             onEpisodeFocusChange(episode.id)
-                                            onPlayEpisode(episode, activeSeason, allEpisodes, resolvedSeries, true)
+                                            onPlayEpisode(episode, activeSeason, allEpisodes, resolvedSeries, true, isRestricted)
                                         } label: {
                                             Label(L10n.t("Start from Beginning", language: lang), systemImage: "gobackward")
                                         }
@@ -2909,6 +3012,7 @@ private struct SeriesDetailsView: View {
                             }
                         }
                         .id(activeSeason)
+                        .focusSection()
                     }
                 }
                 .padding(.horizontal, 54)
@@ -2919,9 +3023,11 @@ private struct SeriesDetailsView: View {
                         onEpisodeFocusChange(newValue)
                     }
                 }
-                .task {
+                .task(id: series.id) {
+                    var loadedDetails: SeriesDetails?
                     do {
                         let loaded = try await loadDetails()
+                        loadedDetails = loaded
                         details = loaded
                         let targetEpisodeID = initialFocusedEpisodeID ?? historyEntry?.episode?.id
                         if let targetEpisodeID, let targetSeason = loaded.seasonNumber(containing: targetEpisodeID) {
@@ -2940,35 +3046,18 @@ private struct SeriesDetailsView: View {
                     } catch {
                         errorMessage = error.localizedDescription
                     }
+                    isLoadingMediaInfo = true
+                    mediaInfo = await loadMediaInfo(loadedDetails)
+                    isLoadingMediaInfo = false
                 }
             }
         }
     }
 }
 
-private struct MovieDetailsView: View {
+private struct MediaMetadataChipsBar: View {
     @Environment(\.appLanguage) private var lang
-    @State private var info: MediaInfoDetails?
-    @State private var isLoading = true
-    @FocusState private var focusedPlay: Bool
-
-    let movie: StreamItem
-    let historyEntry: WatchHistoryEntry?
-    let isFavourite: Bool
-    let maxMovieRating: String
-    let onToggleFavourite: () -> Void
-    let loadDetails: () async -> MediaInfoDetails
-    let onBack: () -> Void
-    let onPlay: (Bool, Bool) -> Void
-
-    private var isRestricted: Bool {
-        ParentalRatingGuard.isRestricted(ageRating: info?.parentsGuide?.ageRating, maxAllowed: maxMovieRating)
-    }
-
-    private var canResume: Bool {
-        guard let historyEntry else { return false }
-        return !historyEntry.isCompleted && historyEntry.resumeSeconds >= 10
-    }
+    let info: MediaInfoDetails
 
     private func formattedVotes(_ votes: Int) -> String {
         if votes >= 1_000_000 {
@@ -2980,179 +3069,8 @@ private struct MovieDetailsView: View {
         return "\(votes)"
     }
 
-    private func safetyBadgeColor(for score: Int) -> Color {
-        if score >= 75 { return Color(red: 0.18, green: 0.84, blue: 0.44) }
-        if score >= 50 { return .orange }
-        return Color(red: 0.96, green: 0.28, blue: 0.26)
-    }
-
-    var body: some View {
-        ZStack {
-            Color(red: 0.035, green: 0.045, blue: 0.075).ignoresSafeArea()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
-                    Button {
-                        onBack()
-                    } label: {
-                        Label(L10n.t("Back", language: lang), systemImage: "chevron.left")
-                            .font(.system(size: 26, weight: .semibold))
-                    }
-                    .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
-
-                    HStack(alignment: .top, spacing: 40) {
-                        AsyncImage(url: info?.artwork ?? movie.artwork) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .fill(.white.opacity(0.08))
-                                .overlay(
-                                    Image(systemName: "film")
-                                        .font(.system(size: 64))
-                                        .foregroundStyle(.white.opacity(0.45))
-                                )
-                        }
-                        .frame(width: 260, height: 380)
-                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .stroke(.white.opacity(0.14), lineWidth: 1.5)
-                        )
-
-                        VStack(alignment: .leading, spacing: 18) {
-                            Text(info?.title ?? movie.name)
-                                .font(.system(size: 44, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white)
-                                .lineLimit(2)
-
-                            HStack(spacing: 12) {
-                                if let year = info?.releaseYear {
-                                    metadataChip(year, tint: .white.opacity(0.88))
-                                }
-                                if let cert = info?.parentsGuide?.ageRating {
-                                    metadataChip(cert, tint: .orange, filled: true)
-                                }
-                                if let age = info?.parentsGuide?.recommendedAge {
-                                    metadataChip(L10n.format("Ages {1}", age, language: lang), tint: .cyan)
-                                }
-                                if let rating = info?.rating {
-                                    let voteSuffix = info?.imdbVotes.map { " (\(formattedVotes($0)))" } ?? ""
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "star.fill")
-                                            .foregroundStyle(.yellow)
-                                        Text("\(rating) IMDb\(voteSuffix)")
-                                            .foregroundStyle(.white)
-                                    }
-                                    .font(.system(size: 21, weight: .bold, design: .rounded))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 6)
-                                    .background(.yellow.opacity(0.16), in: Capsule())
-                                }
-                                if let rt = info?.rottenTomatoesScore {
-                                    metadataChip("RT \(rt)%", tint: Color(red: 0.96, green: 0.34, blue: 0.30))
-                                }
-                                if let duration = info?.duration {
-                                    metadataChip(duration, tint: .white.opacity(0.78))
-                                }
-                            }
-
-                            if let genre = info?.genre {
-                                Text(genre)
-                                    .font(.system(size: 22, weight: .semibold))
-                                    .foregroundStyle(.cyan)
-                                    .lineLimit(1)
-                            }
-
-                            if isLoading {
-                                HStack(spacing: 14) {
-                                    ProgressView().tint(.cyan)
-                                    Text(L10n.t("Loading IMDb details & Parents Guide…", language: lang))
-                                        .font(.system(size: 23, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.75))
-                                }
-                            } else if let plot = info?.plot {
-                                Text(plot)
-                                    .font(.system(size: 24))
-                                    .foregroundStyle(.white.opacity(0.88))
-                                    .lineLimit(5)
-                            }
-
-                            if let cast = info?.cast {
-                                Text(L10n.format("Cast: {1}", cast, language: lang))
-                                    .font(.system(size: 21, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.78))
-                                    .lineLimit(2)
-                            }
-
-                            if let director = info?.director {
-                                Text(L10n.format("Director: {1}", director, language: lang))
-                                    .font(.system(size: 21, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.72))
-                                    .lineLimit(1)
-                            }
-
-                            HStack(spacing: 18) {
-                                Button {
-                                    onPlay(false, isRestricted)
-                                } label: {
-                                    Label(
-                                        L10n.t(
-                                            isRestricted
-                                                ? "Restricted · Enter PIN to Play"
-                                                : (canResume ? "Continue Watching" : "Play Movie"),
-                                            language: lang
-                                        ),
-                                        systemImage: isRestricted ? "lock.fill" : "play.fill"
-                                    )
-                                    .font(.system(size: 25, weight: .bold))
-                                }
-                                .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 15, horizontalPadding: 28, verticalPadding: 15))
-                                .focused($focusedPlay)
-
-                                if canResume {
-                                    Button {
-                                        onPlay(true, isRestricted)
-                                    } label: {
-                                        Label(L10n.t("Start from Beginning", language: lang), systemImage: "gobackward")
-                                            .font(.system(size: 23, weight: .semibold))
-                                    }
-                                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 22, verticalPadding: 15))
-                                }
-
-                                Button {
-                                    onToggleFavourite()
-                                } label: {
-                                    Label(
-                                        L10n.t(isFavourite ? "Favourited" : "Add to Favourites", language: lang),
-                                        systemImage: isFavourite ? "heart.fill" : "heart"
-                                    )
-                                    .font(.system(size: 23, weight: .semibold))
-                                    .foregroundStyle(isFavourite ? .pink : .white)
-                                }
-                                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 22, verticalPadding: 15))
-                            }
-                            .padding(.top, 6)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    parentsGuideSection
-                }
-                .padding(.horizontal, 54)
-                .padding(.vertical, 34)
-            }
-        }
-        .onAppear {
-            focusedPlay = true
-        }
-        .task(id: movie.id) {
-            isLoading = true
-            info = await loadDetails()
-            isLoading = false
-        }
-    }
-
     @ViewBuilder
-    private func metadataChip(_ text: String, tint: Color, filled: Bool = false) -> some View {
+    private func chip(_ text: String, tint: Color, filled: Bool = false) -> some View {
         Text(text)
             .font(.system(size: 20, weight: .bold, design: .rounded))
             .foregroundStyle(filled ? .black : tint)
@@ -3161,8 +3079,52 @@ private struct MovieDetailsView: View {
             .background(filled ? tint : tint.opacity(0.14), in: Capsule())
     }
 
-    @ViewBuilder
-    private var parentsGuideSection: some View {
+    var body: some View {
+        HStack(spacing: 12) {
+            if let year = info.releaseYear {
+                chip(year, tint: .white.opacity(0.88))
+            }
+            if let cert = info.parentsGuide?.ageRating {
+                chip(cert, tint: .orange, filled: true)
+            }
+            if let age = info.parentsGuide?.recommendedAge {
+                chip(L10n.format("Ages {1}", age, language: lang), tint: .cyan)
+            }
+            if let rating = info.rating {
+                let voteSuffix = info.imdbVotes.map { " (\(formattedVotes($0)))" } ?? ""
+                HStack(spacing: 6) {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(.yellow)
+                    Text("\(rating) IMDb\(voteSuffix)")
+                        .foregroundStyle(.white)
+                }
+                .font(.system(size: 21, weight: .bold, design: .rounded))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.yellow.opacity(0.16), in: Capsule())
+            }
+            if let rt = info.rottenTomatoesScore {
+                chip("RT \(rt)%", tint: Color(red: 0.96, green: 0.34, blue: 0.30))
+            }
+            if let duration = info.duration {
+                chip(duration, tint: .white.opacity(0.78))
+            }
+        }
+    }
+}
+
+private struct ParentsGuideCardView: View {
+    @Environment(\.appLanguage) private var lang
+    let info: MediaInfoDetails?
+    let isLoading: Bool
+
+    private func safetyBadgeColor(for score: Int) -> Color {
+        if score >= 75 { return Color(red: 0.18, green: 0.84, blue: 0.44) }
+        if score >= 50 { return .orange }
+        return Color(red: 0.96, green: 0.28, blue: 0.26)
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
                 Label(L10n.t("Parents Guide & Content Advisory", language: lang), systemImage: "shield.lefthalf.filled")
@@ -3250,6 +3212,175 @@ private struct MovieDetailsView: View {
                         .stroke(.white.opacity(0.11), lineWidth: 1.5)
                 )
         )
+    }
+}
+
+private struct MovieDetailsView: View {
+    @Environment(\.appLanguage) private var lang
+    @State private var info: MediaInfoDetails?
+    @State private var isLoading = true
+    @FocusState private var focusedPlay: Bool
+
+    let movie: StreamItem
+    let historyEntry: WatchHistoryEntry?
+    let isFavourite: Bool
+    let maxMovieRating: String
+    let onToggleFavourite: () -> Void
+    let loadDetails: () async -> MediaInfoDetails
+    let onBack: () -> Void
+    let onPlay: (Bool, Bool) -> Void
+
+    private var isRestricted: Bool {
+        ParentalRatingGuard.isRestricted(ageRating: info?.parentsGuide?.ageRating, maxAllowed: maxMovieRating)
+    }
+
+    private var canResume: Bool {
+        guard let historyEntry else { return false }
+        return !historyEntry.isCompleted && historyEntry.resumeSeconds >= 10
+    }
+
+    var body: some View {
+        ZStack {
+            Color(red: 0.035, green: 0.045, blue: 0.075).ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 28) {
+                    HStack {
+                        Button {
+                            onBack()
+                        } label: {
+                            Label(L10n.t("Back", language: lang), systemImage: "chevron.left")
+                                .font(.system(size: 26, weight: .semibold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
+                        Spacer()
+                    }
+                    .focusSection()
+
+                    HStack(alignment: .top, spacing: 40) {
+                        AsyncImage(url: info?.artwork ?? movie.artwork) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(.white.opacity(0.08))
+                                .overlay(
+                                    Image(systemName: "film")
+                                        .font(.system(size: 64))
+                                        .foregroundStyle(.white.opacity(0.45))
+                                )
+                        }
+                        .frame(width: 260, height: 380)
+                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .stroke(.white.opacity(0.14), lineWidth: 1.5)
+                        )
+
+                        VStack(alignment: .leading, spacing: 18) {
+                            Text(info?.title ?? movie.name)
+                                .font(.system(size: 44, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+
+                            if let info {
+                                MediaMetadataChipsBar(info: info)
+                            }
+
+                            if let genre = info?.genre {
+                                Text(genre)
+                                    .font(.system(size: 22, weight: .semibold))
+                                    .foregroundStyle(.cyan)
+                                    .lineLimit(1)
+                            }
+
+                            if isLoading {
+                                HStack(spacing: 14) {
+                                    ProgressView().tint(.cyan)
+                                    Text(L10n.t("Loading IMDb details & Parents Guide…", language: lang))
+                                        .font(.system(size: 23, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                }
+                            } else if let plot = info?.plot {
+                                Text(plot)
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(.white.opacity(0.88))
+                                    .lineLimit(5)
+                            }
+
+                            if let cast = info?.cast {
+                                Text(L10n.format("Cast: {1}", cast, language: lang))
+                                    .font(.system(size: 21, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.78))
+                                    .lineLimit(2)
+                            }
+
+                            if let director = info?.director {
+                                Text(L10n.format("Director: {1}", director, language: lang))
+                                    .font(.system(size: 21, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.72))
+                                    .lineLimit(1)
+                            }
+
+                            HStack(spacing: 18) {
+                                Button {
+                                    onPlay(false, isRestricted)
+                                } label: {
+                                    Label(
+                                        L10n.t(
+                                            isRestricted
+                                                ? "Restricted · Enter PIN to Play"
+                                                : (canResume ? "Continue Watching" : "Play Movie"),
+                                            language: lang
+                                        ),
+                                        systemImage: isRestricted ? "lock.fill" : "play.fill"
+                                    )
+                                    .font(.system(size: 25, weight: .bold))
+                                }
+                                .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 15, horizontalPadding: 28, verticalPadding: 15))
+                                .focused($focusedPlay)
+
+                                if canResume {
+                                    Button {
+                                        onPlay(true, isRestricted)
+                                    } label: {
+                                        Label(L10n.t("Start from Beginning", language: lang), systemImage: "gobackward")
+                                            .font(.system(size: 23, weight: .semibold))
+                                    }
+                                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 22, verticalPadding: 15))
+                                }
+
+                                Button {
+                                    onToggleFavourite()
+                                } label: {
+                                    Label(
+                                        L10n.t(isFavourite ? "Favourited" : "Add to Favourites", language: lang),
+                                        systemImage: isFavourite ? "heart.fill" : "heart"
+                                    )
+                                    .font(.system(size: 23, weight: .semibold))
+                                    .foregroundStyle(isFavourite ? .pink : .white)
+                                }
+                                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 22, verticalPadding: 15))
+                            }
+                            .padding(.top, 6)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .focusSection()
+
+                    ParentsGuideCardView(info: info, isLoading: isLoading)
+                        .focusable()
+                }
+                .padding(.horizontal, 54)
+                .padding(.vertical, 34)
+            }
+        }
+        .onAppear {
+            focusedPlay = true
+        }
+        .task(id: movie.id) {
+            isLoading = true
+            info = await loadDetails()
+            isLoading = false
+        }
     }
 }
 
@@ -3560,6 +3691,7 @@ private struct ProviderSettingsView: View {
                             .padding(.vertical, 4)
                         }
                     }
+                    .focusSection()
                 }
 
                 HStack(spacing: 18) {
@@ -3607,6 +3739,7 @@ private struct ProviderSettingsView: View {
                     .buttonStyle(OzButtonStyle(variant: .primary))
                     .disabled(!draft.isComplete)
                 }
+                .focusSection()
 
                 Text(L10n.t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions.", language: lang))
                     .font(.system(size: 17))
@@ -3784,7 +3917,8 @@ private struct SettingsView: View {
     let onResetLearnedTimings: () -> Void
 
     @State private var feedbackMessage: String?
-    @FocusState private var focusedLanguageButton: Bool
+    @State private var showAdvanced = false
+    @FocusState private var focusedPrimaryButton: Bool
 
     private func t(_ key: String) -> String {
         L10n.t(key, language: lang)
@@ -3834,10 +3968,6 @@ private struct SettingsView: View {
         }
     }
 
-    private func aspectLabel(_ raw: String) -> String {
-        raw == "default" ? t("Auto (Default)") : raw
-    }
-
     private func startScreenLabel(_ raw: String) -> String {
         switch raw {
         case "live": return t("Live TV")
@@ -3856,19 +3986,9 @@ private struct SettingsView: View {
         }
     }
 
-    private func speedLabel(_ speed: Double) -> String {
-        speed == 1.0 ? "1.0×" : String(format: "%.2g×", speed)
-    }
-
     private func audioDelayLabel(_ ms: Int) -> String {
         if ms == 0 { return "0 ms" }
         return ms > 0 ? "+\(ms) ms" : "\(ms) ms"
-    }
-
-    private func sleepTimerLabel(_ minutes: Int) -> String {
-        if minutes == 0 { return t("Off") }
-        if minutes < 0 { return t("End of Episode") }
-        return "\(minutes)m"
     }
 
     private func movieRatingLimitLabel(_ raw: String) -> String {
@@ -3930,75 +4050,10 @@ private struct SettingsView: View {
                                 .background(.cyan.opacity(0.14), in: Capsule())
                         }
                     }
+                    .focusSection()
 
-                    settingsSection(t("LANGUAGE"), icon: "globe") {
-                        HStack(spacing: 24) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(t("App Language"))
-                                    .font(.system(size: 24, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                Text(t("Switch interface language immediately (Arabic enables right-to-left layout)"))
-                                    .font(.system(size: 19))
-                                    .foregroundStyle(.white.opacity(0.62))
-                            }
-                            Spacer()
-                            Button(appLanguageLabel(settings.appLanguage)) {
-                                let allCodes = AppLanguage.allCases.map(\.rawValue)
-                                settings.appLanguage = cycle(settings.appLanguage, in: allCodes)
-                            }
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
-                            .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 14, horizontalPadding: 24, verticalPadding: 11))
-                            .focused($focusedLanguageButton)
-                        }
-                        .padding(.vertical, 4)
-                    }
-
-                    settingsSection(t("STARTUP & APPEARANCE"), icon: "sparkles") {
-                        settingRow(
-                            title: t("Start Screen on Launch"),
-                            subtitle: t("Choose which screen opens automatically when launching OzOTV"),
-                            value: startScreenLabel(settings.startScreen)
-                        ) {
-                            settings.startScreen = cycle(settings.startScreen, in: ["home", "live", "favourites", "lastChannel"])
-                        }
-                        settingRow(
-                            title: t("Default Category Sort"),
-                            subtitle: t("Default order for Movies and Series inside categories"),
-                            value: t(settings.defaultSortAlphabetically ? "A–Z" : "Provider Order")
-                        ) {
-                            settings.defaultSortAlphabetically.toggle()
-                        }
-                        settingRow(
-                            title: t("Continue Watching on Home"),
-                            subtitle: t("Show or hide the Continue Watching shelf on the Home screen"),
-                            value: t(settings.showContinueWatchingOnHome ? "Show" : "Hide")
-                        ) {
-                            settings.showContinueWatchingOnHome.toggle()
-                        }
-                        settingRow(
-                            title: t("Accent Theme"),
-                            subtitle: t("Customize highlight borders and primary buttons across the app"),
-                            value: themeLabel(settings.accentTheme)
-                        ) {
-                            settings.accentTheme = cycle(settings.accentTheme, in: ["cyan", "crimson", "amber", "emerald"])
-                        }
-                        settingRow(
-                            title: t("Top Shelf Style"),
-                            subtitle: t("Choose Apple TV Home Screen banner layout"),
-                            value: t(settings.topShelfStyle == "poster" ? "Poster Shelf" : "Cinema Carousel")
-                        ) {
-                            settings.topShelfStyle = settings.topShelfStyle == "poster" ? "carousel" : "poster"
-                        }
-                        settingRow(
-                            title: t("Top Shelf Content"),
-                            subtitle: t("Choose what appears on the Apple TV Home Screen"),
-                            value: t(settings.topShelfContent == "personal" ? "My History & Favourites Only" : "Continue Watching & Featured")
-                        ) {
-                            settings.topShelfContent = settings.topShelfContent == "personal" ? "featured" : "personal"
-                        }
-                    }
-
-                    settingsSection(t("PROVIDER & SYNC"), icon: "server.rack") {
+                    // 1. Provider & Library
+                    settingsSection(t("PROVIDER & LIBRARY"), icon: "server.rack") {
                         HStack(spacing: 24) {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(credentials.server.isEmpty ? t("No provider configured") : credentials.server)
@@ -4021,6 +4076,7 @@ private struct SettingsView: View {
                                     .font(.system(size: 22, weight: .bold))
                             }
                             .buttonStyle(OzButtonStyle(variant: .primary))
+                            .focused($focusedPrimaryButton)
 
                             Button {
                                 onSignOutProvider()
@@ -4031,23 +4087,23 @@ private struct SettingsView: View {
                             }
                             .buttonStyle(OzButtonStyle(variant: .secondary))
                         }
+                        .focusSection()
+
+                        settingRow(
+                            title: t("Refresh Library Now"),
+                            subtitle: refreshLibrarySubtitle,
+                            value: t(isRefreshingLibrary ? "Refreshing…" : "Refresh Now"),
+                            disabled: isRefreshingLibrary || !credentials.isComplete
+                        ) {
+                            Task {
+                                await onRefreshLibrary()
+                                feedbackMessage = t("Library refreshed")
+                            }
+                        }
                     }
 
-                    settingsSection(t("PLAYBACK & PLAYER"), icon: "play.rectangle.fill") {
-                        settingRow(
-                            title: t("Skip Step Duration"),
-                            subtitle: t("Jump size for the player's - / + skip buttons"),
-                            value: formatSecondsLabel(settings.skipStepSeconds)
-                        ) {
-                            settings.skipStepSeconds = cycle(settings.skipStepSeconds, in: [30, 60, 120, 300])
-                        }
-                        settingRow(
-                            title: t("Default Aspect Ratio"),
-                            subtitle: t("Applied automatically when a stream starts"),
-                            value: aspectLabel(settings.defaultAspectRatio)
-                        ) {
-                            settings.defaultAspectRatio = cycle(settings.defaultAspectRatio, in: ["default", "16:9", "4:3"])
-                        }
+                    // 2. Everyday Playback Essentials
+                    settingsSection(t("PLAYBACK"), icon: "play.rectangle.fill") {
                         settingRow(
                             title: t("Preferred Audio Language"),
                             subtitle: t("Automatically selects a matching audio track when available"),
@@ -4070,65 +4126,48 @@ private struct SettingsView: View {
                             settings.subtitleSize = cycle(settings.subtitleSize, in: ["small", "medium", "large"])
                         }
                         settingRow(
-                            title: t("Live Channel Preview on Focus"),
-                            subtitle: t("Play live video inside the right preview panel while browsing"),
-                            value: t(settings.livePreviewEnabled ? "On" : "Off")
+                            title: t("Low Data Mode"),
+                            subtitle: t("Auto-switch to lower-quality streams, cap adaptive HLS bitrate, and pause live previews & background refreshes"),
+                            value: t(settings.lowDataMode == "on" ? "Always On" : (settings.lowDataMode == "cellular" ? "Auto (Cellular / System)" : "Off"))
                         ) {
-                            settings.livePreviewEnabled.toggle()
-                        }
-                        if settings.livePreviewEnabled {
-                            settingRow(
-                                title: t("Mute Live Preview"),
-                                subtitle: t("Keep channel preview silent until opened full-screen"),
-                                value: t(settings.livePreviewMuted ? "Muted" : "Audio On")
-                            ) {
-                                settings.livePreviewMuted.toggle()
-                            }
+                            settings.lowDataMode = cycle(settings.lowDataMode, in: ["off", "cellular", "on"])
                         }
                         settingRow(
-                            title: t("Live Buffer / Caching"),
-                            subtitle: t("Increase if live channels stutter on your connection"),
-                            value: cachingLabel(settings.liveCachingMs)
+                            title: t("Auto-Play Next Episode"),
+                            subtitle: t("Automatically start the next episode in the final 15 seconds"),
+                            value: t(settings.autoPlayNextEpisode ? "On" : "Off")
                         ) {
-                            settings.liveCachingMs = cycle(settings.liveCachingMs, in: [600, 1500, 3000])
-                        }
-                        settingRow(
-                            title: t("Player HUD Auto-Hide"),
-                            subtitle: t("How long controls stay visible before fading out"),
-                            value: "\(settings.hudAutoHideSeconds)s"
-                        ) {
-                            settings.hudAutoHideSeconds = cycle(settings.hudAutoHideSeconds, in: [4, 6, 10])
-                        }
-                        settingRow(
-                            title: t("VOD Playback Speed"),
-                            subtitle: t("Default speed for Movies and Series"),
-                            value: speedLabel(settings.defaultPlaybackSpeed)
-                        ) {
-                            settings.defaultPlaybackSpeed = cycle(settings.defaultPlaybackSpeed, in: [1.0, 1.25, 1.5])
-                        }
-                        settingRow(
-                            title: t("Hardware Decoding"),
-                            subtitle: t("Switch to Software Fallback if a stream stutters or shows artifacts"),
-                            value: t(settings.hardwareDecoding ? "Auto (Recommended)" : "Software Fallback")
-                        ) {
-                            settings.hardwareDecoding.toggle()
-                        }
-                        settingRow(
-                            title: t("Audio Delay Offset"),
-                            subtitle: t("Fine-tune lip-sync for Bluetooth headphones or soundbars"),
-                            value: audioDelayLabel(settings.audioDelayMs)
-                        ) {
-                            settings.audioDelayMs = cycle(settings.audioDelayMs, in: [0, 100, 200, 300, 500, -500, -300, -200, -100])
-                        }
-                        settingRow(
-                            title: t("Sleep Timer"),
-                            subtitle: t("Automatically stop playback after a set time"),
-                            value: sleepTimerLabel(settings.sleepTimerMinutes)
-                        ) {
-                            settings.sleepTimerMinutes = cycle(settings.sleepTimerMinutes, in: [0, 15, 30, 60, -1])
+                            settings.autoPlayNextEpisode.toggle()
                         }
                     }
 
+                    // 3. Appearance & Language
+                    settingsSection(t("APPEARANCE & LANGUAGE"), icon: "sparkles") {
+                        settingRow(
+                            title: t("App Language"),
+                            subtitle: t("Switch interface language immediately (Arabic enables right-to-left layout)"),
+                            value: appLanguageLabel(settings.appLanguage)
+                        ) {
+                            let allCodes = AppLanguage.allCases.map(\.rawValue)
+                            settings.appLanguage = cycle(settings.appLanguage, in: allCodes)
+                        }
+                        settingRow(
+                            title: t("Accent Theme"),
+                            subtitle: t("Customize highlight borders and primary buttons across the app"),
+                            value: themeLabel(settings.accentTheme)
+                        ) {
+                            settings.accentTheme = cycle(settings.accentTheme, in: ["cyan", "crimson", "amber", "emerald"])
+                        }
+                        settingRow(
+                            title: t("Top Shelf Style"),
+                            subtitle: t("Choose Apple TV Home Screen banner layout"),
+                            value: t(settings.topShelfStyle == "poster" ? "Poster Shelf" : "Cinema Carousel")
+                        ) {
+                            settings.topShelfStyle = settings.topShelfStyle == "poster" ? "carousel" : "poster"
+                        }
+                    }
+
+                    // 4. Family & Parental Controls
                     settingsSection(t("FAMILY & PARENTAL CONTROL"), icon: "lock.shield.fill") {
                         settingRow(
                             title: t("Parental Control PIN"),
@@ -4148,85 +4187,143 @@ private struct SettingsView: View {
                         }
                     }
 
-                    settingsSection(t("SERIES & CREDITS SKIPPING"), icon: "forward.frame.fill") {
+                    // 5. Collapsed Advanced Section (power-user & troubleshooting knobs)
+                    settingsSection(t("ADVANCED"), icon: "slider.horizontal.3") {
                         settingRow(
-                            title: t("End Credits / Up Next Lead Time"),
-                            subtitle: t("How early before the end to show the Next Episode card"),
-                            value: formatSecondsLabel(settings.endCreditsLeadSeconds)
+                            title: t("Advanced Settings"),
+                            subtitle: t("Startup, previews, buffering, audio delay & data"),
+                            value: t(showAdvanced ? "Hide" : "Show")
                         ) {
-                            settings.endCreditsLeadSeconds = cycle(settings.endCreditsLeadSeconds, in: [0, 60, 120, 240])
-                        }
-                        settingRow(
-                            title: t("Auto-Play Next Episode"),
-                            subtitle: t("Automatically start the next episode in the final 15 seconds"),
-                            value: t(settings.autoPlayNextEpisode ? "On" : "Off")
-                        ) {
-                            settings.autoPlayNextEpisode.toggle()
-                        }
-                        settingRow(
-                            title: t("Skip Card Auto-Dismiss"),
-                            subtitle: t("Automatically hide skip cards if no button is pressed"),
-                            value: formatSecondsLabel(settings.skipCardDismissSeconds, zeroLabel: "Never")
-                        ) {
-                            settings.skipCardDismissSeconds = cycle(settings.skipCardDismissSeconds, in: [15, 30, 0])
-                        }
-                        settingRow(
-                            title: t("Learned Series Timings"),
-                            subtitle: t("Per-series intro and credits lengths learned from your skips"),
-                            value: learnedSeriesCount > 0 ? tf("Reset ({1})", "\(learnedSeriesCount)") : t("None Saved"),
-                            disabled: learnedSeriesCount == 0
-                        ) {
-                            onResetLearnedTimings()
-                            feedbackMessage = t("Learned series timings reset")
-                        }
-                    }
-
-                    settingsSection(t("LIBRARY & DATA"), icon: "square.stack.3d.up.fill") {
-                        settingRow(
-                            title: t("Library Auto-Refresh"),
-                            subtitle: t("How often OzOTV re-downloads your provider catalog"),
-                            value: libraryRefreshLabel(settings.libraryRefreshHours)
-                        ) {
-                            settings.libraryRefreshHours = cycle(settings.libraryRefreshHours, in: [6, 12, 24, 72, 168, -1, 0])
-                        }
-                        settingRow(
-                            title: t("Refresh Library Now"),
-                            subtitle: refreshLibrarySubtitle,
-                            value: t(isRefreshingLibrary ? "Refreshing…" : "Refresh Now"),
-                            disabled: isRefreshingLibrary || !credentials.isComplete
-                        ) {
-                            Task {
-                                await onRefreshLibrary()
-                                feedbackMessage = t("Library refreshed")
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showAdvanced.toggle()
                             }
                         }
-                        settingRow(
-                            title: t("Movie Details Screen"),
-                            subtitle: t("Show IMDb info & Parents Guide before playing a movie"),
-                            value: t(settings.showMovieDetailsScreen ? "Show Details" : "Play Immediately")
-                        ) {
-                            settings.showMovieDetailsScreen.toggle()
-                        }
-                        settingRow(
-                            title: t("Hidden Categories"),
-                            subtitle: t("Restore all categories hidden via long-press"),
-                            value: hiddenCategoriesCount > 0 ? tf("Unhide All ({1})", "\(hiddenCategoriesCount)") : t("None Hidden"),
-                            disabled: hiddenCategoriesCount == 0
-                        ) {
-                            onUnhideAllCategories()
-                            feedbackMessage = t("All categories unhidden")
-                        }
-                        settingRow(
-                            title: t("Watch History & Continue Watching"),
-                            subtitle: t("Clear recently watched titles and Top Shelf history"),
-                            value: watchHistoryCount > 0 ? tf("Clear ({1})", "\(watchHistoryCount)") : t("Empty"),
-                            disabled: watchHistoryCount == 0
-                        ) {
-                            onClearWatchHistory()
-                            feedbackMessage = t("Watch history cleared")
+
+                        if showAdvanced {
+                            Divider().overlay(.white.opacity(0.10)).padding(.vertical, 6)
+
+                            settingRow(
+                                title: t("Start Screen on Launch"),
+                                subtitle: t("Choose which screen opens automatically when launching OzOTV"),
+                                value: startScreenLabel(settings.startScreen)
+                            ) {
+                                settings.startScreen = cycle(settings.startScreen, in: ["home", "live", "favourites", "lastChannel"])
+                            }
+                            settingRow(
+                                title: t("Default Category Sort"),
+                                subtitle: t("Default order for Movies and Series inside categories"),
+                                value: t(settings.defaultSortAlphabetically ? "A–Z" : "Provider Order")
+                            ) {
+                                settings.defaultSortAlphabetically.toggle()
+                            }
+                            settingRow(
+                                title: t("Continue Watching on Home"),
+                                subtitle: t("Show or hide the Continue Watching shelf on the Home screen"),
+                                value: t(settings.showContinueWatchingOnHome ? "Show" : "Hide")
+                            ) {
+                                settings.showContinueWatchingOnHome.toggle()
+                            }
+                            settingRow(
+                                title: t("Top Shelf Content"),
+                                subtitle: t("Choose what appears on the Apple TV Home Screen"),
+                                value: t(settings.topShelfContent == "personal" ? "My History & Favourites Only" : "Continue Watching & Featured")
+                            ) {
+                                settings.topShelfContent = settings.topShelfContent == "personal" ? "featured" : "personal"
+                            }
+                            settingRow(
+                                title: t("Movie Details Screen"),
+                                subtitle: t("Show IMDb info & Parents Guide before playing a movie"),
+                                value: t(settings.showMovieDetailsScreen ? "Show Details" : "Play Immediately")
+                            ) {
+                                settings.showMovieDetailsScreen.toggle()
+                            }
+                            settingRow(
+                                title: t("Live Channel Preview on Focus"),
+                                subtitle: t("Play live video inside the right preview panel while browsing"),
+                                value: t(settings.livePreviewEnabled ? "On" : "Off")
+                            ) {
+                                settings.livePreviewEnabled.toggle()
+                            }
+                            if settings.livePreviewEnabled {
+                                settingRow(
+                                    title: t("Mute Live Preview"),
+                                    subtitle: t("Keep channel preview silent until opened full-screen"),
+                                    value: t(settings.livePreviewMuted ? "Muted" : "Audio On")
+                                ) {
+                                    settings.livePreviewMuted.toggle()
+                                }
+                            }
+                            settingRow(
+                                title: t("Skip Step Duration"),
+                                subtitle: t("Jump size for the player's - / + skip buttons"),
+                                value: formatSecondsLabel(settings.skipStepSeconds)
+                            ) {
+                                settings.skipStepSeconds = cycle(settings.skipStepSeconds, in: [15, 30, 60, 120])
+                            }
+                            settingRow(
+                                title: t("Live Buffer / Caching"),
+                                subtitle: t("Increase if live channels stutter on your connection"),
+                                value: cachingLabel(settings.liveCachingMs)
+                            ) {
+                                settings.liveCachingMs = cycle(settings.liveCachingMs, in: [600, 1500, 3000])
+                            }
+                            settingRow(
+                                title: t("Audio Delay Offset"),
+                                subtitle: t("Fine-tune lip-sync for Bluetooth headphones or soundbars"),
+                                value: audioDelayLabel(settings.audioDelayMs)
+                            ) {
+                                settings.audioDelayMs = cycle(settings.audioDelayMs, in: [0, 100, 200, 300, 500, -500, -300, -200, -100])
+                            }
+                            settingRow(
+                                title: t("Player HUD Auto-Hide"),
+                                subtitle: t("How long controls stay visible before fading out"),
+                                value: "\(settings.hudAutoHideSeconds)s"
+                            ) {
+                                settings.hudAutoHideSeconds = cycle(settings.hudAutoHideSeconds, in: [4, 6, 10])
+                            }
+                            settingRow(
+                                title: t("Hardware Decoding"),
+                                subtitle: t("Switch to Software Fallback if a stream stutters or shows artifacts"),
+                                value: t(settings.hardwareDecoding ? "Auto (Recommended)" : "Software Fallback")
+                            ) {
+                                settings.hardwareDecoding.toggle()
+                            }
+                            settingRow(
+                                title: t("End Credits / Up Next Lead Time"),
+                                subtitle: t("How early before the end to show the Next Episode card"),
+                                value: formatSecondsLabel(settings.endCreditsLeadSeconds)
+                            ) {
+                                settings.endCreditsLeadSeconds = cycle(settings.endCreditsLeadSeconds, in: [0, 60, 120, 240])
+                            }
+                            settingRow(
+                                title: t("Library Auto-Refresh"),
+                                subtitle: t("How often OzOTV re-downloads your provider catalog"),
+                                value: libraryRefreshLabel(settings.libraryRefreshHours)
+                            ) {
+                                settings.libraryRefreshHours = cycle(settings.libraryRefreshHours, in: [6, 12, 24, 72, 168, -1, 0])
+                            }
+                            settingRow(
+                                title: t("Hidden Categories"),
+                                subtitle: t("Restore all categories hidden via long-press"),
+                                value: hiddenCategoriesCount > 0 ? tf("Unhide All ({1})", "\(hiddenCategoriesCount)") : t("None Hidden"),
+                                disabled: hiddenCategoriesCount == 0
+                            ) {
+                                onUnhideAllCategories()
+                                feedbackMessage = t("All categories unhidden")
+                            }
+                            settingRow(
+                                title: t("Watch History & Continue Watching"),
+                                subtitle: t("Clear recently watched titles and Top Shelf history"),
+                                value: watchHistoryCount > 0 ? tf("Clear ({1})", "\(watchHistoryCount)") : t("Empty"),
+                                disabled: watchHistoryCount == 0
+                            ) {
+                                onClearWatchHistory()
+                                feedbackMessage = t("Watch history cleared")
+                            }
                         }
                     }
 
+                    // 6. About & Legal
                     settingsSection(t("ABOUT & LEGAL"), icon: "info.circle.fill") {
                         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
                         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
@@ -4252,6 +4349,7 @@ private struct SettingsView: View {
                                         .stroke(Color.white.opacity(0.08), lineWidth: 1)
                                 )
                         )
+                        .focusable()
                     }
                 }
                 .padding(.horizontal, 54)
@@ -4260,7 +4358,7 @@ private struct SettingsView: View {
         }
         .onAppear {
             DispatchQueue.main.async {
-                focusedLanguageButton = true
+                focusedPrimaryButton = true
             }
         }
     }
@@ -4299,22 +4397,39 @@ private struct SettingsView: View {
         disabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        HStack(spacing: 24) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.white)
-                Text(subtitle)
-                    .font(.system(size: 19))
-                    .foregroundStyle(.white.opacity(0.62))
+        Button(action: action) {
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(disabled ? .white.opacity(0.42) : .white)
+                    Text(subtitle)
+                        .font(.system(size: 19))
+                        .foregroundStyle(.white.opacity(disabled ? 0.32 : 0.62))
+                }
+                Spacer(minLength: 16)
+                Text(value)
+                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .foregroundStyle(disabled ? .white.opacity(0.38) : theme.accent)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.white.opacity(disabled ? 0.04 : 0.08))
+                    )
             }
-            Spacer()
-            Button(value, action: action)
-                .font(.system(size: 22, weight: .bold, design: .rounded))
-                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 22, verticalPadding: 11))
-                .disabled(disabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 4)
+        .buttonStyle(
+            OzButtonStyle(
+                variant: .subtle,
+                cornerRadius: 16,
+                horizontalPadding: 22,
+                verticalPadding: 14,
+                focusScale: 1.012
+            )
+        )
+        .disabled(disabled)
     }
 }
 
@@ -4615,6 +4730,7 @@ private struct PlayerView: View {
     @State private var reconnectAttempt = 0
     @State private var reconnectTask: Task<Void, Never>?
     @State private var reconnectFailed = false
+    @State private var forceFullQuality = false
     @State private var sleepRemainingSeconds: Int?
     @FocusState private var focusedControl: Control?
     @FocusState private var focusedDrawerChannelID: String?
@@ -4623,6 +4739,10 @@ private struct PlayerView: View {
     @FocusState private var focusedRetryButton: Bool
 
     let url: URL
+    let lowDataActive: Bool
+    let lowDataFallbackURL: URL?
+    let lowDataQualityLabel: String?
+    let isHighBandwidthSource: Bool
     let streamIdentity: String
     let title: String
     let allowsSeeking: Bool
@@ -4779,20 +4899,41 @@ private struct PlayerView: View {
         }
     }
 
+    private var isUsingLowData: Bool {
+        lowDataActive && !forceFullQuality
+    }
+
+    private var effectivePlaybackURL: URL {
+        if isUsingLowData, let fallback = lowDataFallbackURL {
+            return fallback
+        }
+        return url
+    }
+
     private func makeConfiguredMedia(forceFreshLive: Bool = false) -> VLCMedia? {
-        let media = VLCMedia(url: url)
+        let activeURL = effectivePlaybackURL
+        let media = VLCMedia(url: activeURL)
         if !appSettings.hardwareDecoding {
             media?.addOption(":avcodec-hw=none")
         }
         media?.addOption(":freetype-rel-fontsize=\(appSettings.subtitleFreetypeRelFontSize)")
-        if allowsSeeking && url.pathExtension.lowercased() != "m3u8" {
+        if allowsSeeking && activeURL.pathExtension.lowercased() != "m3u8" {
             // VLC 4.0's native MKV demuxer opens extra HTTP Range connections without loading Cues and stalls on Xtream tokens
             media?.addOption(":demux=avformat")
         }
+        if isUsingLowData {
+            media?.addOption(":adaptive-logic=lowest")
+            media?.addOption(":adaptive-maxheight=480")
+            media?.addOption(":adaptive-maxwidth=854")
+        }
         if !allowsSeeking {
-            let caching = forceFreshLive ? 600 : appSettings.liveCachingMs
+            let baseCaching = forceFreshLive ? 600 : appSettings.liveCachingMs
+            let caching = isUsingLowData ? min(baseCaching, 1000) : baseCaching
             media?.addOption(":network-caching=\(caching)")
             media?.addOption(":live-caching=\(caching)")
+        } else if isUsingLowData {
+            media?.addOption(":network-caching=800")
+            media?.addOption(":file-caching=600")
         }
         return media
     }
@@ -5712,6 +5853,24 @@ private struct PlayerView: View {
                             Spacer(minLength: 20)
 
                             HStack(spacing: 12) {
+                                if isUsingLowData {
+                                    if let quality = lowDataQualityLabel {
+                                        Label(L10n.format("Low Data · Playing {1}", quality, language: lang), systemImage: "leaf.fill")
+                                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 6)
+                                            .background(.green.opacity(0.18), in: Capsule())
+                                    } else if isHighBandwidthSource {
+                                        Label(L10n.t("Low Data · 4K Stream", language: lang), systemImage: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                                            .foregroundStyle(.orange)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 6)
+                                            .background(.orange.opacity(0.18), in: Capsule())
+                                    }
+                                }
+
                                 if activeAudioDelayMs != 0 {
                                     Text("\(activeAudioDelayMs > 0 ? "+" : "")\(activeAudioDelayMs) ms")
                                         .font(.system(size: 18, weight: .bold, design: .rounded))
@@ -5968,6 +6127,7 @@ private struct PlayerView: View {
                                 }
                             }
                             .environment(\.layoutDirection, .leftToRight)
+                            .focusSection()
                             .onMoveCommand { direction in
                                 if direction == .down, hasBottomShelf {
                                     focusBottomShelf()
@@ -5980,6 +6140,7 @@ private struct PlayerView: View {
                         // Full Episodes / Channels shelf shown cleanly below the playback controls by default
                         if hasBottomShelf, let onSelectDrawerItem {
                             bottomQueueShelf(onSelect: onSelectDrawerItem)
+                                .focusSection()
                         }
                     }
                     .ignoresSafeArea(edges: hasBottomShelf ? .bottom : [])
@@ -6174,6 +6335,7 @@ private struct PlayerView: View {
             activeAspectRatio = appSettings.defaultAspectRatio
             activeAudioDelayMs = appSettings.audioDelayMs
             activeSubtitleDelayMs = 0
+            forceFullQuality = false
             reconnectAttempt = 0
             reconnectFailed = false
             reconnectTask?.cancel()
@@ -6434,6 +6596,30 @@ private struct PlayerView: View {
                     .frame(width: 640)
                 }
                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+
+                if lowDataActive {
+                    let qualityLabel = forceFullQuality
+                        ? L10n.t("Full Quality", language: lang)
+                        : (lowDataQualityLabel.map { L10n.format("Low Data · Playing {1}", $0, language: lang) } ?? L10n.t("Low Data Mode", language: lang))
+                    Button {
+                        forceFullQuality.toggle()
+                        showingAspectOptions = false
+                        startPlayback(
+                            startSeconds: allowsSeeking ? currentSeconds : 0,
+                            forceFreshLive: !allowsSeeking
+                        )
+                    } label: {
+                        HStack {
+                            Label(L10n.t("Stream Quality", language: lang), systemImage: "leaf.fill")
+                            Spacer()
+                            Text(qualityLabel)
+                                .foregroundStyle(forceFullQuality ? .cyan : .green)
+                        }
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
+                        .frame(width: 640)
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+                }
             }
 
             Button(L10n.t("Done", language: lang)) {

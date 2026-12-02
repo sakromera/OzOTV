@@ -154,6 +154,7 @@ struct IOSPlayerView: View {
     let userStore: UserLibraryStore
     let credentials: ProviderCredentials
     let appSettings: AppSettings
+    let isLowDataActive: Bool
     let urlProvider: (StreamItem) -> URL?
 
     private let youtubeRed = Color(red: 1.0, green: 0.04, blue: 0.04)
@@ -183,6 +184,8 @@ struct IOSPlayerView: View {
     @State private var playbackSpeed: Double
     @State private var audioDelayMs: Int
     @State private var subtitleDelayMs: Int = 0
+    @State private var forceFullQuality = false
+    @State private var activeLowDataQualityLabel: String?
     @State private var sleepTimerRemainingSeconds: Int?
     @State private var reconnectAttempt = 0
     @State private var reconnectTask: Task<Void, Never>?
@@ -225,6 +228,7 @@ struct IOSPlayerView: View {
         userStore: UserLibraryStore,
         credentials: ProviderCredentials,
         appSettings: AppSettings,
+        isLowDataActive: Bool = false,
         urlProvider: @escaping (StreamItem) -> URL?
     ) {
         self.session = session
@@ -232,6 +236,7 @@ struct IOSPlayerView: View {
         self.userStore = userStore
         self.credentials = credentials
         self.appSettings = appSettings
+        self.isLowDataActive = isLowDataActive
         self.urlProvider = urlProvider
         _currentItem = State(initialValue: session.item)
         _aspectMode = State(initialValue: appSettings.defaultAspectRatio)
@@ -245,6 +250,7 @@ struct IOSPlayerView: View {
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
     private var isLive: Bool { session.section == .live }
+    private var isUsingLowData: Bool { isLowDataActive && !forceFullQuality }
     private var primaryEntity: StreamItem { session.parentSeries ?? currentItem }
     private var neighbors: (previous: StreamItem?, next: StreamItem?) {
         PlaybackQueue.neighbors(of: currentItem, in: session.queue)
@@ -606,6 +612,24 @@ struct IOSPlayerView: View {
                     }
 
                     Spacer(minLength: 8)
+
+                    if isUsingLowData {
+                        if let quality = activeLowDataQualityLabel {
+                            Label(quality, systemImage: "leaf.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.green.opacity(0.20), in: Capsule())
+                        } else if LowDataVariantMatcher.isHighBandwidth(title: currentItem.name) {
+                            Label("4K", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.orange.opacity(0.20), in: Capsule())
+                        }
+                    }
 
                     if let remaining = sleepTimerRemainingSeconds {
                         Label("\(max(1, remaining / 60))m", systemImage: "moon.zzz.fill")
@@ -1293,6 +1317,31 @@ struct IOSPlayerView: View {
                     }
                 }
 
+                if isLowDataActive {
+                    Section(t("Stream Quality")) {
+                        Button {
+                            forceFullQuality.toggle()
+                            showOptionsSheet = false
+                            loadAndPlay(
+                                currentItem,
+                                initialStartOverride: isLive ? nil : currentSeconds,
+                                silentReconnect: true
+                            )
+                        } label: {
+                            HStack {
+                                Label(
+                                    t(forceFullQuality ? "Use Low Data Variant" : "Use Full Quality"),
+                                    systemImage: forceFullQuality ? "leaf.fill" : "sparkles.tv"
+                                )
+                                Spacer()
+                                Text(forceFullQuality ? t("Full Quality") : (activeLowDataQualityLabel ?? t("Low Data Mode")))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(forceFullQuality ? theme.accent : .green)
+                            }
+                        }
+                    }
+                }
+
                 Section {
                     Button {
                         showOptionsSheet = false
@@ -1414,6 +1463,9 @@ struct IOSPlayerView: View {
             reconnectFailed = false
             reconnectMessage = nil
             subtitleDelayMs = 0
+            if item.id != currentItem.id {
+                forceFullQuality = false
+            }
         }
         player.stop()
         currentItem = item
@@ -1432,7 +1484,12 @@ struct IOSPlayerView: View {
         upNextCountdown = nil
         liveEdge = LiveEdgeTracker()
 
-        guard let url = urlProvider(item), let media = VLCMedia(url: url) else {
+        let lowDataMatch = isUsingLowData ? store.lowDataVariant(for: item, in: session.section) : nil
+        let targetPlayable = lowDataMatch?.item ?? item
+        let resolvedURL = urlProvider(targetPlayable) ?? urlProvider(item)
+        activeLowDataQualityLabel = (lowDataMatch != nil && urlProvider(targetPlayable) != nil) ? lowDataMatch?.qualityLabel : nil
+
+        guard let url = resolvedURL, let media = VLCMedia(url: url) else {
             isLoadingStream = false
             return
         }
@@ -1440,12 +1497,21 @@ struct IOSPlayerView: View {
             media.addOption(":avcodec-hw=none")
         }
         media.addOption(":freetype-rel-fontsize=\(appSettings.subtitleFreetypeRelFontSize)")
-        if !isLive {
+        if !isLive && url.pathExtension.lowercased() != "m3u8" {
             media.addOption(":demux=avformat")
         }
-        let caching = isLive ? appSettings.liveCachingMs : 1500
+        if isUsingLowData {
+            media.addOption(":adaptive-logic=lowest")
+            media.addOption(":adaptive-maxheight=480")
+            media.addOption(":adaptive-maxwidth=854")
+        }
+        let baseCaching = isLive ? appSettings.liveCachingMs : 1500
+        let caching = isUsingLowData ? min(baseCaching, isLive ? 1000 : 800) : baseCaching
         media.addOption(":network-caching=\(caching)")
         media.addOption(":live-caching=\(caching)")
+        if !isLive && isUsingLowData {
+            media.addOption(":file-caching=600")
+        }
 
         player.media = media
         player.videoAspectRatio = aspectMode == "default" ? nil : aspectMode

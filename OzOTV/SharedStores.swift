@@ -129,7 +129,8 @@ final class IPTVStore {
         username: String,
         password: String,
         forceRefresh: Bool = false,
-        refreshIntervalHours: Int = 24
+        refreshIntervalHours: Int = 24,
+        lowDataActive: Bool = false
     ) async {
         isDemoMode = false
         guard let base = URL(string: server.trimmingCharacters(in: .whitespacesAndNewlines)) else {
@@ -140,11 +141,16 @@ final class IPTVStore {
         let accountKey = LibraryCacheStore.accountKey(server: server, username: username)
 
         if !forceRefresh {
-            if loadedAccountKey == accountKey && !items.isEmpty,
-               let lastSync = lastLibrarySyncDate,
-               LibraryCacheStore.isFresh(savedAt: lastSync, refreshIntervalHours: refreshIntervalHours) {
-                hasError = false
-                return
+            if loadedAccountKey == accountKey && !items.isEmpty {
+                if lowDataActive {
+                    hasError = false
+                    return
+                }
+                if let lastSync = lastLibrarySyncDate,
+                   LibraryCacheStore.isFresh(savedAt: lastSync, refreshIntervalHours: refreshIntervalHours) {
+                    hasError = false
+                    return
+                }
             }
 
             if loadedAccountKey != accountKey || items.isEmpty {
@@ -178,9 +184,11 @@ final class IPTVStore {
                     hasError = false
                     let total = loadedCache.items.values.reduce(0) { $0 + $1.count }
                     message = total > 0 ? "Cached · \(total) titles loaded" : nil
-                    enrichLiveArtworkIfNeeded()
+                    if !lowDataActive {
+                        enrichLiveArtworkIfNeeded()
+                    }
 
-                    if total > 0 && LibraryCacheStore.isFresh(savedAt: loadedCache.snapshot.savedAt, refreshIntervalHours: refreshIntervalHours) {
+                    if total > 0 && (lowDataActive || LibraryCacheStore.isFresh(savedAt: loadedCache.snapshot.savedAt, refreshIntervalHours: refreshIntervalHours)) {
                         return
                     }
                 }
@@ -223,7 +231,9 @@ final class IPTVStore {
             loadedAccountKey = accountKey
             let total = loadedItems.values.reduce(0) { $0 + $1.count }
             message = total > 0 ? "Connected · \(total) titles loaded" : "Connected, but this account has no titles."
-            enrichLiveArtworkIfNeeded()
+            if !lowDataActive {
+                enrichLiveArtworkIfNeeded()
+            }
             if total > 0 {
                 let snapshot = CachedLibrarySnapshot(
                     accountKey: accountKey,
@@ -433,8 +443,13 @@ final class IPTVStore {
                     merged = MediaInfoParser.merge(primary: merged, fallback: imdbInfo)
                 }
             }
-            if section == .movies {
-                if let richInfo = await fetchScreenwiseDetails(query: query, preferredIMDbID: merged.imdbID) {
+            if section == .movies || section == .series {
+                let mediaType = section == .series ? "show" : "movie"
+                if let richInfo = await fetchScreenwiseDetails(
+                    query: query,
+                    mediaType: mediaType,
+                    preferredIMDbID: merged.imdbID
+                ) {
                     // Prefer IMDb rating/votes & Parents Guide while keeping provider cast/duration
                     merged = MediaInfoParser.merge(primary: merged, fallback: richInfo)
                     if let imdbScore = richInfo.rating {
@@ -459,18 +474,26 @@ final class IPTVStore {
         return merged
     }
 
-    private func fetchScreenwiseDetails(query: String, preferredIMDbID: String?) async -> MediaInfoDetails? {
+    private func fetchScreenwiseDetails(
+        query: String,
+        mediaType: String,
+        preferredIMDbID: String?
+    ) async -> MediaInfoDetails? {
         var components = URLComponents(string: "https://screenwiseapp.com/api/v1/media/search")
         components?.queryItems = [
             URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "type", value: "movie")
+            URLQueryItem(name: "type", value: mediaType)
         ]
         guard let searchURL = components?.url else { return nil }
         var searchRequest = URLRequest(url: searchURL)
         searchRequest.timeoutInterval = 8
         guard let (searchData, searchResp) = try? await URLSession.shared.data(for: searchRequest),
               let http = searchResp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let hit = MediaInfoParser.decodeScreenwiseSearch(from: searchData, preferredIMDbID: preferredIMDbID),
+              let hit = MediaInfoParser.decodeScreenwiseSearch(
+                from: searchData,
+                preferredIMDbID: preferredIMDbID,
+                preferredType: mediaType
+              ),
               let encodedSlug = hit.slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let detailURL = URL(string: "https://screenwiseapp.com/api/v1/media/\(encodedSlug)") else {
             return nil
@@ -559,6 +582,11 @@ final class IPTVStore {
 
     func playbackURL(for item: StreamItem, section: LibrarySection, server: String, username: String, password: String) -> URL? {
         Self.resolveURL(for: item, section: section, server: server, username: username, password: password)
+    }
+
+    func lowDataVariant(for item: StreamItem, in section: LibrarySection) -> LowDataVariantMatcher.Match? {
+        guard section == .live || section == .movies else { return nil }
+        return LowDataVariantMatcher.preferredLowDataVariant(for: item, in: items[section] ?? [])
     }
 
 }
@@ -1257,6 +1285,41 @@ final class NearbyProviderSync {
             }
         }
         connection.start(queue: .main)
+    }
+}
+
+@MainActor
+@Observable
+final class NetworkConstrainedMonitor {
+    private(set) var isExpensive = false
+    private(set) var isConstrained = false
+    private let monitor = NWPathMonitor()
+
+    init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let expensive = path.isExpensive
+            let constrained = path.isConstrained
+            Task { @MainActor [weak self] in
+                self?.isExpensive = expensive
+                self?.isConstrained = constrained
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.sakromera.ozotv.netmonitor", qos: .utility))
+    }
+
+    deinit {
+        monitor.cancel()
+    }
+
+    func isLowDataActive(setting: String) -> Bool {
+        switch setting {
+        case "on":
+            return true
+        case "cellular":
+            return isExpensive || isConstrained
+        default:
+            return false
+        }
     }
 }
 
