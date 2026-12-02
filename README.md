@@ -1,0 +1,70 @@
+# OzOTV
+
+Native SwiftUI media player for **Apple TV (tvOS)**, **iPhone**, and **iPad (iOS/iPadOS)** powered by **VLCKit 4** (`4.0.0-a22`) for Xtream-compatible playlists and standard HLS/MP4 streams.
+
+> **Disclaimer:** OzOTV is a media player only. It does not host, provide, or sell channels, playlists, or subscriptions. Users supply their own provider credentials or use the built-in legal public demo streams.
+
+---
+
+## Features
+
+### Playback & Player Controls
+- **YouTube-style player HUD** on both Apple TV and iPhone/iPad with edge-to-edge scrubber, chapter tick marks, and a bottom **Episodes / Channels** card shelf.
+- **Responsive tvOS scrubbing:** Continuous Siri Remote trackpad pan with velocity scaling plus duration-aware accelerated D-pad scrubbing, live delta tooltip, and idle Left/Right quick-skip.
+- **Mobile touch controls (iPhone & iPad):** Picture-in-Picture (native `VLCPictureInPictureDrawable`), AirPlay audio route picker, double-tap seek with ripple, press-and-hold 2× VOD speed, left/right vertical swipe for brightness & volume, haptic feedback, and **Screen Lock**.
+- **Lean Cinema Options:** Sleep Timer, Audio Delay (`±50ms`), Subtitle Delay (`±100ms`), Subtitle Size (`Small`/`Medium`/`Large`), Aspect Ratio, and multi-track Audio & Subtitle switching.
+- **Chapter Navigation & Up Next:** Automatic chapter jump buttons & jump list when offered by the stream, plus configurable end-credits **Up Next** auto-advance.
+- **Smart Auto-Reconnect:** Quiet exponential-backoff reconnect (`1.5s → 3s → 6s`) on unexpected drops with a fallback **Retry** button.
+
+### Library, Discovery & Sync
+- **Instant Disk Library Cache:** Account-scoped local cache with configurable auto-refresh (`24h`, `72h`, manual) and instant startup.
+- **Scoped Search:** Top-level search across Home, Live TV, Movies, and Series.
+- **Live TV & EPG:** Live channel preview on focus (tvOS), live-edge lag indicator with **Go Live** reset, short EPG Now/Next schedules, and channel logo enrichment.
+- **Continue Watching, Favourites & Top Shelf:** Resume VOD playback across sessions, Apple TV **Top Shelf** extension (`Poster Shelf` & `Cinema Carousel`), and iCloud Key-Value sync across devices.
+- **Multi-Provider & Quick Setup:** Save and switch between multiple providers in one click, pair credentials via iPhone QR code or local Wi-Fi Bonjour sync, or preview immediately with **Try Demo Streams** (legal Apple HLS & Blender open-source films).
+- **Parental Controls & 6 Languages:** 4-digit PIN for hidden categories and age-rated movies; full UI localization with RTL support in **English, Arabic, French, Spanish, German, and Turkish**.
+
+---
+
+## Project Structure
+
+```text
+OzOTV Project/
+├── OzOTV/                  # Apple TV app + shared core (Library, Localization, SharedStores)
+├── OzOTVTopShelf/          # tvOS Top Shelf extension
+├── OzOTViOS/               # Universal iPhone & iPad app
+├── Tests/                  # Standalone Swift unit checks (LibrarySearchTests.swift)
+└── OzOTV Project.xcodeproj # Xcode project (SwiftPM dependency: VLCKit 4.0.0-a22)
+```
+
+## Requirements
+
+- **Xcode** with tvOS 26.0+ and iOS 18.0+ SDKs
+- **Apple TV** (tvOS 26.0+) and/or **iPhone / iPad** (iOS 18.0+)
+- Swift Package Manager automatically fetches `VLCKit` (`4.0.0-a22`).
+
+## Build & Run
+
+Open `OzOTV Project.xcodeproj` in Xcode, select your signing team, and choose either scheme:
+- **`OzOTV`** — Apple TV (includes `OzOTVTopShelf`)
+- **`OzOTViOS`** — iPhone & iPad
+
+Or build from the command line:
+
+```bash
+# tvOS Release build
+xcodebuild -project "OzOTV Project.xcodeproj" -scheme OzOTV -configuration Release -destination "generic/platform=tvOS" build
+
+# iOS / iPadOS Release build
+xcodebuild -project "OzOTV Project.xcodeproj" -scheme OzOTViOS -configuration Release -destination "generic/platform=iOS" build
+```
+
+## Running Unit Tests
+
+Core library logic (search, watch history, continue watching, live edge tracking, EPG parsing, Up Next, localization, Top Shelf curation, disk cache, chapter navigation, scrubber math, iCloud merge, auto-reconnect policy, multi-provider store, and demo catalog) runs via a fast standalone Swift test binary:
+
+```bash
+swiftc -parse-as-library OzOTV/Library.swift OzOTV/Localization.swift Tests/LibrarySearchTests.swift -o /tmp/ozotv-tests \
+  && /tmp/ozotv-tests \
+  && rm -f /tmp/ozotv-tests
+```
