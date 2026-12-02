@@ -1,0 +1,744 @@
+import Foundation
+
+// Run: xcrun swiftc OzOTV/Library.swift Tests/LibrarySearchTests.swift -o /tmp/OzOTVSearchTests && /tmp/OzOTVSearchTests
+@main
+enum LibrarySearchTests {
+    static func main() throws {
+        let live: [StreamItem] = try decode(#"""
+        [
+            {"stream_id": 1, "name": "Caf\u00e9 News", "category_id": 10},
+            {"stream_id": 2, "name": "Other live", "category_id": 11}
+        ]
+        """#)
+        let movies: [StreamItem] = try decode(#"""
+        [
+            {"stream_id": 1, "name": "Cafe Cinema", "category_id": "10"},
+            {"stream_id": 3, "name": "Caf\u00e9 Story", "category_id": 20},
+            {"stream_id": 4, "name": "Cafe Deep", "category_id": "30"},
+            {"stream_id": 5, "name": "Cafe Sibling", "category_id": "40"},
+            {"stream_id": 6, "name": "Unfiled Cafe"},
+            {"stream_id": 7, "name": "No match", "category_id": "10"}
+        ]
+        """#)
+        let series: [StreamItem] = try decode(#"""
+        [{"series_id": 1, "name": "Cafe Chronicles", "category_id": "10"}]
+        """#)
+        let items: [LibrarySection: [StreamItem]] = [.live: live, .movies: movies, .series: series]
+
+        func search(_ query: String, in scope: LibrarySearchScope = .library) -> [LibrarySearchResult] {
+            scope.results(matching: query, items: items)
+        }
+
+        let global = search("cafe")
+        precondition(global.count == 7, "Home must search titles in all three sections across all categories.")
+        precondition(Set(global.map(\.section)) == Set(LibrarySection.allCases))
+        precondition(Set(global.map(\.id)).count == global.count, "Provider IDs may overlap across sections.")
+        precondition(search("  CAFE\n").map(\.id) == global.map(\.id), "Matching must ignore case, accents, and surrounding whitespace.")
+        precondition(search("no such title").isEmpty)
+        precondition(search("").isEmpty)
+        precondition(search(" \n\t ").isEmpty)
+        precondition(search("cafe", in: .section(.live)).map(\.item.id) == ["1"], "Live section search must include all Live categories.")
+        precondition(search("cafe", in: .section(.movies)).map(\.item.id) == ["1", "3", "4", "5", "6"],
+                     "Movies section search must include titles across every category in Movies.")
+        precondition(search("cafe", in: .section(.series)).map(\.item.id) == ["1"],
+                     "Series section search must include titles across every category in Series.")
+        precondition(search("Cinema").first?.section == .movies, "Results must retain their section for playback routing.")
+        precondition(search("Chronicles").first?.section == .series, "Series results must open series details.")
+        precondition(LibrarySearchScope.library.results(matching: "cafe", items: [:]).isEmpty)
+
+        let seriesDetails: SeriesDetails = try decode(#"""
+        {
+            "info": {"name": "Cafe Chronicles"},
+            "episodes": {
+                "10": [{"id": "1003", "episode_num": 1, "title": "Finale"}],
+                "2": [{"id": "1002", "episode_num": "2"}],
+                "1": [{"id": "1001", "episode_num": "1", "title": "Pilot"}]
+            }
+        }
+        """#)
+        let allEpisodes = seriesDetails.allEpisodes
+        precondition(seriesDetails.seasons == ["1", "2", "10"], "Seasons must sort numerically.")
+        precondition(allEpisodes.map(\.id) == ["1001", "1002", "1003"], "All episodes must follow season order.")
+        precondition(allEpisodes[0].episodeNumber == 1 && allEpisodes[1].episodeNumber == 2, "Episode numbers may arrive as strings or ints.")
+        precondition(allEpisodes[0].episodeTitle(fallbackNumber: 1) == "Pilot")
+        precondition(allEpisodes[1].episodeTitle(fallbackNumber: 9) == "Episode 2")
+
+        let firstNeighbors = PlaybackQueue.neighbors(of: allEpisodes[0], in: allEpisodes)
+        precondition(firstNeighbors.previous == nil && firstNeighbors.next?.id == "1002")
+        let middleNeighbors = PlaybackQueue.neighbors(of: allEpisodes[1], in: allEpisodes)
+        precondition(middleNeighbors.previous?.id == "1001" && middleNeighbors.next?.id == "1003")
+        let lastNeighbors = PlaybackQueue.neighbors(of: allEpisodes[2], in: allEpisodes)
+        precondition(lastNeighbors.previous?.id == "1002" && lastNeighbors.next == nil)
+        let singleNeighbors = PlaybackQueue.neighbors(of: allEpisodes[0], in: [allEpisodes[0]])
+        precondition(singleNeighbors.previous == nil && singleNeighbors.next == nil)
+        let missingNeighbors = PlaybackQueue.neighbors(of: live[1], in: allEpisodes)
+        precondition(missingNeighbors.previous == nil && missingNeighbors.next == nil)
+
+        // Codable round-trip
+        let encodedMovie = try JSONEncoder().encode(movies[0])
+        let decodedMovie = try JSONDecoder().decode(StreamItem.self, from: encodedMovie)
+        precondition(decodedMovie == movies[0], "StreamItem must round-trip through JSON.")
+
+        // Watch History + Continue Watching
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        var history = WatchHistory.recordingStart(in: [], section: .live, item: live[0], now: t0)
+        precondition(history.isEmpty, "Watch history must track movies and series only.")
+
+        history = WatchHistory.recordingStart(in: history, section: .movies, item: movies[0], now: t0)
+        history = WatchHistory.updatingProgress(
+            in: history,
+            section: .movies,
+            itemID: movies[0].id,
+            positionSeconds: 900,
+            durationSeconds: 3600,
+            now: t0.addingTimeInterval(10)
+        )
+        precondition(history.count == 1 && history[0].resumeSeconds == 900)
+        precondition(WatchHistory.continueWatching(from: history).map(\.id) == ["Movies-1"])
+        precondition(history[0].subtitle == "45m left")
+
+        // Reopening same movie preserves resume position
+        history = WatchHistory.recordingStart(in: history, section: .movies, item: movies[0], now: t0.addingTimeInterval(20))
+        precondition(history[0].resumeSeconds == 900, "Reopening in-progress movie must keep saved position.")
+
+        // Series episode tracking + auto-advance to next episode on completion
+        history = WatchHistory.recordingStart(
+            in: history,
+            section: .series,
+            item: series[0],
+            episode: allEpisodes[0],
+            seasonNumber: "1",
+            now: t0.addingTimeInterval(30)
+        )
+        precondition(history.map(\.id) == ["Series-1", "Movies-1"], "Most recently watched title must sort first.")
+        precondition(history[0].subtitle.contains("S1 · EP 1 · Pilot"))
+        history = WatchHistory.updatingProgress(
+            in: history,
+            section: .series,
+            itemID: series[0].id,
+            episodeID: allEpisodes[0].id,
+            positionSeconds: 2350,
+            durationSeconds: 2400,
+            nextEpisode: allEpisodes[1],
+            nextSeasonNumber: "2",
+            now: t0.addingTimeInterval(40)
+        )
+        precondition(history[0].episode?.id == "1002" && history[0].seasonNumber == "2" && history[0].resumeSeconds == 0,
+                     "Completing a series episode must cue the next episode in Continue Watching.")
+
+        // Completing a movie keeps it in Watch History but removes it from Continue Watching
+        history = WatchHistory.updatingProgress(
+            in: history,
+            section: .movies,
+            itemID: movies[0].id,
+            positionSeconds: 3550,
+            durationSeconds: 3600,
+            now: t0.addingTimeInterval(50)
+        )
+        precondition(history.count == 2, "Completed movie must remain in Watch History.")
+        precondition(WatchHistory.continueWatching(from: history).map(\.id) == ["Series-1"],
+                     "Completed movie must drop out of Continue Watching.")
+
+        // Hiding from Continue Watching keeps Watch History intact
+        let hidden = WatchHistory.hidingFromContinueWatching(in: history, id: "Series-1")
+        precondition(WatchHistory.continueWatching(from: hidden).isEmpty)
+        precondition(hidden.count == 2)
+
+        // Favourites across sections with overlapping provider IDs
+        var favourites: [FavouriteEntry] = []
+        favourites = FavouriteList.toggling(in: favourites, section: .live, item: live[0], now: t0)
+        favourites = FavouriteList.toggling(in: favourites, section: .movies, item: movies[0], now: t0)
+        precondition(favourites.count == 2, "Live id=1 and Movie id=1 must not collide in Favourites.")
+        precondition(FavouriteList.contains(favourites, section: .live, itemID: "1"))
+        precondition(FavouriteList.contains(favourites, section: .movies, itemID: "1"))
+        favourites = FavouriteList.toggling(in: favourites, section: .live, item: live[0], now: t0)
+        precondition(!FavouriteList.contains(favourites, section: .live, itemID: "1") && favourites.count == 1)
+
+        // Top Shelf deep link + preview URL selection
+        let payload = TopShelfPlayPayload(
+            action: .play,
+            section: .series,
+            item: series[0],
+            episode: allEpisodes[0],
+            seasonNumber: "1",
+            resumeSeconds: 420
+        )
+        let deepLink = payload.makeURL()
+        precondition(deepLink != nil)
+        let decodedPayload = deepLink.flatMap(TopShelfPlayPayload.decode(from:))
+        precondition(decodedPayload == payload, "Top Shelf deep link must round-trip full playback payload.")
+
+        precondition(
+            TopShelfEntry.previewVideoURL(
+                for: URL(string: "http://example.com/live/u/p/42.ts"),
+                section: .live
+            )?.absoluteString == "http://example.com/live/u/p/42.m3u8"
+        )
+        precondition(
+            TopShelfEntry.previewVideoURL(
+                for: URL(string: "http://example.com/movie/u/p/42.mp4"),
+                section: .movies
+            )?.absoluteString == "http://example.com/movie/u/p/42.mp4"
+        )
+        precondition(
+            TopShelfEntry.previewVideoURL(
+                for: URL(string: "http://example.com/movie/u/p/42.mkv"),
+                section: .movies
+            ) == nil
+        )
+
+        // LiveEdgeTracker: connecting -> live -> paused/cached -> resumed behind -> raw TS without PTS -> reset
+        var tracker = LiveEdgeTracker()
+        tracker.recordSample(uptimeSeconds: 10, isPlaying: false, isPaused: false, mediaTimeSeconds: nil)
+        precondition(!tracker.hasStarted && !tracker.isBehindLive(isPaused: false))
+
+        tracker.recordSample(uptimeSeconds: 11, isPlaying: true, isPaused: false, mediaTimeSeconds: 100)
+        precondition(tracker.hasStarted && !tracker.isBehindLive(isPaused: false))
+
+        tracker.recordSample(uptimeSeconds: 21, isPlaying: true, isPaused: false, mediaTimeSeconds: 110)
+        precondition(!tracker.isBehindLive(isPaused: false) && tracker.lagSeconds < 1)
+
+        // Pausing immediately flags cached/behind and accumulates lag while paused
+        tracker.recordSample(uptimeSeconds: 22, isPlaying: false, isPaused: true, mediaTimeSeconds: 110)
+        precondition(tracker.isBehindLive(isPaused: true))
+        tracker.recordSample(uptimeSeconds: 30, isPlaying: false, isPaused: true, mediaTimeSeconds: 110)
+        // Resuming plays from cached buffer 9s behind real-time
+        tracker.recordSample(uptimeSeconds: 32, isPlaying: true, isPaused: false, mediaTimeSeconds: 112)
+        precondition(tracker.isBehindLive(isPaused: false) && tracker.lagSeconds >= 8.5,
+                     "Resuming after pause must remain marked cached/behind until reset.")
+
+        tracker.reset()
+        precondition(!tracker.hasStarted && tracker.lagSeconds == 0)
+        // Raw MPEG-TS stream where mediaTimeSeconds is nil must not false-flag while playing smoothly
+        tracker.recordSample(uptimeSeconds: 50, isPlaying: true, isPaused: false, mediaTimeSeconds: nil)
+        tracker.recordSample(uptimeSeconds: 95, isPlaying: true, isPaused: false, mediaTimeSeconds: nil)
+        precondition(!tracker.isBehindLive(isPaused: false) && tracker.lagSeconds == 0)
+
+        // ProviderCredentials normalization & legacy UserDefaults migration helpers
+        let dirty = ProviderCredentials(server: "  http://iptv.example.com:8080 \n", username: " alice ", password: "secret")
+        precondition(dirty.isComplete)
+        precondition(dirty.normalized == ProviderCredentials(server: "http://iptv.example.com:8080", username: "alice", password: "secret"))
+        precondition(!ProviderCredentials(server: "   ", username: "alice", password: "secret").isComplete)
+
+        let suiteName = "com.sakromera.ozotv.tests.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        precondition(ProviderCredentialsStore.legacyCredentials(from: isolatedDefaults) == nil)
+        isolatedDefaults.set(" http://panel.example.com ", forKey: "iptv.server")
+        isolatedDefaults.set(" user1 ", forKey: "iptv.username")
+        isolatedDefaults.set("pass1", forKey: "iptv.password")
+        precondition(
+            ProviderCredentialsStore.legacyCredentials(from: isolatedDefaults)
+                == ProviderCredentials(server: "http://panel.example.com", username: "user1", password: "pass1")
+        )
+        ProviderCredentialsStore.clearLegacy(from: isolatedDefaults)
+        precondition(ProviderCredentialsStore.legacyCredentials(from: isolatedDefaults) == nil)
+        precondition(ProviderCredentialsStore.isICloudSyncEnabled(defaults: isolatedDefaults))
+        ProviderCredentialsStore.setICloudSyncEnabled(false, defaults: isolatedDefaults)
+        precondition(!ProviderCredentialsStore.isICloudSyncEnabled(defaults: isolatedDefaults))
+        ProviderCredentialsStore.setICloudSyncEnabled(true, defaults: isolatedDefaults)
+        precondition(ProviderCredentialsStore.isICloudSyncEnabled(defaults: isolatedDefaults))
+
+        // EPGParser & EPGNowNext resolution
+        let now = Date(timeIntervalSince1970: 1_700_001_800)
+        let title1 = Data("Evening News".utf8).base64EncodedString()
+        let desc1 = Data("Top headlines".utf8).base64EncodedString()
+        let title2 = Data("Late Show".utf8).base64EncodedString()
+        let epgJSON = """
+        {"epg_listings":[
+          {"id":"1","title":"\(title1)","description":"\(desc1)","start_timestamp":"1700000000","stop_timestamp":"1700003600"},
+          {"id":"2","title":"\(title2)","description":"","start_timestamp":1700003600,"stop_timestamp":1700007200}
+        ]}
+        """
+        let programs = EPGParser.decodeShortEPG(from: Data(epgJSON.utf8))
+        precondition(programs.count == 2)
+        precondition(programs[0].title == "Evening News" && programs[0].description == "Top headlines")
+        let nowNext = EPGNowNext.resolve(from: programs, at: now)
+        precondition(nowNext.current?.title == "Evening News")
+        precondition(nowNext.next?.title == "Late Show")
+        let prog = nowNext.current?.progress(at: now) ?? -1
+        precondition(abs(prog - 0.5) < 0.001)
+
+        // UpNextTrigger (4-minute prompt window + 15-second auto-advance)
+        precondition(!UpNextTrigger.shouldPrompt(positionSeconds: 500, durationSeconds: 1800, isEnded: false, isDismissed: false, hasNext: true))
+        precondition(UpNextTrigger.shouldPrompt(positionSeconds: 1565, durationSeconds: 1800, isEnded: false, isDismissed: false, hasNext: true))
+        precondition(!UpNextTrigger.shouldAutoAdvance(positionSeconds: 1565, durationSeconds: 1800, isEnded: false))
+        precondition(UpNextTrigger.shouldAutoAdvance(positionSeconds: 1790, durationSeconds: 1800, isEnded: false))
+        precondition(!UpNextTrigger.shouldPrompt(positionSeconds: 1565, durationSeconds: 1800, isEnded: false, isDismissed: true, hasNext: true))
+        precondition(!UpNextTrigger.shouldPrompt(positionSeconds: 1565, durationSeconds: 1800, isEnded: false, isDismissed: false, hasNext: false))
+        precondition(UpNextTrigger.shouldPrompt(positionSeconds: 10, durationSeconds: 30, isEnded: true, isDismissed: false, hasNext: true))
+
+        // EpisodeSkipAdvisor (MKV chapters + per-series learned offsets + 4m default for series)
+        let chapters = [
+            MediaChapter(name: "Previously On", startSeconds: 0, endSeconds: 45),
+            MediaChapter(name: "Main Episode", startSeconds: 45, endSeconds: 2200),
+            MediaChapter(name: "End Credits", startSeconds: 2200, endSeconds: 2340)
+        ]
+        let chapterIntro = EpisodeSkipAdvisor.introWindow(chapters: chapters, profile: nil, isSeries: true)
+        precondition(chapterIntro == EpisodeSkipAdvisor.IntroWindow(startSeconds: 0, endSeconds: 45, label: "Skip Recap"))
+        precondition(EpisodeSkipAdvisor.creditsStartSeconds(chapters: chapters, durationSeconds: 2340, profile: nil) == 2200)
+
+        let defaultSeriesIntro = EpisodeSkipAdvisor.introWindow(chapters: [], profile: nil, isSeries: true)
+        precondition(defaultSeriesIntro == EpisodeSkipAdvisor.IntroWindow(startSeconds: 0, endSeconds: 240, label: "Skip Credits"))
+        precondition(EpisodeSkipAdvisor.introWindow(chapters: [], profile: nil, isSeries: false) == nil)
+
+        let learnedProfile = SeriesSkipProfile(introEndSeconds: 105, creditsDurationSeconds: 130)
+        let learnedIntro = EpisodeSkipAdvisor.introWindow(chapters: [], profile: learnedProfile, isSeries: true)
+        precondition(learnedIntro == EpisodeSkipAdvisor.IntroWindow(startSeconds: 0, endSeconds: 105, label: "Skip Credits"))
+        let learnedCreditsStart = EpisodeSkipAdvisor.creditsStartSeconds(chapters: [], durationSeconds: 2400, profile: learnedProfile)
+        precondition(learnedCreditsStart == 2270)
+        precondition(UpNextTrigger.shouldPrompt(positionSeconds: 2275, durationSeconds: 2400, isEnded: false, isDismissed: false, hasNext: true, creditsStartSeconds: learnedCreditsStart))
+        precondition(!UpNextTrigger.shouldPrompt(positionSeconds: 1800, durationSeconds: 2400, isEnded: false, isDismissed: false, hasNext: true, creditsStartSeconds: learnedCreditsStart))
+        precondition(EpisodeSkipAdvisor.learnedIntroEnd(fromSeekTarget: 95, startedAt: 0) == 95)
+        precondition(EpisodeSkipAdvisor.learnedIntroEnd(fromSeekTarget: 95, startedAt: 60) == nil)
+        precondition(EpisodeSkipAdvisor.learnedCreditsDuration(positionSeconds: 2250, durationSeconds: 2400) == 150)
+        precondition(EpisodeSkipAdvisor.learnedCreditsDuration(positionSeconds: 1000, durationSeconds: 2400) == nil)
+
+        // HiddenCategories
+        let catA: ProviderCategory = try decode(#"{"category_id":"10","category_name":"Sports"}"#)
+        let catB: ProviderCategory = try decode(#"{"category_id":"20","category_name":"Adult"}"#)
+        var hiddenCats: Set<String> = []
+        hiddenCats = HiddenCategories.toggling(in: hiddenCats, section: .live, categoryID: "20")
+        precondition(HiddenCategories.contains(hiddenCats, section: .live, categoryID: "20"))
+        precondition(!HiddenCategories.contains(hiddenCats, section: .movies, categoryID: "20"))
+        precondition(HiddenCategories.visibleCategories(from: [catA, catB], in: .live, hiddenKeys: hiddenCats).map(\.id) == ["10"])
+        precondition(HiddenCategories.visibleCategories(from: [catA, catB], in: .live, hiddenKeys: hiddenCats, includeHidden: true).map(\.id) == ["10", "20"])
+        hiddenCats = HiddenCategories.toggling(in: hiddenCats, section: .live, categoryID: "20")
+        precondition(!HiddenCategories.contains(hiddenCats, section: .live, categoryID: "20"))
+
+        // MediaInfoParser (title cleanup, VOD info, IMDb suggestion & merge)
+        precondition(MediaInfoParser.cleanTitleForLookup("AR - Ard.Wa.Talab.S01E04.1080p") == "Ard Wa Talab")
+        precondition(MediaInfoParser.cleanTitleForLookup("|EN| Inception (2010) 4K") == "Inception")
+        let vodJSON = #"{"info":{"name":"Inception","plot":"Dream heist","actors":"Leonardo DiCaprio","director":"Christopher Nolan","genre":"Sci-Fi","releasedate":"2010-07-16","rating":8.8,"duration":"02:28:00"}}"#
+        let vodInfo = MediaInfoParser.decodeVODInfo(from: Data(vodJSON.utf8), fallbackTitle: "Fallback", fallbackArtwork: nil)
+        precondition(vodInfo?.title == "Inception" && vodInfo?.releaseYear == "2010" && vodInfo?.rating == "8.8" && vodInfo?.director == "Christopher Nolan")
+        let imdbJSON = #"{"d":[{"id":"tt1375666","l":"Inception","s":"Leonardo DiCaprio, Joseph Gordon-Levitt","y":2010,"q":"feature"}]}"#
+        let imdbInfo = MediaInfoParser.decodeIMDbSuggestion(from: Data(imdbJSON.utf8), fallbackTitle: "Inception")
+        precondition(imdbInfo?.imdbID == "tt1375666" && imdbInfo?.releaseYear == "2010")
+        let mergedInfo = MediaInfoParser.merge(primary: vodInfo!, fallback: imdbInfo!)
+        precondition(mergedInfo.imdbID == "tt1375666" && mergedInfo.plot == "Dream heist" && mergedInfo.sources == ["Provider", "IMDb"])
+
+        // Episode nested info.movie_image snapshot decoding
+        let epWithStill: StreamItem = try decode(#"{"id":"99","title":"Episode 1","episode_num":1,"info":{"movie_image":"https://img.example.com/ep1.jpg"}}"#)
+        precondition(epWithStill.artwork?.absoluteString == "https://img.example.com/ep1.jpg")
+
+        // Screenwise IMDb + Parents Guide decoding
+        let swSearchJSON = #"{"results":[{"media":{"slug":"inception-movie","type":"movie","externalIds":{"imdbId":"tt1375666"},"wise":{"watchFor":"Brief intense scene"}}}]}"#
+        let swHit = MediaInfoParser.decodeScreenwiseSearch(from: Data(swSearchJSON.utf8), preferredIMDbID: "tt1375666")
+        precondition(swHit?.slug == "inception-movie" && swHit?.watchFor == "Brief intense scene")
+        let swDetailJSON = #"{"title":"Inception","releaseYear":2010,"developer":"Christopher Nolan","genres":["Action","Sci-Fi"],"synopsis":"Dream heist","ageRating":"PG-13","ageRange":{"low":14,"high":18},"externalIds":{"imdbId":"tt1375666"},"externalRatings":{"imdb":{"score":8.8,"votes":2700000},"rottenTomatoes":{"critics":87}},"wise":{"dimensions":{"safe":{"score":62,"reason":"PG-13 action violence"},"wholesome":{"score":68,"reason":"Complex themes"}}}}"#
+        let swDetail = MediaInfoParser.decodeScreenwiseDetail(from: Data(swDetailJSON.utf8), watchFor: swHit?.watchFor, fallbackTitle: "Inception")
+        precondition(swDetail?.rating == "8.8" && swDetail?.imdbVotes == 2_700_000 && swDetail?.rottenTomatoesScore == 87)
+        precondition(swDetail?.parentsGuide?.ageRating == "PG-13" && swDetail?.parentsGuide?.recommendedAge == "14+" && swDetail?.parentsGuide?.safetyScore == 62)
+
+        // PhoneSetupHTTP form parsing & token extraction
+        precondition(PhoneSetupHTTP.extractQueryToken(fromRequestTarget: "/save?t=ABCD1234") == "ABCD1234")
+        precondition(PhoneSetupHTTP.extractQueryToken(fromRequestTarget: "/") == nil)
+        let parsedCreds = PhoneSetupHTTP.parseCredentials(fromFormBody: "server=http%3A%2F%2Fiptv.example.com%3A8080&username=john+doe&password=p%40ss%26word")
+        precondition(parsedCreds == ProviderCredentials(server: "http://iptv.example.com:8080", username: "john doe", password: "p@ss&word"))
+        precondition(PhoneSetupHTTP.parseCredentials(fromFormBody: "server=http%3A%2F%2Fx&username=&password=123") == nil)
+
+        // AppSettingsStore & TrackLanguageMatcher
+        var customSettings = AppSettings.default
+        customSettings.skipStepSeconds = 120
+        customSettings.livePreviewMuted = true
+        customSettings.openingCreditsSeconds = 0
+        customSettings.showMovieDetailsScreen = false
+        customSettings.accentTheme = "amber"
+        customSettings.startScreen = "lastChannel"
+        customSettings.defaultPlaybackSpeed = 1.25
+        customSettings.hardwareDecoding = false
+        customSettings.audioDelayMs = 200
+        customSettings.sleepTimerMinutes = 30
+        customSettings.parentalPIN = "1234"
+        customSettings.maxMovieRating = "PG-13"
+        AppSettingsStore.save(customSettings, defaults: isolatedDefaults)
+        precondition(AppSettingsStore.load(defaults: isolatedDefaults) == customSettings)
+        precondition(customSettings.hasParentalPIN)
+        precondition(ParentalRatingGuard.isRestricted(ageRating: "R", maxAllowed: "PG-13"))
+        precondition(!ParentalRatingGuard.isRestricted(ageRating: "PG-13", maxAllowed: "PG-13"))
+        precondition(ParentalRatingGuard.isRestricted(ageRating: "PG-13", maxAllowed: "PG"))
+        precondition(!ParentalRatingGuard.isRestricted(ageRating: "R", maxAllowed: "all"))
+        precondition(EpisodeSkipAdvisor.introWindow(chapters: [], profile: nil, isSeries: true, defaultSeriesIntroSeconds: 0) == nil)
+        precondition(TrackLanguageMatcher.matchingIndex(in: ["Track 1 - [English]", "Track 2 - Arabic"], languageCode: "ar") == 1)
+        precondition(TrackLanguageMatcher.matchingIndex(in: ["Track 1 - English", "Track 2 - French"], languageCode: "en") == 0)
+
+        // Localization completeness across all 6 languages (EN, AR+RTL, FR, ES, DE, TR)
+        precondition(AppLanguage.arabic.isRTL && !AppLanguage.english.isRTL && !AppLanguage.french.isRTL)
+        precondition(AppLanguage.system.resolved(preferredLanguages: ["ar-EG", "en-US"]) == .arabic)
+        precondition(AppLanguage.system.resolved(preferredLanguages: ["tr-TR"]) == .turkish)
+        precondition(AppLanguage.system.resolved(preferredLanguages: ["ja-JP"]) == .english)
+        let keys = L10n.allKeys
+        precondition(keys.count > 100)
+        for lang in L10n.nonEnglishLanguages {
+            for section in LibrarySection.allCases {
+                let translated = L10n.tables[lang]?[section.rawValue] ?? ""
+                precondition(!translated.isEmpty, "Missing \(lang.rawValue) translation for section '\(section.rawValue)'")
+            }
+            for key in keys {
+                let translated = L10n.tables[lang]?[key] ?? ""
+                precondition(!translated.isEmpty, "Missing \(lang.rawValue) translation for '\(key)'")
+            }
+        }
+        precondition(L10n.format("Season {1}", "2", language: .arabic) == "الموسم 2")
+        precondition(L10n.format("Season {1}", "2", language: .french) == "Saison 2")
+
+        // CategoryPreviewBuilder counts & deduplicates up to 3 http/https artworks
+        let previewItems = [
+            StreamItem(id: "p1", name: "A", categoryID: "c1", artwork: URL(string: "https://img.example.com/1.jpg")),
+            StreamItem(id: "p2", name: "B", categoryID: "c1", artwork: URL(string: "https://img.example.com/1.jpg")),
+            StreamItem(id: "p3", name: "C", categoryID: "c1", artwork: URL(string: "file:///local/bad.png")),
+            StreamItem(id: "p4", name: "D", categoryID: "c1", artwork: URL(string: "https://img.example.com/2.jpg")),
+            StreamItem(id: "p5", name: "E", categoryID: "c1", artwork: URL(string: "https://img.example.com/3.jpg")),
+            StreamItem(id: "p6", name: "F", categoryID: "c1", artwork: URL(string: "https://img.example.com/4.jpg")),
+            StreamItem(id: "p7", name: "G", categoryID: "c2", artwork: nil)
+        ]
+        let previews = CategoryPreviewBuilder.build(from: previewItems)
+        precondition(previews["c1"]?.itemCount == 6)
+        precondition(previews["c1"]?.artworkURLs.map(\.absoluteString) == [
+            "https://img.example.com/1.jpg",
+            "https://img.example.com/2.jpg",
+            "https://img.example.com/3.jpg"
+        ])
+        precondition(previews["c2"] == CategoryPreviewSummary(itemCount: 1, artworkURLs: [], sampleTitles: ["G"]))
+
+        // ChannelLogoCatalog normalization, indexing (skipping SVG), lookup & cache
+        precondition(ChannelLogoCatalog.normalize("AR | beIN SPORTS 1 FHD H265") == "bein sports 1")
+        precondition(ChannelLogoCatalog.normalize("BeIN SD || Family ||") == "bein")
+        let sampleChannelsJSON = """
+        [
+            {"id":"beIN1.qa","name":"beIN Sports 1","alt_names":["beIN 1"]},
+            {"id":"rotana.eg","name":"Rotana Cinema Egypt","alt_names":[]},
+            {"id":"svgOnly.us","name":"SVG Channel","alt_names":[]}
+        ]
+        """
+        let sampleLogosJSON = """
+        [
+            {"channel":"beIN1.qa","url":"https://i.imgur.com/Vtk2cGI.png","format":"PNG","in_use":true,"width":512},
+            {"channel":"rotana.eg","url":"https://i.imgur.com/dGlKoLW.png","format":"PNG","in_use":true,"width":300},
+            {"channel":"svgOnly.us","url":"https://example.com/logo.svg","format":"SVG","in_use":true,"width":500}
+        ]
+        """
+        let logoIndex = ChannelLogoCatalog.buildIndex(
+            channelsData: Data(sampleChannelsJSON.utf8),
+            logosData: Data(sampleLogosJSON.utf8)
+        )
+        precondition(ChannelLogoCatalog.lookup(name: "AR: Bein Sport 1 Ultra 4K", in: logoIndex)?.absoluteString == "https://i.imgur.com/Vtk2cGI.png")
+        precondition(ChannelLogoCatalog.lookup(name: "Rotana Cinema HD", in: logoIndex)?.absoluteString == "https://i.imgur.com/dGlKoLW.png")
+        precondition(ChannelLogoCatalog.lookup(name: "SVG Channel", in: logoIndex) == nil)
+        let catFallback = CategoryPreviewBuilder.build(
+            from: [StreamItem(id: "x1", name: "Unknown Ch", categoryID: "cat-bein", artwork: nil)],
+            categoryNames: ["cat-bein": "Bein Sport 1 HD"],
+            logoIndex: logoIndex
+        )
+        precondition(catFallback["cat-bein"]?.artworkURLs.first?.absoluteString == "https://i.imgur.com/Vtk2cGI.png")
+        let tempCacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("ozotv-logo-test-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tempCacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempCacheDir) }
+        ChannelLogoCatalog.saveCachedIndex(logoIndex, cacheDirectory: tempCacheDir)
+        precondition(ChannelLogoCatalog.loadCachedIndex(cacheDirectory: tempCacheDir) == logoIndex)
+
+        // Enhanced Apple TV+/Netflix Top Shelf curation, backdrop/rating decoding & metadata helpers
+        let decodedSeriesWithBackdrop: StreamItem = try decode("""
+        {
+            "series_id": 77,
+            "name": "EN | 4K HDR | Severance (2022)",
+            "cover": "https://img.example.com/sev-poster.jpg",
+            "backdrop_path": ["https://img.example.com/sev-backdrop.jpg"],
+            "rating": "8.7",
+            "last_modified": "1710000000",
+            "category_id": "cat-drama"
+        }
+        """)
+        precondition(decodedSeriesWithBackdrop.backdrop?.absoluteString == "https://img.example.com/sev-backdrop.jpg")
+        precondition(decodedSeriesWithBackdrop.rating == 8.7)
+        precondition(decodedSeriesWithBackdrop.addedTimestamp == 1_710_000_000)
+        precondition(TopShelfEntry.inferQualityTags(from: decodedSeriesWithBackdrop.name) == ["4K", "HDR"])
+        precondition(TopShelfEntry.inferReleaseYear(from: decodedSeriesWithBackdrop.name) == 2022)
+        precondition(TopShelfEntry.cleanDisplayTitle(decodedSeriesWithBackdrop.name) == "Severance")
+        precondition(MediaInfoParser.parseDurationSeconds("02:14:30") == 8070)
+        precondition(MediaInfoParser.parseDurationSeconds("52 min") == 3120)
+
+        let movieItem = StreamItem(
+            id: "m1",
+            name: "EN | Dune: Part Two 4K Dolby Vision Atmos (2024)",
+            streamID: "m1",
+            categoryID: "cat-scifi",
+            artwork: URL(string: "https://img.example.com/dune.jpg"),
+            backdrop: URL(string: "https://img.example.com/dune-wide.jpg"),
+            rating: 8.8,
+            addedTimestamp: 1_720_000_000
+        )
+        let hiddenMovie = StreamItem(
+            id: "m-hidden",
+            name: "Hidden Movie",
+            streamID: "m-hidden",
+            categoryID: "cat-secret",
+            artwork: URL(string: "https://img.example.com/hidden.jpg"),
+            rating: 9.9
+        )
+        let adultMovie = StreamItem(
+            id: "m-adult",
+            name: "Adult Title",
+            streamID: "m-adult",
+            categoryID: "cat-adult",
+            artwork: URL(string: "https://img.example.com/adult.jpg"),
+            rating: 9.5
+        )
+        let sciFiCat: ProviderCategory = try decode(#"{"category_id":"cat-scifi","category_name":"Sci-Fi"}"#)
+        let secretCat: ProviderCategory = try decode(#"{"category_id":"cat-secret","category_name":"Secret"}"#)
+        let adultCat: ProviderCategory = try decode(#"{"category_id":"cat-adult","category_name":"18+ Adults"}"#)
+        let dramaCat: ProviderCategory = try decode(#"{"category_id":"cat-drama","category_name":"Drama"}"#)
+        let curated = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [],
+            favourites: [],
+            libraryItems: [.movies: [hiddenMovie, adultMovie, movieItem], .series: [decodedSeriesWithBackdrop]],
+            categories: [
+                .movies: [sciFiCat, secretCat, adultCat],
+                .series: [dramaCat]
+            ],
+            hiddenCategoryKeys: ["Movies-cat-secret"],
+            playbackURLProvider: { item, _ in URL(string: "https://tv.example.com/movie/\(item.id).mp4") }
+        )
+        precondition(curated.entries.count == 2)
+        precondition(!curated.entries.contains(where: { $0.title == "Adult Title" }))
+        precondition(curated.entries[0].title == "Dune: Part Two")
+        precondition(curated.entries[0].backdropURL?.absoluteString == "https://img.example.com/dune-wide.jpg")
+        precondition(curated.entries[0].qualityTags == ["4K", "DV", "ATMOS"])
+        precondition(curated.entries[0].releaseYear == 2024)
+        let movieDisplayPayload = curated.entries[0].displayURL.flatMap(TopShelfPlayPayload.decode(from:))
+        precondition(movieDisplayPayload?.action == .openMovie)
+        precondition(curated.entries[1].title == "Severance")
+        precondition(!curated.entries.contains(where: { $0.title == "Hidden Movie" }))
+
+        var enrichedSample = curated.entries[0]
+        enrichedSample.applyMediaInfo(MediaInfoDetails(
+            title: "Dune: Part Two",
+            plot: "Paul Atreides unites with the Fremen.",
+            cast: "Timothée Chalamet, Zendaya, Rebecca Ferguson, Javier Bardem",
+            director: "Denis Villeneuve",
+            genre: "Sci-Fi, Adventure",
+            releaseYear: "2024",
+            rating: "8.8",
+            imdbVotes: 500_000,
+            rottenTomatoesScore: 92,
+            duration: "02:46:00",
+            artwork: nil,
+            backdropURL: URL(string: "https://img.example.com/dune-4k-backdrop.jpg"),
+            imdbID: "tt15239678",
+            parentsGuide: nil,
+            sources: ["Provider", "IMDb"]
+        ))
+        precondition(enrichedSample.summary == "Paul Atreides unites with the Fremen.")
+        precondition(enrichedSample.cast == ["Timothée Chalamet", "Zendaya", "Rebecca Ferguson"])
+        precondition(enrichedSample.director == "Denis Villeneuve")
+        precondition(enrichedSample.durationSeconds == 9960)
+        precondition(enrichedSample.ratingText == "★ 8.8 · 🍅 92%")
+
+        // Top Shelf personalization, daily rotation, parental gate, personal-only mode & localization
+        let kidsCat: ProviderCategory = try decode(#"{"category_id":"cat-kids","category_name":"Kids & Family"}"#)
+        let kidsMovie = StreamItem(
+            id: "m-kids",
+            name: "Inside Out 2 (2024)",
+            streamID: "m-kids",
+            categoryID: "cat-kids",
+            artwork: URL(string: "https://img.example.com/insideout2.jpg"),
+            rating: 7.9
+        )
+        let familyRestricted = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [],
+            favourites: [],
+            libraryItems: [.movies: [movieItem, kidsMovie]],
+            categories: [.movies: [sciFiCat, kidsCat]],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { item, _ in URL(string: "https://tv.example.com/movie/\(item.id).mp4") },
+            language: .arabic,
+            restrictToFamilySafe: true
+        )
+        precondition(familyRestricted.entries.count == 1)
+        precondition(familyRestricted.entries[0].title == "Inside Out 2")
+        precondition(familyRestricted.entries[0].contextTitle == "فيلم مميز")
+
+        let personalOnly = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [],
+            favourites: [FavouriteEntry(section: .movies, item: kidsMovie, addedAt: .now)],
+            libraryItems: [.movies: [movieItem, kidsMovie]],
+            categories: [.movies: [sciFiCat, kidsCat]],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { item, _ in URL(string: "https://tv.example.com/movie/\(item.id).mp4") },
+            topShelfContent: "personal"
+        )
+        precondition(personalOnly.entries.count == 1)
+        precondition(personalOnly.entries[0].group == "favourites")
+
+        // Daily rotation across >6 movies produces a fresh top pick on consecutive days
+        let manyMovies = (1...12).map { i in
+            StreamItem(
+                id: "rot-\(i)",
+                name: "Movie \(i)",
+                streamID: "rot-\(i)",
+                categoryID: "cat-scifi",
+                artwork: URL(string: "https://img.example.com/rot-\(i).jpg"),
+                rating: 8.0
+            )
+        }
+        let day1 = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [],
+            favourites: [],
+            libraryItems: [.movies: manyMovies],
+            categories: [.movies: [sciFiCat]],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { item, _ in URL(string: "https://tv.example.com/movie/\(item.id).mp4") },
+            now: Date(timeIntervalSince1970: 86_400 * 100)
+        )
+        let day2 = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [],
+            favourites: [],
+            libraryItems: [.movies: manyMovies],
+            categories: [.movies: [sciFiCat]],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { item, _ in URL(string: "https://tv.example.com/movie/\(item.id).mp4") },
+            now: Date(timeIntervalSince1970: 86_400 * 101)
+        )
+        precondition(day1.entries.first?.id != day2.entries.first?.id)
+        precondition(day1.backupMovies.count == 4)
+
+        var topShelfSettings = AppSettings.default
+        precondition(topShelfSettings.topShelfStyle == "poster")
+        precondition(topShelfSettings.topShelfContent == "featured")
+        topShelfSettings.topShelfStyle = "carousel"
+        topShelfSettings.topShelfContent = "personal"
+        topShelfSettings.libraryRefreshHours = 72
+        let topShelfSettingsData = try JSONEncoder().encode(topShelfSettings)
+        let decodedTopShelfSettings = try JSONDecoder().decode(AppSettings.self, from: topShelfSettingsData)
+        precondition(decodedTopShelfSettings.topShelfStyle == "carousel")
+        precondition(decodedTopShelfSettings.topShelfContent == "personal")
+        precondition(decodedTopShelfSettings.libraryRefreshHours == 72)
+        precondition(AppSettings.default.libraryRefreshHours == 24)
+        let legacySettings: AppSettings = try decode(#"{}"#)
+        precondition(legacySettings.topShelfStyle == "poster")
+        precondition(legacySettings.topShelfContent == "featured")
+        precondition(legacySettings.libraryRefreshHours == 24)
+
+        // Library disk cache: freshness intervals, save/load, account scoping, and clear
+        let baseNow = Date(timeIntervalSince1970: 1_700_000_000)
+        precondition(LibraryCacheStore.isFresh(savedAt: baseNow.addingTimeInterval(-3600), refreshIntervalHours: 24, now: baseNow))
+        precondition(!LibraryCacheStore.isFresh(savedAt: baseNow.addingTimeInterval(-25 * 3600), refreshIntervalHours: 24, now: baseNow))
+        precondition(!LibraryCacheStore.isFresh(savedAt: baseNow.addingTimeInterval(-5), refreshIntervalHours: 0, now: baseNow))
+        precondition(LibraryCacheStore.isFresh(savedAt: baseNow.addingTimeInterval(-999 * 3600), refreshIntervalHours: -1, now: baseNow))
+        precondition(!LibraryCacheStore.isFresh(savedAt: baseNow.addingTimeInterval(600), refreshIntervalHours: 24, now: baseNow))
+
+        let cacheTempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ozotv-cache-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: cacheTempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: cacheTempDir) }
+
+        let keyA = LibraryCacheStore.accountKey(server: " https://TV.Example.com ", username: " Alice ")
+        let keyB = LibraryCacheStore.accountKey(server: "https://tv.example.com", username: "bob")
+        precondition(keyA == "https://tv.example.com|alice")
+        let snapshot = CachedLibrarySnapshot(
+            accountKey: keyA,
+            savedAt: baseNow,
+            live: [],
+            movies: [movieItem],
+            series: [],
+            liveCategories: [],
+            movieCategories: [sciFiCat],
+            seriesCategories: []
+        )
+        LibraryCacheStore.save(snapshot, directory: cacheTempDir)
+        let loadedSnap = LibraryCacheStore.load(forAccountKey: keyA, directory: cacheTempDir)
+        precondition(loadedSnap?.movies.count == 1)
+        precondition(loadedSnap?.movies.first?.id == movieItem.id)
+        precondition(loadedSnap?.movieCategories.first?.name == "Sci-Fi")
+        precondition(LibraryCacheStore.load(forAccountKey: keyB, directory: cacheTempDir) == nil)
+        LibraryCacheStore.clear(directory: cacheTempDir)
+        precondition(LibraryCacheStore.load(forAccountKey: keyA, directory: cacheTempDir) == nil)
+
+        // Chapter navigation: restart current chapter if >3s in, jump back if <=3s in, advance to next chapter
+        let testChapters = [
+            MediaChapter(name: "Prologue", startSeconds: 0, endSeconds: 120),
+            MediaChapter(name: "Act I", startSeconds: 120, endSeconds: 600),
+            MediaChapter(name: "Finale", startSeconds: 600, endSeconds: 1200)
+        ]
+        precondition(ChapterNavigator.currentChapter(in: testChapters, at: 150)?.name == "Act I")
+        precondition(ChapterNavigator.nextChapter(from: testChapters, at: 150)?.name == "Finale")
+        precondition(ChapterNavigator.nextChapter(from: testChapters, at: 650) == nil)
+        precondition(ChapterNavigator.previousChapter(from: testChapters, at: 150)?.name == "Act I")
+        precondition(ChapterNavigator.previousChapter(from: testChapters, at: 122)?.name == "Prologue")
+        precondition(ChapterNavigator.previousChapter(from: [testChapters[0]], at: 50) == nil)
+
+        // Responsive tvOS scrubber math: duration-scaled acceleration & velocity-scaled touch pan
+        precondition(ScrubCalculator.discreteStep(durationSeconds: 300, streak: 1) == 10)
+        precondition(ScrubCalculator.discreteStep(durationSeconds: 300, streak: 10) == 15)
+        precondition(ScrubCalculator.discreteStep(durationSeconds: 7200, streak: 1) == 30)
+        precondition(ScrubCalculator.discreteStep(durationSeconds: 7200, streak: 4) == 60)
+        precondition(ScrubCalculator.discreteStep(durationSeconds: 7200, streak: 10) == 240)
+        let slowPan = ScrubCalculator.panDeltaSeconds(deltaX: 200, velocityX: 200, durationSeconds: 7200)
+        let fastPan = ScrubCalculator.panDeltaSeconds(deltaX: 200, velocityX: 3000, durationSeconds: 7200)
+        precondition(slowPan > 50 && fastPan > slowPan * 4)
+        precondition(ScrubCalculator.panDeltaSeconds(deltaX: -100, velocityX: -900, durationSeconds: 2700) < 0)
+
+        // Subtitle size setting & VLC freetype divisor
+        var subSettings = AppSettings.default
+        precondition(subSettings.subtitleSize == "medium" && subSettings.subtitleFreetypeRelFontSize == 16)
+        subSettings.subtitleSize = "small"
+        precondition(subSettings.subtitleFreetypeRelFontSize == 20)
+        subSettings.subtitleSize = "large"
+        precondition(subSettings.subtitleFreetypeRelFontSize == 12)
+
+        // iCloud library sync merge (newest watchedAt wins & clearedAt propagates)
+        let t1 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_500)
+        let t3 = Date(timeIntervalSince1970: 1_700_001_000)
+        let localOld = WatchHistoryEntry(section: .movies, item: movieItem, episode: nil, seasonNumber: nil, positionSeconds: 120, durationSeconds: 3600, watchedAt: t1)
+        let remoteNew = WatchHistoryEntry(section: .movies, item: movieItem, episode: nil, seasonNumber: nil, positionSeconds: 980, durationSeconds: 3600, watchedAt: t2)
+        let mergedHist = UserLibrarySyncMerger.mergeHistory(
+            local: [localOld],
+            localClearedAt: nil,
+            remote: SyncedHistoryPayload(updatedAt: t2, clearedAt: nil, entries: [remoteNew])
+        )
+        precondition(mergedHist.entries.count == 1 && mergedHist.entries.first?.positionSeconds == 980)
+        let clearedHist = UserLibrarySyncMerger.mergeHistory(
+            local: [localOld],
+            localClearedAt: nil,
+            remote: SyncedHistoryPayload(updatedAt: t3, clearedAt: t3, entries: [])
+        )
+        precondition(clearedHist.entries.isEmpty && clearedHist.clearedAt == t3)
+
+        // Reconnect policy
+        precondition(StreamReconnectPolicy.maxAttempts == 3)
+        precondition(StreamReconnectPolicy.delaySeconds(forAttempt: 1) == 1.5)
+        precondition(StreamReconnectPolicy.delaySeconds(forAttempt: 2) == 3.0)
+        precondition(StreamReconnectPolicy.delaySeconds(forAttempt: 3) == 6.0)
+
+        // Saved multi-provider profiles
+        let provSuite = "com.sakromera.ozotv.providers.test.\(UUID().uuidString)"
+        let provDefaults = UserDefaults(suiteName: provSuite)!
+        defer { provDefaults.removePersistentDomain(forName: provSuite) }
+        let cred1 = ProviderCredentials(server: "https://one.example.com:8080", username: "u1", password: "p1")
+        let cred2 = ProviderCredentials(server: "https://two.example.com:8080", username: "u2", password: "p2")
+        let after1 = SavedProvidersStore.upsert(credentials: cred1, defaults: provDefaults, syncToICloud: false)
+        precondition(after1.count == 1 && after1[0].name == "one.example.com")
+        let after2 = SavedProvidersStore.upsert(credentials: cred2, name: "Backup", defaults: provDefaults, syncToICloud: false)
+        precondition(after2.count == 2 && after2[0].name == "Backup")
+        let afterRemove = SavedProvidersStore.remove(id: after2[0].id, defaults: provDefaults, syncToICloud: false)
+        precondition(afterRemove.count == 1 && afterRemove[0].credentials == cred1)
+
+        // Legal Demo Catalog
+        precondition(!DemoCatalog.liveItems.isEmpty && !DemoCatalog.movieItems.isEmpty && !DemoCatalog.seriesItems.isEmpty)
+        precondition(DemoCatalog.liveItems.allSatisfy { $0.directSource != nil })
+        precondition(DemoCatalog.movieItems.allSatisfy { $0.directSource != nil && DemoCatalog.movieDetails(for: $0.id) != nil })
+        precondition((DemoCatalog.seriesDetails(for: DemoCatalog.seriesItems[0].id)?.allEpisodes.count ?? 0) >= 2)
+
+        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider & demo catalog: all checks passed.")
+    }
+
+    private static func decode<T: Decodable>(_ json: String) throws -> T {
+        try JSONDecoder().decode(T.self, from: Data(json.utf8))
+    }
+}
