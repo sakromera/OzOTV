@@ -2378,7 +2378,8 @@ private struct LiveChannelBrowserView: View {
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
 
-            async let fetchedEPG = loadEPG(channel)
+            let epgTask = Task { await loadEPG(channel) }
+            defer { epgTask.cancel() }
             if livePreviewEnabled, let url = resolvePlaybackURL(channel), let media = VLCMedia(url: url) {
                 media.addOption(":network-caching=\(liveCachingMs)")
                 media.addOption(":live-caching=\(liveCachingMs)")
@@ -2392,7 +2393,7 @@ private struct LiveChannelBrowserView: View {
                 previewPlayer.audio?.volume = livePreviewMuted ? 0 : 100
             }
 
-            previewEPG = await fetchedEPG
+            previewEPG = await epgTask.value
             isLoadingEPG = false
 
             guard livePreviewEnabled else { return }
@@ -3381,7 +3382,7 @@ private final class PhoneSetupServer {
             if isUp, !isLoopback, let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
                 var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
-                    let ip = String(cString: hostBuffer)
+                    let ip = String(decoding: hostBuffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
                     let name = String(cString: current.pointee.ifa_name)
                     if name == "en0" || name == "en1" {
                         return ip

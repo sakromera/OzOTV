@@ -1225,7 +1225,7 @@ final class NearbyProviderSync {
         discoveredPeers = []
     }
 
-    func importCredentials(from peer: Peer, completion: @escaping (ProviderCredentials?) -> Void) {
+    func importCredentials(from peer: Peer, completion: @escaping @MainActor (ProviderCredentials?) -> Void) {
         statusMessage = "Importing from \(peer.name)…"
         let connection = NWConnection(to: peer.endpoint, using: .tcp)
         connection.stateUpdateHandler = { [weak self] state in
