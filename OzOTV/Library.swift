@@ -3202,10 +3202,10 @@ nonisolated enum DemoCatalog {
             name: "Big Buck Bunny",
             streamID: "demo-movie-bbb",
             categoryID: "demo-movies",
-            containerExtension: "mp4",
-            directSource: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"),
-            artwork: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/BigBuckBunny.jpg"),
-            backdrop: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/BigBuckBunny.jpg"),
+            containerExtension: "m3u8",
+            directSource: URL(string: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"),
+            artwork: URL(string: "https://peach.blender.org/wp-content/uploads/bbb-splash.png"),
+            backdrop: URL(string: "https://peach.blender.org/wp-content/uploads/bbb-splash.png"),
             rating: 8.2
         ),
         StreamItem(
@@ -3214,9 +3214,9 @@ nonisolated enum DemoCatalog {
             streamID: "demo-movie-sintel",
             categoryID: "demo-movies",
             containerExtension: "mp4",
-            directSource: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4"),
-            artwork: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/Sintel.jpg"),
-            backdrop: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/Sintel.jpg"),
+            directSource: URL(string: "https://archive.org/download/Sintel/sintel-2048-surround_512kb.mp4"),
+            artwork: URL(string: "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg"),
+            backdrop: URL(string: "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg"),
             rating: 8.5
         ),
         StreamItem(
@@ -3224,10 +3224,10 @@ nonisolated enum DemoCatalog {
             name: "Tears of Steel",
             streamID: "demo-movie-tos",
             categoryID: "demo-movies",
-            containerExtension: "mp4",
-            directSource: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4"),
-            artwork: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/TearsOfSteel.jpg"),
-            backdrop: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/TearsOfSteel.jpg"),
+            containerExtension: "m3u8",
+            directSource: URL(string: "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8"),
+            artwork: URL(string: "https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg"),
+            backdrop: URL(string: "https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg"),
             rating: 7.9
         )
     ]
@@ -3238,8 +3238,8 @@ nonisolated enum DemoCatalog {
             name: "Blender Open Shorts",
             streamID: "demo-series-blender",
             categoryID: "demo-series",
-            artwork: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ElephantsDream.jpg"),
-            backdrop: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ElephantsDream.jpg"),
+            artwork: URL(string: "https://orange.blender.org/wp-content/themes/orange/images/media/gallery/s1_proog.jpg"),
+            backdrop: URL(string: "https://orange.blender.org/wp-content/themes/orange/images/media/gallery/s1_proog.jpg"),
             rating: 8.4
         )
     ]
@@ -3302,18 +3302,18 @@ nonisolated enum DemoCatalog {
             categoryID: "demo-series",
             containerExtension: "mp4",
             episodeNumber: 1,
-            directSource: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4"),
-            artwork: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ElephantsDream.jpg")
+            directSource: URL(string: "https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4"),
+            artwork: URL(string: "https://orange.blender.org/wp-content/themes/orange/images/media/gallery/s1_proog.jpg")
         )
         let ep2 = StreamItem(
             id: "demo-ep-2",
             name: "E02 · Big Buck Bunny",
             streamID: "demo-ep-2",
             categoryID: "demo-series",
-            containerExtension: "mp4",
+            containerExtension: "m3u8",
             episodeNumber: 2,
-            directSource: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"),
-            artwork: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/BigBuckBunny.jpg")
+            directSource: URL(string: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"),
+            artwork: URL(string: "https://peach.blender.org/wp-content/uploads/bbb-splash.png")
         )
         let ep3 = StreamItem(
             id: "demo-ep-3",
@@ -3322,8 +3322,8 @@ nonisolated enum DemoCatalog {
             categoryID: "demo-series",
             containerExtension: "mp4",
             episodeNumber: 3,
-            directSource: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4"),
-            artwork: URL(string: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/Sintel.jpg")
+            directSource: URL(string: "https://archive.org/download/Sintel/sintel-2048-surround_512kb.mp4"),
+            artwork: URL(string: "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg")
         )
         return SeriesDetails(
             info: SeriesMetadata(

@@ -10,12 +10,14 @@ struct IOSArtworkImage: View {
     var contentMode: ContentMode = .fill
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(red: 0.11, green: 0.15, blue: 0.24), Color(red: 0.06, green: 0.09, blue: 0.14)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+        // Keep the image in an overlay so .fill images wider/taller than aspectRatio cannot expand parent stacks.
+        LinearGradient(
+            colors: [Color(red: 0.11, green: 0.15, blue: 0.24), Color(red: 0.06, green: 0.09, blue: 0.14)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .aspectRatio(aspectRatio, contentMode: .fit)
+        .overlay {
             if let url {
                 AsyncImage(url: url) { phase in
                     switch phase {
@@ -31,7 +33,6 @@ struct IOSArtworkImage: View {
                 placeholder
             }
         }
-        .aspectRatio(aspectRatio, contentMode: .fit)
         .clipped()
     }
 

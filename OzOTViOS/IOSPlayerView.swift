@@ -827,6 +827,7 @@ struct IOSPlayerView: View {
                     }
 
                     // Slim YouTube quick-action pill row
+                    ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         Button {
                             showInfoSheet = true
@@ -952,8 +953,9 @@ struct IOSPlayerView: View {
                                 .background(.white.opacity(0.14), in: Capsule())
                         }
                         .accessibilityLabel(t("Lock Screen"))
-
-                        Spacer()
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .padding(.horizontal, 16)
