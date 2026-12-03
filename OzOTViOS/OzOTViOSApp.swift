@@ -473,7 +473,7 @@ private struct IOSRootView: View {
                                     .font(.title3.bold())
                                     .padding(.horizontal)
                                 ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 12) {
+                                    HStack(alignment: .top, spacing: 12) {
                                         ForEach(recs.liveSports) { ch in
                                             let isFav = userStore.isFavourite(ch, in: .live)
                                             posterNavItem(ch, section: .live, queue: recs.liveSports)
@@ -637,7 +637,7 @@ private struct IOSRootView: View {
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(userStore.continueWatching.prefix(12)) { entry in
                         Button {
                             playHistoryEntry(entry, startFromBeginning: false)
@@ -709,7 +709,7 @@ private struct IOSRootView: View {
             .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(userStore.favourites.prefix(15)) { fav in
                         posterNavItem(fav.item, section: fav.section, queue: store.items[fav.section] ?? [fav.item])
                             .frame(width: 112)
@@ -733,7 +733,7 @@ private struct IOSRootView: View {
             .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(userStore.watchLater) { entry in
                         let queue = userStore.watchLater.filter { $0.section == entry.section }.map(\.item)
                         let isFav = userStore.isFavourite(entry.item, in: entry.section)
@@ -788,7 +788,7 @@ private struct IOSRootView: View {
             .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(downloadManager.activeJobs) { job in
                         Button {
                             showingDownloadsSheet = true
@@ -853,7 +853,7 @@ private struct IOSRootView: View {
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(items) { rec in
                         let queue = items.filter { $0.section == rec.section }.map(\.item)
                         let isFav = userStore.isFavourite(rec.item, in: rec.section)
@@ -922,7 +922,7 @@ private struct IOSRootView: View {
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(items) { item in
                         posterNavItem(item, section: section, queue: items)
                             .frame(width: 116)
