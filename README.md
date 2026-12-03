@@ -9,19 +9,21 @@ Native SwiftUI media player for **Apple TV (tvOS)**, **iPhone**, and **iPad (iOS
 ## Features
 
 ### Playback & Player Controls
-- **YouTube-style player HUD** on both Apple TV and iPhone/iPad with edge-to-edge scrubber, chapter tick marks, and a bottom **Episodes / Channels** card shelf.
+- **YouTube-style player HUD** on both Apple TV and iPhone/iPad with edge-to-edge scrubber, chapter tick marks, and an on-demand **Episodes / Channels** carousel below the controls (hidden by default; slides up cleanly on toggle).
 - **Responsive tvOS scrubbing:** Continuous Siri Remote trackpad pan with velocity scaling plus duration-aware accelerated D-pad scrubbing, live delta tooltip, and idle Left/Right quick-skip.
 - **Mobile touch controls (iPhone & iPad):** Picture-in-Picture (native `VLCPictureInPictureDrawable`), AirPlay audio route picker, double-tap seek with ripple, press-and-hold 2× VOD speed, left/right vertical swipe for brightness & volume, haptic feedback, and **Screen Lock**.
 - **Lean Cinema Options:** Sleep Timer, Audio Delay (`±50ms`), Subtitle Delay (`±100ms`), Subtitle Size (`Small`/`Medium`/`Large`), Aspect Ratio, and multi-track Audio & Subtitle switching.
-- **Chapter Navigation & Up Next:** Automatic chapter jump buttons & jump list when offered by the stream, plus configurable end-credits **Up Next** auto-advance.
+- **Chapter Navigation & Auto-Play Next:** Automatic chapter jump buttons & jump list when offered by the stream, plus clean end-of-episode auto-advance without intrusive credits popups.
 - **Smart Auto-Reconnect:** Quiet exponential-backoff reconnect (`1.5s → 3s → 6s`) on unexpected drops with a fallback **Retry** button.
 - **Low Data Mode (Auto-Switch):** `Off` / `Auto (Cellular / System)` / `Always On` — automatically plays lower-quality `SD`/`LOW`/`HD` sibling streams when available, caps adaptive HLS streams (`480p`), disables tvOS focus previews and automatic background refreshes, and lets you toggle **Full Quality** per stream in Player Options.
 
 ### Library, Discovery & Sync
 - **Instant Disk Library Cache:** Account-scoped local cache with configurable auto-refresh (`24h`, `72h`, manual) and instant startup.
-- **Scoped Search:** Top-level search across Home, Live TV, Movies, and Series.
+- **Scoped Search:** Dedicated scoped search button & screen across Home (`All Titles`), Live TV, Movies, and Series.
 - **Live TV & EPG:** Live channel preview on focus (tvOS), live-edge lag indicator with **Go Live** reset, short EPG Now/Next schedules, and channel logo enrichment.
-- **Continue Watching, Favourites & Top Shelf:** Resume VOD playback across sessions, Apple TV **Top Shelf** extension (`Poster Shelf` & `Cinema Carousel`), and iCloud Key-Value sync across devices.
+- **Continue Watching, Watch Later, Favourites & Top Shelf:** Resume VOD playback across sessions, queue titles in **Watch Later** (shown below Continue Watching on Home and as its own Apple TV **Top Shelf** row alongside Continue Watching & Favourites), and sync via iCloud Key-Value storage across devices.
+- **Offline Downloads (iPhone/iPad & Apple TV):** Sequential IPTV-safe VOD downloader (`1` active download at a time, Wi-Fi-only by default with optional iOS Cellular toggle) for Movies and Series episodes with Pause/Resume, floating progress popup, live transfer speed, card progress badges, in-player download with automatic local-file handoff on completion, and Home **Downloads** shelf & manager.
+- **On-Device Taste Profile & Live Sports:** Optional 4-step **Personalize OzOTV** wizard (Content Languages, Genres, Sports, Format/Era, and title picks) plus **Already Watched** and **Not Interested** context actions — synced across Apple TV & iPhone/iPad via iCloud.
 - **Multi-Provider & Quick Setup:** Save and switch between multiple providers in one click, pair credentials via iPhone QR code or local Wi-Fi Bonjour sync, or preview immediately with **Try Demo Streams** (legal Apple HLS & Blender open-source films).
 - **Parental Controls & 6 Languages:** 4-digit PIN for hidden categories and age-rated movies; full UI localization with RTL support in **English, Arabic, French, Spanish, German, and Turkish**.
 

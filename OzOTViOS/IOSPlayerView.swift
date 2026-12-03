@@ -152,6 +152,7 @@ struct IOSPlayerView: View {
     let session: IOSPlaybackSession
     let store: IPTVStore
     let userStore: UserLibraryStore
+    let downloadManager: DownloadManager
     let credentials: ProviderCredentials
     let appSettings: AppSettings
     let isLowDataActive: Bool
@@ -185,6 +186,7 @@ struct IOSPlayerView: View {
     @State private var audioDelayMs: Int
     @State private var subtitleDelayMs: Int = 0
     @State private var forceFullQuality = false
+    @State private var isPlayingLocalFile = false
     @State private var activeLowDataQualityLabel: String?
     @State private var sleepTimerRemainingSeconds: Int?
     @State private var reconnectAttempt = 0
@@ -226,6 +228,7 @@ struct IOSPlayerView: View {
         session: IOSPlaybackSession,
         store: IPTVStore,
         userStore: UserLibraryStore,
+        downloadManager: DownloadManager,
         credentials: ProviderCredentials,
         appSettings: AppSettings,
         isLowDataActive: Bool = false,
@@ -234,6 +237,7 @@ struct IOSPlayerView: View {
         self.session = session
         self.store = store
         self.userStore = userStore
+        self.downloadManager = downloadManager
         self.credentials = credentials
         self.appSettings = appSettings
         self.isLowDataActive = isLowDataActive
@@ -486,21 +490,6 @@ struct IOSPlayerView: View {
                     hudOverlay(isLandscape: isLandscape)
                         .transition(.opacity)
                 }
-
-                // Floating Up Next card
-                if !isScreenLocked {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            if showUpNextCard, let nextEp = neighbors.next {
-                                upNextCard(nextEp)
-                            }
-                        }
-                        .padding(.trailing, 20)
-                        .padding(.bottom, showHUD ? 142 : 28)
-                    }
-                }
             }
         }
         .statusBarHidden(!showHUD || isScreenLocked)
@@ -536,6 +525,13 @@ struct IOSPlayerView: View {
         .onChange(of: showOptionsSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showInfoSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showChaptersSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
+        .onChange(of: downloadManager.downloads.count) { _, _ in
+            guard !isLive, !isPlayingLocalFile else { return }
+            if downloadManager.localMediaURL(section: session.section, itemID: currentItem.id) != nil {
+                // Seamlessly switch from online stream to the completed local download at exact current timestamp
+                loadAndPlay(currentItem, initialStartOverride: currentSeconds, silentReconnect: true)
+            }
+        }
     }
 
     private func youtubeSkipRipple(side: Int, seconds: Int) -> some View {
@@ -613,7 +609,14 @@ struct IOSPlayerView: View {
 
                     Spacer(minLength: 8)
 
-                    if isUsingLowData {
+                    if isPlayingLocalFile {
+                        Label(t("Offline"), systemImage: "checkmark.circle.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.green.opacity(0.20), in: Capsule())
+                    } else if isUsingLowData {
                         if let quality = activeLowDataQualityLabel {
                             Label(quality, systemImage: "leaf.fill")
                                 .font(.caption2.weight(.bold))
@@ -884,6 +887,60 @@ struct IOSPlayerView: View {
                             }
                         }
 
+                        if !isLive {
+                            let isDL = isPlayingLocalFile || downloadManager.isDownloaded(section: session.section, itemID: currentItem.id)
+                            let dlJob = downloadManager.activeJob(section: session.section, itemID: currentItem.id)
+                            Button {
+                                if let dlJob {
+                                    switch dlJob.state {
+                                    case .downloading, .queued:
+                                        downloadManager.pauseDownload(id: dlJob.id)
+                                    case .paused:
+                                        downloadManager.resumeDownload(id: dlJob.id)
+                                    case .failed:
+                                        downloadManager.retryDownload(id: dlJob.id)
+                                    }
+                                } else if !isDL {
+                                    let remote = store.playbackURL(
+                                        for: currentItem,
+                                        section: session.section,
+                                        server: credentials.server,
+                                        username: credentials.username,
+                                        password: credentials.password
+                                    )
+                                    downloadManager.enqueueDownload(
+                                        section: session.section,
+                                        item: currentItem,
+                                        parentSeries: session.parentSeries,
+                                        seasonNumber: session.seasonNumber,
+                                        url: remote
+                                    )
+                                }
+                                scheduleHUDHide()
+                            } label: {
+                                let labelText: String = if isDL {
+                                    t("Offline")
+                                } else if let dlJob {
+                                    dlJob.state == .paused ? "\(t("Paused")) \(Int(dlJob.progress * 100))%" : "\(Int(dlJob.progress * 100))%"
+                                } else {
+                                    t("Download")
+                                }
+                                let iconName: String = if isDL {
+                                    "checkmark.circle.fill"
+                                } else if let dlJob {
+                                    dlJob.state == .paused ? "play.circle.fill" : "pause.circle.fill"
+                                } else {
+                                    "arrow.down.circle"
+                                }
+                                Label(labelText, systemImage: iconName)
+                                    .foregroundStyle(isDL ? .green : (dlJob?.state == .paused ? .orange : (dlJob != nil ? theme.accent : .white)))
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(.white.opacity(0.14), in: Capsule())
+                            }
+                        }
+
                         Button {
                             lockScreen()
                         } label: {
@@ -900,33 +957,30 @@ struct IOSPlayerView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, session.queue.count > 1 ? 8 : (isLandscape ? 14 : 18))
+                .padding(.bottom, (session.queue.count > 1 && isShelfExpanded) ? 8 : (isLandscape ? 14 : 18))
 
-                // Bottom peeking Episodes / Channels card shelf (shows top of cards; tap or swipe up to expand)
-                if session.queue.count > 1 {
+                // Episodes / Channels carousel slides in below controls only when toggled on
+                if session.queue.count > 1 && isShelfExpanded {
                     iosBottomQueueShelf(isLandscape: isLandscape)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .ignoresSafeArea(edges: session.queue.count > 1 ? .bottom : [])
+            .animation(.easeOut(duration: 0.22), value: isShelfExpanded)
+            .ignoresSafeArea(edges: (session.queue.count > 1 && isShelfExpanded) ? .bottom : [])
         }
     }
 
     private func iosBottomQueueShelf(isLandscape: Bool) -> some View {
         let cardWidth: CGFloat = isLandscape ? 144 : 156
         let thumbHeight: CGFloat = isLandscape ? 80 : 88
-        let collapsedHeight: CGFloat = isLandscape ? 54 : 66
         let expandedHeight: CGFloat = isLandscape ? 146 : 164
 
         return VStack(alignment: .leading, spacing: 6) {
             Button {
                 withAnimation(.easeOut(duration: 0.22)) {
-                    isShelfExpanded.toggle()
+                    isShelfExpanded = false
                 }
-                if isShelfExpanded {
-                    hudHideTask?.cancel()
-                } else {
-                    scheduleHUDHide()
-                }
+                scheduleHUDHide()
             } label: {
                 HStack(spacing: 6) {
                     Text(isLive ? t("Channels") : t("Episodes"))
@@ -935,7 +989,7 @@ struct IOSPlayerView: View {
                     Text("\(session.queue.count)")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.55))
-                    Image(systemName: isShelfExpanded ? "chevron.down" : "chevron.up")
+                    Image(systemName: "chevron.down")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white.opacity(0.70))
                     Spacer()
@@ -954,17 +1008,10 @@ struct IOSPlayerView: View {
                             let label = session.section == .series ? item.episodeTitle(fallbackNumber: number) : item.name
 
                             Button {
-                                if !isShelfExpanded {
-                                    withAnimation(.easeOut(duration: 0.22)) {
-                                        isShelfExpanded = true
-                                    }
-                                    hudHideTask?.cancel()
-                                } else {
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        isShelfExpanded = false
-                                    }
-                                    switchItem(item)
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    isShelfExpanded = false
                                 }
+                                switchItem(item)
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ZStack(alignment: .topLeading) {
@@ -1045,15 +1092,12 @@ struct IOSPlayerView: View {
                 }
             }
         }
-        .frame(height: isShelfExpanded ? expandedHeight : collapsedHeight, alignment: .top)
+        .frame(height: expandedHeight, alignment: .top)
         .clipped()
         .gesture(
             DragGesture(minimumDistance: 16)
                 .onEnded { value in
-                    if value.translation.height < -18 && !isShelfExpanded {
-                        withAnimation(.easeOut(duration: 0.22)) { isShelfExpanded = true }
-                        hudHideTask?.cancel()
-                    } else if value.translation.height > 18 && isShelfExpanded {
+                    if value.translation.height > 18 && isShelfExpanded {
                         withAnimation(.easeOut(duration: 0.20)) { isShelfExpanded = false }
                         scheduleHUDHide()
                     }
@@ -1484,9 +1528,12 @@ struct IOSPlayerView: View {
         upNextCountdown = nil
         liveEdge = LiveEdgeTracker()
 
-        let lowDataMatch = isUsingLowData ? store.lowDataVariant(for: item, in: session.section) : nil
+        let directURL = urlProvider(item)
+        let isLocalDownload = directURL?.isFileURL == true
+        isPlayingLocalFile = isLocalDownload
+        let lowDataMatch = (!isLocalDownload && isUsingLowData) ? store.lowDataVariant(for: item, in: session.section) : nil
         let targetPlayable = lowDataMatch?.item ?? item
-        let resolvedURL = urlProvider(targetPlayable) ?? urlProvider(item)
+        let resolvedURL = isLocalDownload ? directURL : (urlProvider(targetPlayable) ?? directURL)
         activeLowDataQualityLabel = (lowDataMatch != nil && urlProvider(targetPlayable) != nil) ? lowDataMatch?.qualityLabel : nil
 
         guard let url = resolvedURL, let media = VLCMedia(url: url) else {
@@ -1893,23 +1940,16 @@ struct IOSPlayerView: View {
                     saveProgress(force: false)
                 }
 
-                // Handle VOD end & auto-play next episode
+                // Handle VOD end & auto-play next episode cleanly at EOF (no intrusive credits popup)
                 let state = player.state
                 if !isLive && durationSeconds > 30 && (state == .stopping || (state == .stopped && currentSeconds > durationSeconds - 5)) {
                     hasEndedCurrent = true
                 }
-                if appSettings.autoPlayNextEpisode,
+                if hasEndedCurrent,
+                   appSettings.autoPlayNextEpisode,
                    session.section == .series,
-                   let nextEp = neighbors.next,
-                   dismissedUpNextKey != currentItem.id,
-                   UpNextTrigger.shouldAutoAdvance(positionSeconds: currentSeconds, durationSeconds: durationSeconds, isEnded: hasEndedCurrent) {
-                    if hasEndedCurrent {
-                        switchItem(nextEp)
-                    } else {
-                        upNextCountdown = max(1, Int(durationSeconds - currentSeconds))
-                    }
-                } else {
-                    upNextCountdown = nil
+                   let nextEp = neighbors.next {
+                    switchItem(nextEp)
                 }
 
                 // Sleep timer countdown (ticks every 1s = 2 poll cycles)

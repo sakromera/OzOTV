@@ -1033,6 +1033,105 @@ nonisolated enum FavouriteList {
     }
 }
 
+nonisolated struct WatchLaterEntry: Identifiable, Codable, Hashable, Sendable {
+    let section: LibrarySection
+    var item: StreamItem
+    var addedAt: Date
+
+    var id: String { "\(section.id)-\(item.id)" }
+}
+
+nonisolated enum WatchLaterList {
+    static func contains(_ entries: [WatchLaterEntry], section: LibrarySection, itemID: String) -> Bool {
+        let id = "\(section.id)-\(itemID)"
+        return entries.contains { $0.id == id }
+    }
+
+    static func toggling(
+        in entries: [WatchLaterEntry],
+        section: LibrarySection,
+        item: StreamItem,
+        now: Date = Date()
+    ) -> [WatchLaterEntry] {
+        guard section == .movies || section == .series else { return entries }
+        let id = "\(section.id)-\(item.id)"
+        if entries.contains(where: { $0.id == id }) {
+            return entries.filter { $0.id != id }
+        }
+        return [WatchLaterEntry(section: section, item: item, addedAt: now)] + entries
+    }
+
+    static func removing(
+        in entries: [WatchLaterEntry],
+        section: LibrarySection,
+        itemID: String
+    ) -> [WatchLaterEntry] {
+        let id = "\(section.id)-\(itemID)"
+        return entries.filter { $0.id != id }
+    }
+}
+
+nonisolated struct DownloadedMediaItem: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    let section: LibrarySection
+    var item: StreamItem
+    var parentSeries: StreamItem?
+    var seasonNumber: String?
+    var fileName: String
+    var artworkFileName: String?
+    var fileSizeBytes: Int64
+    var downloadedAt: Date
+
+    var displayTitle: String {
+        if section == .series, let parent = parentSeries {
+            let ep = item.episodeTitle()
+            return ep.localizedStandardContains(parent.name) ? ep : "\(parent.name) · \(ep)"
+        }
+        return item.name
+    }
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: max(0, fileSizeBytes), countStyle: .file)
+    }
+
+    static func entryID(section: LibrarySection, itemID: String) -> String {
+        "\(section.id)-\(itemID)"
+    }
+}
+
+nonisolated enum DownloadFilePolicy {
+    private static let unsupportedExtensions: Set<String> = ["m3u8", "m3u", "mpd", "ism", "pls"]
+
+    static func isDownloadableURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return false
+        }
+        let ext = url.pathExtension.lowercased()
+        if unsupportedExtensions.contains(ext) {
+            return false
+        }
+        return true
+    }
+
+    static func preferredExtension(for url: URL, containerExtension: String?) -> String {
+        let urlExt = url.pathExtension.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !urlExt.isEmpty && !unsupportedExtensions.contains(urlExt) && urlExt.count <= 5 {
+            return urlExt
+        }
+        if let raw = containerExtension?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty && !unsupportedExtensions.contains(raw) && raw.count <= 5 {
+            return raw
+        }
+        return "mp4"
+    }
+
+    static func safeFileName(entryID: String, extension ext: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = entryID.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        return "\(String(cleaned)).\(ext)"
+    }
+}
+
 nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
     enum Action: String, Codable, Hashable, Sendable {
         case play
@@ -1233,6 +1332,7 @@ nonisolated enum TopShelfCurator {
         lastPlayed: TopShelfEntry?,
         continueWatching: [WatchHistoryEntry],
         favourites: [FavouriteEntry],
+        watchLater: [WatchLaterEntry] = [],
         libraryItems: [LibrarySection: [StreamItem]],
         categories: [LibrarySection: [ProviderCategory]],
         hiddenCategoryKeys: Set<String>,
@@ -1241,6 +1341,7 @@ nonisolated enum TopShelfCurator {
         language: AppLanguage = .english,
         topShelfContent: String = "featured",
         restrictToFamilySafe: Bool = false,
+        tasteProfile: TasteProfile = .default,
         now: Date = .now
     ) -> TopShelfCuratedResult {
         var entries: [TopShelfEntry] = []
@@ -1281,13 +1382,15 @@ nonisolated enum TopShelfCurator {
         }
 
         let continueLabel = L10n.t("CONTINUE WATCHING", language: language)
+        let watchLaterLabel = L10n.t("WATCH LATER", language: language)
         let yourListLabel = L10n.t("YOUR LIST", language: language)
         let featuredMovieLabel = L10n.t("FEATURED MOVIE", language: language)
         let featuredSeriesLabel = L10n.t("FEATURED SERIES", language: language)
         let liveNowLabel = L10n.t("LIVE NOW", language: language)
 
-        // Taste affinity: categories the user already watches or favourites
-        var preferredCategoryKeys: Set<String> = []
+        // Taste affinity: categories the user already watches, favourites, watch later, or seeded in onboarding
+        var preferredCategoryKeys: Set<String> = Set(tasteProfile.seedCategoryKeys).union(tasteProfile.watchedCategoryKeys.keys)
+        let dismissedSet = Set(tasteProfile.dismissedItemIDs).union(tasteProfile.watchedItemIDs)
         for entry in continueWatching {
             if let catID = entry.item.categoryID {
                 preferredCategoryKeys.insert("\(entry.section.id)-\(catID)")
@@ -1296,6 +1399,11 @@ nonisolated enum TopShelfCurator {
         for fav in favourites {
             if let catID = fav.item.categoryID {
                 preferredCategoryKeys.insert("\(fav.section.id)-\(catID)")
+            }
+        }
+        for saved in watchLater {
+            if let catID = saved.item.categoryID {
+                preferredCategoryKeys.insert("\(saved.section.id)-\(catID)")
             }
         }
 
@@ -1329,7 +1437,7 @@ nonisolated enum TopShelfCurator {
         }
 
         let personalOnly = topShelfContent == "personal"
-        let continueLimit = personalOnly ? min(5, maxItems) : min(3, maxItems)
+        let continueLimit = min(4, maxItems)
 
         // 1. Continue Watching
         for entry in continueWatching where entries.count < continueLimit {
@@ -1382,8 +1490,46 @@ nonisolated enum TopShelfCurator {
             targets.append(TopShelfEnrichmentTarget(entryID: entry.id, section: entry.section, item: entry.item))
         }
 
+        // 1b. Watch Later
+        let watchLaterLimit = min(4, maxItems)
+        var addedWatchLater = 0
+        for saved in watchLater where entries.count < maxItems && addedWatchLater < watchLaterLimit {
+            guard seenIDs.insert(saved.id).inserted else { continue }
+            _ = reserveTitle(saved.item.name)
+            let action: TopShelfPlayPayload.Action = saved.section == .series ? .openSeries : .openMovie
+            let payload = TopShelfPlayPayload(action: action, section: saved.section, item: saved.item)
+            guard let primaryURL = payload.makeURL() else { continue }
+            let streamURL = saved.section == .series ? nil : playbackURLProvider(saved.item, saved.section)
+            let catName = categoryName(for: saved.item, in: saved.section)
+            let tags = TopShelfEntry.inferQualityTags(from: saved.item.name)
+            let sectionLabel = L10n.t(saved.section.rawValue, language: language).uppercased()
+            entries.append(
+                TopShelfEntry(
+                    id: saved.id,
+                    title: TopShelfEntry.cleanDisplayTitle(saved.item.name),
+                    contextTitle: "\(watchLaterLabel) · \(sectionLabel)",
+                    summary: catName ?? L10n.t(saved.section.rawValue, language: language),
+                    artworkURL: saved.item.artwork,
+                    backdropURL: saved.item.backdrop,
+                    previewVideoURL: TopShelfEntry.previewVideoURL(for: streamURL, section: saved.section),
+                    playURL: primaryURL,
+                    displayURL: primaryURL,
+                    snapshotJPEG: nil,
+                    genre: catName,
+                    releaseYear: TopShelfEntry.inferReleaseYear(from: saved.item.name),
+                    ratingText: TopShelfEntry.formatRating(saved.item.rating),
+                    categoryName: catName,
+                    qualityTags: tags.isEmpty ? nil : tags,
+                    isLive: false,
+                    group: "watchLater"
+                )
+            )
+            targets.append(TopShelfEnrichmentTarget(entryID: saved.id, section: saved.section, item: saved.item))
+            addedWatchLater += 1
+        }
+
         // 2. Favourites
-        let favouriteLimit = personalOnly ? maxItems : 2
+        let favouriteLimit = min(4, maxItems)
         var addedFavourites = 0
         for fav in favourites where entries.count < maxItems && addedFavourites < favouriteLimit {
             guard seenIDs.insert(fav.id).inserted else { continue }
@@ -1426,7 +1572,9 @@ nonisolated enum TopShelfCurator {
             addedFavourites += 1
         }
 
-        guard !personalOnly, entries.count < maxItems else {
+        // Only show generic/featured fallback when the user has zero Continue Watching, Watch Later, or Favourites.
+        // Once any personal items exist, keep Top Shelf 100% focused on the user's own lists (no unrelated Featured row).
+        guard !personalOnly, entries.isEmpty, entries.count < maxItems else {
             return TopShelfCuratedResult(entries: entries, targets: targets, backupMovies: [])
         }
 
@@ -1472,10 +1620,29 @@ nonisolated enum TopShelfCurator {
         func rankedFeatured(in section: LibrarySection) -> [StreamItem] {
             let candidates = (libraryItems[section] ?? []).filter { item in
                 guard !isHidden(item, in: section) else { return false }
+                guard !dismissedSet.contains("\(section.id)-\(item.id)") else { return false }
                 let catName = categoryName(for: item, in: section)
                 guard isFamilySafeCategory(catName) else { return false }
                 if restrictToFamilySafe && !isKidsOrFamilyCategory(catName) { return false }
                 return isHTTPS(item.backdrop) || isHTTPS(item.artwork)
+            }
+
+            // Precompute lightweight taste bonuses per category to keep sorting O(N) fast
+            var catTasteBonus: [String: Int] = [:]
+            if !tasteProfile.contentLanguages.isEmpty || !tasteProfile.genres.isEmpty {
+                for (catID, catName) in categoryNameMap[section] ?? [:] {
+                    let lower = catName.lowercased()
+                    var bonus = 0
+                    if !tasteProfile.contentLanguages.isEmpty,
+                       RecommendationEngine.matchesAnyLanguage(lower, languages: tasteProfile.contentLanguages) {
+                        bonus += 4
+                    }
+                    if !tasteProfile.genres.isEmpty,
+                       RecommendationEngine.matchedGenre(in: lower, preferredGenres: tasteProfile.genres) != nil {
+                        bonus += 4
+                    }
+                    if bonus > 0 { catTasteBonus[catID] = bonus }
+                }
             }
 
             let sorted = candidates.sorted { lhs, rhs in
@@ -1486,11 +1653,13 @@ nonisolated enum TopShelfCurator {
 
                 let lhsScore =
                     (lhsCatKey.map { preferredCategoryKeys.contains($0) ? 6 : 0 } ?? 0) +
+                    (lhs.categoryID.flatMap { catTasteBonus[$0] } ?? 0) +
                     ((lhs.rating ?? 0) >= 6.5 ? 4 : 0) +
                     (isHTTPS(lhs.backdrop) ? 3 : 0) +
                     (matchesLanguage(lhs, catName: lhsCatName) ? 2 : 0)
                 let rhsScore =
                     (rhsCatKey.map { preferredCategoryKeys.contains($0) ? 6 : 0 } ?? 0) +
+                    (rhs.categoryID.flatMap { catTasteBonus[$0] } ?? 0) +
                     ((rhs.rating ?? 0) >= 6.5 ? 4 : 0) +
                     (isHTTPS(rhs.backdrop) ? 3 : 0) +
                     (matchesLanguage(rhs, catName: rhsCatName) ? 2 : 0)
@@ -1511,7 +1680,7 @@ nonisolated enum TopShelfCurator {
             return Array(pool[offset...]) + Array(pool[..<offset])
         }
 
-        func makeFeaturedEntry(for candidate: StreamItem, in section: LibrarySection) -> TopShelfEntry? {
+        func makeFeaturedEntry(for candidate: StreamItem, in section: LibrarySection, reason: String? = nil) -> TopShelfEntry? {
             let entryID = "\(section.id)-\(candidate.id)"
             let action: TopShelfPlayPayload.Action = section == .series ? .openSeries : .play
             let payload = TopShelfPlayPayload(action: action, section: section, item: candidate)
@@ -1522,10 +1691,18 @@ nonisolated enum TopShelfCurator {
             let streamURL = section == .series ? nil : playbackURLProvider(candidate, section)
             let catName = categoryName(for: candidate, in: section)
             let tags = TopShelfEntry.inferQualityTags(from: candidate.name)
+            let contextTitle: String = {
+                if let reason, !reason.isEmpty {
+                    let picked = L10n.t("Picked for You", language: language).uppercased()
+                    let localizedReason = L10n.t(reason, language: language).uppercased()
+                    return localizedReason == picked ? picked : "\(picked) · \(localizedReason)"
+                }
+                return section == .movies ? featuredMovieLabel : featuredSeriesLabel
+            }()
             return TopShelfEntry(
                 id: entryID,
                 title: TopShelfEntry.cleanDisplayTitle(candidate.name),
-                contextTitle: section == .movies ? featuredMovieLabel : featuredSeriesLabel,
+                contextTitle: contextTitle,
                 summary: catName ?? L10n.t(section.rawValue, language: language),
                 artworkURL: candidate.artwork,
                 backdropURL: candidate.backdrop,
@@ -1543,8 +1720,48 @@ nonisolated enum TopShelfCurator {
             )
         }
 
-        var movieQueue = rankedFeatured(in: .movies)[...]
-        var seriesQueue = rankedFeatured(in: .series)[...]
+        // When user has explicit taste preferences, favourites, watch later, or history, ONLY use high-confidence
+        // RecommendationEngine picks (never fall back to random unrelated catalog items when personal entries exist).
+        let hasPersonalSignals = tasteProfile.hasAnyPreferences || !favourites.isEmpty || !watchLater.isEmpty || !continueWatching.isEmpty
+        var backupMovies: [(entry: TopShelfEntry, item: StreamItem)] = []
+        if hasPersonalSignals {
+            let curatedRecs = RecommendationEngine.curate(
+                profile: tasteProfile,
+                watchHistory: continueWatching,
+                favourites: favourites,
+                watchLater: watchLater,
+                libraryItems: libraryItems,
+                categories: categories,
+                hiddenCategoryKeys: hiddenCategoryKeys,
+                restrictToFamilySafe: restrictToFamilySafe,
+                pickedLimit: max(20, maxItems * 3),
+                becauseLimit: 0,
+                sportsLimit: 0,
+                now: now
+            )
+            // Require strong relevance score so weak/unrelated titles never pollute Top Shelf Featured
+            let relevantRecs = curatedRecs.pickedForYou.filter { $0.score >= 40 }
+            let httpsRecs = relevantRecs.filter { isHTTPS($0.item.backdrop) || isHTTPS($0.item.artwork) }
+            let recList = httpsRecs.isEmpty ? relevantRecs : httpsRecs
+            for rec in recList {
+                let entryID = "\(rec.section.id)-\(rec.item.id)"
+                if entries.count < maxItems {
+                    guard seenIDs.insert(entryID).inserted, reserveTitle(rec.item.name) else { continue }
+                    guard let entry = makeFeaturedEntry(for: rec.item, in: rec.section, reason: rec.reason) else { continue }
+                    entries.append(entry)
+                    targets.append(TopShelfEnrichmentTarget(entryID: entryID, section: rec.section, item: rec.item))
+                } else if rec.section == .movies && backupMovies.count < 4 {
+                    guard seenIDs.insert(entryID).inserted, reserveTitle(rec.item.name) else { continue }
+                    guard let entry = makeFeaturedEntry(for: rec.item, in: .movies, reason: rec.reason) else { continue }
+                    backupMovies.append((entry, rec.item))
+                }
+            }
+        }
+
+        // Cold-start fallback ONLY when user has no personal entries/preferences yet (avoids random filler on Top Shelf)
+        let allowGenericFallback = !hasPersonalSignals || entries.isEmpty
+        var movieQueue = (allowGenericFallback && (entries.count < maxItems || backupMovies.count < 4)) ? rankedFeatured(in: .movies)[...] : [][...]
+        var seriesQueue = (allowGenericFallback && entries.count < maxItems) ? rankedFeatured(in: .series)[...] : [][...]
         var pickMovieNext = true
 
         while entries.count < maxItems && (!movieQueue.isEmpty || !seriesQueue.isEmpty) {
@@ -1572,7 +1789,6 @@ nonisolated enum TopShelfCurator {
         }
 
         // Up to 4 backup movie candidates so background enrichment can promote movies that have true 16:9 HTTPS backdrops
-        var backupMovies: [(entry: TopShelfEntry, item: StreamItem)] = []
         while backupMovies.count < 4, let m = movieQueue.popFirst() {
             let entryID = "\(LibrarySection.movies.id)-\(m.id)"
             guard seenIDs.insert(entryID).inserted, reserveTitle(m.name),
@@ -2656,6 +2872,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
     var topShelfContent: String = "featured"
     var libraryRefreshHours: Int = 24
     var lowDataMode: String = "off"
+    var downloadOverCellular: Bool = false
 
     static let `default` = AppSettings()
 
@@ -2679,7 +2896,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         case hudAutoHideSeconds, defaultPlaybackSpeed, hardwareDecoding, audioDelayMs, sleepTimerMinutes
         case openingCreditsSeconds, endCreditsLeadSeconds, autoPlayNextEpisode
         case skipCardDismissSeconds, showMovieDetailsScreen, parentalPIN, maxMovieRating
-        case topShelfStyle, topShelfContent, libraryRefreshHours, lowDataMode
+        case topShelfStyle, topShelfContent, libraryRefreshHours, lowDataMode, downloadOverCellular
     }
 
     init() {}
@@ -2715,6 +2932,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         topShelfContent = (try? c.decode(String.self, forKey: .topShelfContent)) ?? "featured"
         libraryRefreshHours = (try? c.decode(Int.self, forKey: .libraryRefreshHours)) ?? 24
         lowDataMode = (try? c.decode(String.self, forKey: .lowDataMode)) ?? "off"
+        downloadOverCellular = (try? c.decode(Bool.self, forKey: .downloadOverCellular)) ?? false
     }
 }
 
@@ -3247,5 +3465,722 @@ nonisolated enum LowDataVariantMatcher {
 
     private static func matches(_ text: String, pattern: String) -> Bool {
         text.range(of: pattern, options: .regularExpression) != nil
+    }
+}
+
+// MARK: - User Taste Profile & On-Device Recommendation Engine
+
+nonisolated struct TasteProfile: Codable, Equatable, Sendable {
+    var hasCompletedOnboarding: Bool = false
+    var dismissedOnboardingBanner: Bool = false
+    var contentLanguages: [String] = []
+    var genres: [String] = []
+    var contentMix: String = "balanced" // "balanced" | "movies" | "series"
+    var sports: [String] = []
+    var recency: String = "all" // "all" | "new"
+    var dubSubPreference: String = "any" // "any" | "subtitled" | "dubbed"
+    var seedCategoryKeys: [String] = []
+    var seedItemIDs: [String] = []
+    var dismissedItemIDs: [String] = []
+    var downvotedCategoryKeys: [String: Int] = [:]
+    var watchedItemIDs: [String] = []
+    var watchedCategoryKeys: [String: Int] = [:]
+    var updatedAt: Date = .distantPast
+
+    static let `default` = TasteProfile()
+
+    var hasAnyPreferences: Bool {
+        !contentLanguages.isEmpty || !genres.isEmpty || !sports.isEmpty || !seedCategoryKeys.isEmpty || !watchedCategoryKeys.isEmpty || contentMix != "balanced" || recency != "all" || dubSubPreference != "any"
+    }
+
+    func summaryText(language: AppLanguage) -> String {
+        var parts: [String] = []
+        if !contentLanguages.isEmpty {
+            let names = contentLanguages.prefix(3).compactMap { code in
+                RecommendationEngine.languageOptions.first(where: { $0.id == code }).map { L10n.t($0.titleKey, language: language) }
+            }
+            if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
+        }
+        if !genres.isEmpty {
+            let names = genres.prefix(2).compactMap { id in
+                RecommendationEngine.genreOptions.first(where: { $0.id == id }).map { L10n.t($0.titleKey, language: language) }
+            }
+            if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
+        }
+        if !sports.isEmpty {
+            let names = sports.prefix(2).compactMap { id in
+                RecommendationEngine.sportOptions.first(where: { $0.id == id }).map { L10n.t($0.titleKey, language: language) }
+            }
+            if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
+        }
+        if parts.isEmpty {
+            return L10n.t("Edit Languages, Genres & Sports", language: language)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hasCompletedOnboarding, dismissedOnboardingBanner, contentLanguages, genres
+        case contentMix, sports, recency, dubSubPreference, seedCategoryKeys, seedItemIDs
+        case dismissedItemIDs, downvotedCategoryKeys, watchedItemIDs, watchedCategoryKeys, updatedAt
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
+        dismissedOnboardingBanner = (try? c.decode(Bool.self, forKey: .dismissedOnboardingBanner)) ?? false
+        contentLanguages = (try? c.decode([String].self, forKey: .contentLanguages)) ?? []
+        genres = (try? c.decode([String].self, forKey: .genres)) ?? []
+        contentMix = (try? c.decode(String.self, forKey: .contentMix)) ?? "balanced"
+        sports = (try? c.decode([String].self, forKey: .sports)) ?? []
+        recency = (try? c.decode(String.self, forKey: .recency)) ?? "all"
+        dubSubPreference = (try? c.decode(String.self, forKey: .dubSubPreference)) ?? "any"
+        seedCategoryKeys = (try? c.decode([String].self, forKey: .seedCategoryKeys)) ?? []
+        seedItemIDs = (try? c.decode([String].self, forKey: .seedItemIDs)) ?? []
+        dismissedItemIDs = (try? c.decode([String].self, forKey: .dismissedItemIDs)) ?? []
+        downvotedCategoryKeys = (try? c.decode([String: Int].self, forKey: .downvotedCategoryKeys)) ?? [:]
+        watchedItemIDs = (try? c.decode([String].self, forKey: .watchedItemIDs)) ?? []
+        watchedCategoryKeys = (try? c.decode([String: Int].self, forKey: .watchedCategoryKeys)) ?? [:]
+        updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? .distantPast
+    }
+}
+
+nonisolated struct RecommendationItem: Identifiable, Hashable, Sendable {
+    let section: LibrarySection
+    let item: StreamItem
+    let reason: String
+    let score: Int
+
+    var id: String { "\(section.id)-\(item.id)" }
+}
+
+nonisolated struct RecommendationResult: Equatable, Sendable {
+    var pickedForYou: [RecommendationItem] = []
+    var becauseYouWatchedTitle: String? = nil
+    var becauseIsFavourite: Bool = false
+    var becauseYouWatched: [RecommendationItem] = []
+    var liveSports: [StreamItem] = []
+
+    static let empty = RecommendationResult()
+
+    var isEmpty: Bool {
+        pickedForYou.isEmpty && becauseYouWatched.isEmpty && liveSports.isEmpty
+    }
+}
+
+nonisolated enum RecommendationEngine {
+    struct Option: Identifiable, Hashable, Sendable {
+        let id: String
+        let titleKey: String
+        let icon: String
+    }
+
+    static let languageOptions: [Option] = [
+        Option(id: "en", titleKey: "English", icon: "globe"),
+        Option(id: "ar", titleKey: "Arabic", icon: "globe"),
+        Option(id: "tr", titleKey: "Turkish", icon: "globe"),
+        Option(id: "fr", titleKey: "French", icon: "globe"),
+        Option(id: "es", titleKey: "Spanish", icon: "globe"),
+        Option(id: "de", titleKey: "German", icon: "globe"),
+        Option(id: "ko", titleKey: "Korean & Asian", icon: "globe"),
+        Option(id: "hi", titleKey: "Hindi & Bollywood", icon: "globe")
+    ]
+
+    static let genreOptions: [Option] = [
+        Option(id: "action", titleKey: "Action & Adventure", icon: "flame.fill"),
+        Option(id: "drama", titleKey: "Drama", icon: "theatermasks.fill"),
+        Option(id: "comedy", titleKey: "Comedy", icon: "face.smiling.fill"),
+        Option(id: "thriller", titleKey: "Thriller & Crime", icon: "bolt.shield.fill"),
+        Option(id: "scifi", titleKey: "Sci-Fi & Fantasy", icon: "sparkles"),
+        Option(id: "horror", titleKey: "Horror", icon: "moon.fill"),
+        Option(id: "documentary", titleKey: "Documentary", icon: "globe.americas.fill"),
+        Option(id: "romance", titleKey: "Romance", icon: "heart.fill"),
+        Option(id: "animation", titleKey: "Animation & Anime", icon: "paintpalette.fill"),
+        Option(id: "kids", titleKey: "Kids & Family", icon: "figure.2.and.child.holdinghands")
+    ]
+
+    static let sportOptions: [Option] = [
+        Option(id: "football", titleKey: "Football / Soccer", icon: "soccerball"),
+        Option(id: "basketball", titleKey: "Basketball", icon: "basketball.fill"),
+        Option(id: "combat", titleKey: "UFC & Boxing", icon: "figure.boxing"),
+        Option(id: "motorsport", titleKey: "Motorsport & F1", icon: "flag.checkered"),
+        Option(id: "tennis", titleKey: "Tennis", icon: "tennisball.fill")
+    ]
+
+    private static let languageKeywords: [String: [String]] = [
+        "en": ["english", "usa", "uk", "hollywood", "netflix", "apple tv", "hbo", "amazon", "disney", "en|", "en ", "|en", " en ", "eng"],
+        "ar": ["arab", "arabic", "عربي", "عربى", "مصري", "خليجي", "شامي", "رمضان", "shahid", "شاهد", "osn", "ar|", "ar ", "|ar", " ar "],
+        "tr": ["turk", "turkish", "türk", "ترك", "tr|", "tr ", "|tr", " tr "],
+        "fr": ["french", "français", "francais", "vostfr", "fr|", "fr ", "|fr", " fr "],
+        "es": ["spanish", "español", "espanol", "latino", "es|", "es ", "|es", " es "],
+        "de": ["german", "deutsch", "de|", "de ", "|de", " de "],
+        "ko": ["korean", "korea", "k-drama", "kdrama", "asian", "japan", "anime", "كوري", "آسيوي", "ko|", "jp|"],
+        "hi": ["hindi", "bollywood", "indian", "india", "هندي", "بوليوود", "in|", "hi|"]
+    ]
+
+    private static let genreKeywords: [String: [String]] = [
+        "action": ["action", "adventure", "أكشن", "اكشن", "مغامر", "aksiyon", "acción"],
+        "drama": ["drama", "دراما", "drame"],
+        "comedy": ["comedy", "كوميد", "comédie", "comedia", "komedi", "komödie"],
+        "thriller": ["thriller", "crime", "mystery", "جريم", "إثارة", "اثارة", "غموض", "gerilim", "krimi"],
+        "scifi": ["sci-fi", "scifi", "science fiction", "fantasy", "خيال", "فانتاز", "bilim kurgu", "fantasia"],
+        "horror": ["horror", "رعب", "horreur", "terror", "korku"],
+        "documentary": ["docu", "documentary", "وثائق", "belgesel", "doku"],
+        "romance": ["romance", "romantic", "رومانس", "romantik"],
+        "animation": ["animation", "anime", "أنمي", "انمي", "رسوم", "كرتون", "cartoon", "animasyon"],
+        "kids": ["kids", "family", "children", "disney", "pixar", "أطفال", "اطفال", "عائل", "çocuk", "kinder", "enfant", "infantil"]
+    ]
+
+    private static let sportKeywords: [String: [String]] = [
+        "football": ["sport", "football", "soccer", "bein", "ssc", "premier", "champions", "laliga", "la liga", "serie a", "bundesliga", "sky sports", "dazn", "bt sport", "tnt sports", "alkass", "ad sports", "رياض", "كرة"],
+        "basketball": ["nba", "basketball", "espn", "bein", "sky sports", "dazn", "sport"],
+        "combat": ["ufc", "boxing", "mma", "fight", "ppv", "wwe", "dazn", "espn", "tnt sports"],
+        "motorsport": ["f1", "formula", "motogp", "moto gp", "racing", "sky sports f1", "dazn", "bein", "motorsport"],
+        "tennis": ["tennis", "eurosport", "bein", "sky sports", "tennis channel", "sport"]
+    ]
+
+    private static let adultBlockedTerms = ["xxx", "adult", "18+", "+18", "porn", "erotic", "nsfw", "for adults"]
+    private static let kidsSafeTerms = ["kids", "family", "animation", "cartoon", "disney", "children", "pixar", "anime", "أطفال", "اطفال", "عائل", "كرتون", "رسوم", "enfant", "famille", "infantil", "kinder", "çocuk", "aile"]
+    private static let dubbedTerms = ["dub", "dubbed", "مدبلج", "مُدبلج", "vf ", " vf", "french audio", "dublaj"]
+    private static let subtitledTerms = ["sub", "subbed", "مترجم", "vostfr", "altyaz", "subtitled"]
+
+    static func matchesAnyLanguage(_ lowerText: String, languages: [String]) -> Bool {
+        let padded = " \(lowerText) "
+        for code in languages {
+            guard let tokens = languageKeywords[code] else { continue }
+            if tokens.contains(where: { padded.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func matchedGenre(in lowerText: String, preferredGenres: [String]) -> String? {
+        for genre in preferredGenres {
+            guard let tokens = genreKeywords[genre] else { continue }
+            if tokens.contains(where: { lowerText.contains($0) }) {
+                return genre
+            }
+        }
+        return nil
+    }
+
+    static func displayTitleKey(forGenre id: String) -> String {
+        genreOptions.first(where: { $0.id == id })?.titleKey ?? id.capitalized
+    }
+
+    private static func isAdultCategory(_ lower: String) -> Bool {
+        adultBlockedTerms.contains { lower.contains($0) }
+    }
+
+    private static func isKidsCategory(_ lower: String) -> Bool {
+        kidsSafeTerms.contains { lower.contains($0) }
+    }
+
+    private static func stableHash(_ text: String, seed: Int) -> Int {
+        var h = 2166136261 ^ seed
+        for byte in text.utf8 {
+            h ^= Int(byte)
+            h = h &* 16777619
+        }
+        return abs(h)
+    }
+
+    static func curate(
+        profile: TasteProfile,
+        watchHistory: [WatchHistoryEntry],
+        favourites: [FavouriteEntry],
+        watchLater: [WatchLaterEntry] = [],
+        libraryItems: [LibrarySection: [StreamItem]],
+        categories: [LibrarySection: [ProviderCategory]],
+        hiddenCategoryKeys: Set<String>,
+        restrictToFamilySafe: Bool = false,
+        pickedLimit: Int = 14,
+        becauseLimit: Int = 10,
+        sportsLimit: Int = 12,
+        now: Date = .now
+    ) -> RecommendationResult {
+        var catNames: [LibrarySection: [String: String]] = [:]
+        var catLowerNames: [LibrarySection: [String: String]] = [:]
+        for (section, cats) in categories {
+            catNames[section] = Dictionary(uniqueKeysWithValues: cats.map { ($0.id, $0.name) })
+            catLowerNames[section] = Dictionary(uniqueKeysWithValues: cats.map { ($0.id, $0.name.lowercased()) })
+        }
+
+        // Build implicit affinity maps from watch history, favourites, already-watched picks, and onboarding seeds
+        var positiveCatWeights: [String: Int] = [:]
+        var favouriteCatKeys: Set<String> = []
+        var negativeCatWeights: [String: Int] = profile.downvotedCategoryKeys
+        let excludedLiveIDs: Set<String> = Set(profile.dismissedItemIDs).union(profile.watchedItemIDs)
+        var excludedVODIDs: Set<String> = excludedLiveIDs
+
+        var inferredFavLanguages: Set<String> = []
+        var inferredFavGenres: Set<String> = []
+        var inferredFavSports: Set<String> = []
+        let allKnownLangs = languageOptions.map(\.id)
+        let allKnownGenres = genreOptions.map(\.id)
+
+        for key in profile.seedCategoryKeys {
+            positiveCatWeights[key, default: 0] += 24
+        }
+        for (key, count) in profile.watchedCategoryKeys where count > 0 {
+            positiveCatWeights[key, default: 0] += min(count * 22, 34)
+            // Also infer language & genre affinity from watched categories
+            for section in [LibrarySection.movies, .series] {
+                let prefix = "\(section.id)-"
+                if key.hasPrefix(prefix) {
+                    let catID = String(key.dropFirst(prefix.count))
+                    if let catLower = catLowerNames[section]?[catID] {
+                        for code in allKnownLangs where matchesAnyLanguage(catLower, languages: [code]) {
+                            inferredFavLanguages.insert(code)
+                        }
+                        for genreID in allKnownGenres {
+                            if let tokens = genreKeywords[genreID], tokens.contains(where: { catLower.contains($0) }) {
+                                inferredFavGenres.insert(genreID)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for fav in favourites {
+            let favCatLower = fav.item.categoryID.flatMap { catLowerNames[fav.section]?[$0] } ?? ""
+            let favCombined = "\(favCatLower) \(fav.item.name.lowercased())"
+            for code in allKnownLangs where matchesAnyLanguage(favCombined, languages: [code]) {
+                inferredFavLanguages.insert(code)
+            }
+            if fav.section == .movies || fav.section == .series {
+                // Exclude already-favourited VOD titles so recommendations always surface fresh discoveries
+                excludedVODIDs.insert(fav.id)
+                if let catID = fav.item.categoryID {
+                    let key = "\(fav.section.id)-\(catID)"
+                    favouriteCatKeys.insert(key)
+                    positiveCatWeights[key, default: 0] += 28
+                }
+                for genreID in allKnownGenres {
+                    if let tokens = genreKeywords[genreID], tokens.contains(where: { favCombined.contains($0) }) {
+                        inferredFavGenres.insert(genreID)
+                    }
+                }
+            } else if fav.section == .live {
+                for sport in sportOptions {
+                    if let tokens = sportKeywords[sport.id], tokens.contains(where: { favCombined.contains($0) }) {
+                        inferredFavSports.insert(sport.id)
+                    }
+                }
+            }
+        }
+        for entry in watchHistory where entry.section == .movies || entry.section == .series {
+            excludedVODIDs.insert(entry.id)
+            guard let catID = entry.item.categoryID else { continue }
+            let key = "\(entry.section.id)-\(catID)"
+            let prog = entry.progress ?? 0
+            if entry.isCompleted || prog >= 0.65 || entry.positionSeconds >= 1200 {
+                positiveCatWeights[key, default: 0] += 20
+            } else if prog > 0 && prog < 0.10 && now.timeIntervalSince(entry.watchedAt) > 86_400 {
+                // Started and abandoned early -> mild negative weight
+                negativeCatWeights[key, default: 0] += 1
+            }
+        }
+        for saved in watchLater where saved.section == .movies || saved.section == .series {
+            // Already queued in Watch Later -> exclude duplicate from Picked for You, but boost similar titles
+            excludedVODIDs.insert(saved.id)
+            let savedCatLower = saved.item.categoryID.flatMap { catLowerNames[saved.section]?[$0] } ?? ""
+            let savedCombined = "\(savedCatLower) \(saved.item.name.lowercased())"
+            for code in allKnownLangs where matchesAnyLanguage(savedCombined, languages: [code]) {
+                inferredFavLanguages.insert(code)
+            }
+            for genreID in allKnownGenres {
+                if let tokens = genreKeywords[genreID], tokens.contains(where: { savedCombined.contains($0) }) {
+                    inferredFavGenres.insert(genreID)
+                }
+            }
+            if let catID = saved.item.categoryID {
+                positiveCatWeights["\(saved.section.id)-\(catID)", default: 0] += 20
+            }
+        }
+
+        let effectiveLanguages = Array(Set(profile.contentLanguages).union(inferredFavLanguages))
+        let inferredOnlyFavLangs = Array(inferredFavLanguages.subtracting(profile.contentLanguages))
+        let inferredOnlyFavGenres = Array(inferredFavGenres.subtracting(profile.genres))
+        let effectiveSports = Array(Set(profile.sports).union(inferredFavSports))
+
+        let currentYear = Calendar(identifier: .gregorian).component(.year, from: now)
+        let daySeed = max(0, Int(now.timeIntervalSince1970 / 86_400))
+
+        struct CategoryFeatures {
+            let isAllowed: Bool
+            let matchesLang: Bool
+            let matchesFavLang: Bool
+            let hasOtherLang: Bool
+            let matchedGenreID: String?
+            let matchedFavGenreID: String?
+            let isDubbed: Bool
+            let isSubtitled: Bool
+            let name: String
+        }
+
+        let unselectedLangs = allKnownLangs.filter { !effectiveLanguages.contains($0) }
+
+        func precomputeCategories(for section: LibrarySection) -> [String: CategoryFeatures] {
+            var map: [String: CategoryFeatures] = [:]
+            for (catID, lower) in catLowerNames[section] ?? [:] {
+                let isHidden = HiddenCategories.contains(hiddenCategoryKeys, section: section, categoryID: catID)
+                let allowed = !isHidden && !isAdultCategory(lower) && (!restrictToFamilySafe || isKidsCategory(lower))
+                let matchesLang = !profile.contentLanguages.isEmpty && matchesAnyLanguage(lower, languages: profile.contentLanguages)
+                let matchesFavLang = !inferredOnlyFavLangs.isEmpty && matchesAnyLanguage(lower, languages: inferredOnlyFavLangs)
+                let hasOtherLang = !effectiveLanguages.isEmpty && !matchesLang && !matchesFavLang && matchesAnyLanguage(lower, languages: unselectedLangs)
+                let genreID = profile.genres.isEmpty ? nil : matchedGenre(in: lower, preferredGenres: profile.genres)
+                let favGenreID = inferredOnlyFavGenres.isEmpty ? nil : matchedGenre(in: lower, preferredGenres: inferredOnlyFavGenres)
+                let isDubbed = dubbedTerms.contains { lower.contains($0) }
+                let isSubtitled = subtitledTerms.contains { lower.contains($0) }
+                map[catID] = CategoryFeatures(
+                    isAllowed: allowed,
+                    matchesLang: matchesLang,
+                    matchesFavLang: matchesFavLang,
+                    hasOtherLang: hasOtherLang,
+                    matchedGenreID: genreID,
+                    matchedFavGenreID: favGenreID,
+                    isDubbed: isDubbed,
+                    isSubtitled: isSubtitled,
+                    name: catNames[section]?[catID] ?? ""
+                )
+            }
+            return map
+        }
+
+        func scoreSection(_ section: LibrarySection) -> [RecommendationItem] {
+            let items = libraryItems[section] ?? []
+            guard !items.isEmpty else { return [] }
+            let catMap = precomputeCategories(for: section)
+            var scored: [RecommendationItem] = []
+            scored.reserveCapacity(min(items.count, 512))
+
+            for item in items {
+                let entryID = "\(section.id)-\(item.id)"
+                if excludedVODIDs.contains(entryID) { continue }
+                let catKey = item.categoryID.map { "\(section.id)-\($0)" }
+                let catFeat = item.categoryID.flatMap { catMap[$0] }
+                if let catFeat, !catFeat.isAllowed { continue }
+                if catFeat == nil, let catID = item.categoryID, HiddenCategories.contains(hiddenCategoryKeys, section: section, categoryID: catID) {
+                    continue
+                }
+
+                let lowerTitle = item.name.lowercased()
+                if isAdultCategory(lowerTitle) { continue }
+
+                var score = 0
+                var reason = ""
+
+                // 1. Language signal (explicit preferences + inferred from favourites)
+                var hasPositiveTasteMatch = false
+                if !effectiveLanguages.isEmpty {
+                    let titleMatchesLang = !profile.contentLanguages.isEmpty && matchesAnyLanguage(lowerTitle, languages: profile.contentLanguages)
+                    let titleMatchesFavLang = !inferredOnlyFavLangs.isEmpty && matchesAnyLanguage(lowerTitle, languages: inferredOnlyFavLangs)
+                    if (catFeat?.matchesLang == true) || titleMatchesLang {
+                        score += 34
+                        hasPositiveTasteMatch = true
+                    } else if (catFeat?.matchesFavLang == true) || titleMatchesFavLang {
+                        score += 22
+                        hasPositiveTasteMatch = true
+                    } else if catFeat?.hasOtherLang == true {
+                        // Never surface explicitly different-language categories when user selected specific languages
+                        continue
+                    }
+                }
+
+                // 2. Genre signal (explicit preferences + inferred from favourites)
+                if !profile.genres.isEmpty {
+                    let matchedG = catFeat?.matchedGenreID ?? matchedGenre(in: lowerTitle, preferredGenres: profile.genres)
+                    if let matchedG {
+                        score += 26
+                        hasPositiveTasteMatch = true
+                        reason = displayTitleKey(forGenre: matchedG)
+                    }
+                }
+                if !inferredOnlyFavGenres.isEmpty {
+                    let matchedFG = catFeat?.matchedFavGenreID ?? matchedGenre(in: lowerTitle, preferredGenres: inferredOnlyFavGenres)
+                    if let matchedFG {
+                        score += 18
+                        hasPositiveTasteMatch = true
+                        if reason.isEmpty {
+                            reason = displayTitleKey(forGenre: matchedFG)
+                        }
+                    }
+                }
+
+                // 3. Seeded / Favourite / Completed category affinity
+                if let catKey {
+                    if let pos = positiveCatWeights[catKey], pos > 0 {
+                        score += min(pos, 40)
+                        hasPositiveTasteMatch = true
+                        if reason.isEmpty {
+                            if favouriteCatKeys.contains(catKey) {
+                                reason = "Similar to Favourites"
+                            } else if let cname = catFeat?.name, !cname.isEmpty {
+                                reason = cname
+                            }
+                        }
+                    }
+                    if let neg = negativeCatWeights[catKey], neg > 0 {
+                        score -= min(neg * 14, 42)
+                    }
+                }
+
+                // When user has explicit preferences, skip completely unrelated filler titles
+                if profile.hasAnyPreferences && !hasPositiveTasteMatch {
+                    continue
+                }
+
+                // 4. Dub / Sub preference
+                if profile.dubSubPreference != "any" {
+                    let itemDub = (catFeat?.isDubbed == true) || dubbedTerms.contains { lowerTitle.contains($0) }
+                    let itemSub = (catFeat?.isSubtitled == true) || subtitledTerms.contains { lowerTitle.contains($0) }
+                    if profile.dubSubPreference == "dubbed" {
+                        if itemDub { score += 10 } else if itemSub { score -= 8 }
+                    } else if profile.dubSubPreference == "subtitled" {
+                        if itemSub { score += 10 } else if itemDub { score -= 8 }
+                    }
+                }
+
+                // 5. Rating quality
+                if let rating = item.rating, rating > 0 {
+                    if rating >= 8.0 {
+                        score += 18
+                    } else if rating >= 7.0 {
+                        score += 12
+                    } else if rating >= 6.0 {
+                        score += 5
+                    } else if rating < 5.0 {
+                        score -= 8
+                    }
+                }
+
+                // 6. Recency (release year + addedTimestamp)
+                let year = TopShelfEntry.inferReleaseYear(from: item.name).flatMap(Int.init)
+                let isRecentYear = year.map { $0 >= currentYear - 2 } ?? false
+                let isRecentAdded = item.addedTimestamp.map { now.timeIntervalSince1970 - Double($0) < 90 * 86_400 } ?? false
+                if profile.recency == "new" {
+                    if isRecentYear { score += 16 }
+                    else if isRecentAdded { score += 10 }
+                    else if let year, year < currentYear - 8 { score -= 8 }
+                } else if isRecentYear || isRecentAdded {
+                    score += 6
+                }
+
+                // 7. Artwork + daily deterministic jitter
+                if item.artwork?.scheme?.lowercased() == "https" {
+                    score += 10
+                } else if item.artwork != nil {
+                    score += 4
+                }
+                score += stableHash(entryID, seed: daySeed) % 7
+
+                if reason.isEmpty {
+                    if let rating = item.rating, rating >= 7.5 {
+                        reason = "Top Rated"
+                    } else if isRecentYear {
+                        reason = "New Release"
+                    } else {
+                        reason = "For You"
+                    }
+                }
+
+                scored.append(RecommendationItem(section: section, item: item, reason: reason, score: score))
+            }
+
+            return scored.sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                let lr = lhs.item.rating ?? 0
+                let rr = rhs.item.rating ?? 0
+                if abs(lr - rr) >= 0.2 { return lr > rr }
+                return (lhs.item.addedTimestamp ?? 0) > (rhs.item.addedTimestamp ?? 0)
+            }
+        }
+
+        let rankedMovies = scoreSection(.movies)
+        let rankedSeries = scoreSection(.series)
+
+        // Blend Movies + Series according to contentMix with max 2 per category diversity cap
+        let (targetMovies, targetSeries): (Int, Int) = switch profile.contentMix {
+        case "movies":
+            (Int(round(Double(pickedLimit) * 0.75)), pickedLimit - Int(round(Double(pickedLimit) * 0.75)))
+        case "series":
+            (pickedLimit - Int(round(Double(pickedLimit) * 0.75)), Int(round(Double(pickedLimit) * 0.75)))
+        default:
+            (pickedLimit / 2, pickedLimit - (pickedLimit / 2))
+        }
+
+        var catCounts: [String: Int] = [:]
+        var seenNormTitles: Set<String> = []
+        var pickedMovies: [RecommendationItem] = []
+        var pickedSeries: [RecommendationItem] = []
+
+        func takeDiverse(from list: [RecommendationItem], limit: Int, into dest: inout [RecommendationItem]) {
+            for rec in list where dest.count < limit {
+                let normTitle = TopShelfEntry.cleanDisplayTitle(rec.item.name).lowercased()
+                guard seenNormTitles.insert(normTitle).inserted else { continue }
+                let catKey = "\(rec.section.id)-\(rec.item.categoryID ?? "none")"
+                if catCounts[catKey, default: 0] >= 2 { continue }
+                catCounts[catKey, default: 0] += 1
+                dest.append(rec)
+            }
+        }
+
+        takeDiverse(from: rankedMovies, limit: targetMovies, into: &pickedMovies)
+        takeDiverse(from: rankedSeries, limit: targetSeries, into: &pickedSeries)
+        // Top up from the other section if one section had fewer matches
+        if pickedMovies.count + pickedSeries.count < pickedLimit {
+            let remaining = pickedLimit - (pickedMovies.count + pickedSeries.count)
+            if pickedMovies.count < targetMovies {
+                takeDiverse(from: rankedSeries, limit: pickedSeries.count + remaining, into: &pickedSeries)
+            } else {
+                takeDiverse(from: rankedMovies, limit: pickedMovies.count + remaining, into: &pickedMovies)
+            }
+        }
+
+        // Interleave Movies & Series for visual variety
+        var pickedForYou: [RecommendationItem] = []
+        var mIdx = 0
+        var sIdx = 0
+        let preferSeriesFirst = profile.contentMix == "series"
+        while pickedForYou.count < pickedLimit && (mIdx < pickedMovies.count || sIdx < pickedSeries.count) {
+            if preferSeriesFirst {
+                if sIdx < pickedSeries.count { pickedForYou.append(pickedSeries[sIdx]); sIdx += 1 }
+                if mIdx < pickedMovies.count && pickedForYou.count < pickedLimit { pickedForYou.append(pickedMovies[mIdx]); mIdx += 1 }
+            } else {
+                if mIdx < pickedMovies.count { pickedForYou.append(pickedMovies[mIdx]); mIdx += 1 }
+                if sIdx < pickedSeries.count && pickedForYou.count < pickedLimit { pickedForYou.append(pickedSeries[sIdx]); sIdx += 1 }
+            }
+        }
+
+        // "Because You Watched <Title>" or "Because You Liked <Favourite>" based on most recent history/favourite
+        var becauseTitle: String?
+        var becauseIsFavourite = false
+        var becauseItems: [RecommendationItem] = []
+        let pickedIDs = Set(pickedForYou.map(\.id))
+
+        let latestHistory = watchHistory.first(where: { $0.section == .movies || $0.section == .series })
+        let latestFavourite = favourites
+            .filter { $0.section == .movies || $0.section == .series }
+            .max(by: { $0.addedAt < $1.addedAt })
+
+        let anchorCandidates: [(section: LibrarySection, item: StreamItem, isFav: Bool)] = {
+            switch (latestHistory, latestFavourite) {
+            case let (h?, f?):
+                if f.addedAt > h.watchedAt {
+                    return [(f.section, f.item, true), (h.section, h.item, false)]
+                }
+                return [(h.section, h.item, false), (f.section, f.item, true)]
+            case let (h?, nil):
+                return [(h.section, h.item, false)]
+            case let (nil, f?):
+                return [(f.section, f.item, true)]
+            case (nil, nil):
+                return []
+            }
+        }()
+
+        for anchor in anchorCandidates where becauseItems.isEmpty {
+            let pool = anchor.section == .movies ? rankedMovies : rankedSeries
+            let anchorCatID = anchor.item.categoryID
+            let anchorCatLower = anchorCatID.flatMap { catLowerNames[anchor.section]?[$0] } ?? ""
+            let anchorGenre = matchedGenre(in: "\(anchorCatLower) \(anchor.item.name.lowercased())", preferredGenres: allKnownGenres)
+
+            var seenBecauseTitles: Set<String> = [TopShelfEntry.cleanDisplayTitle(anchor.item.name).lowercased()]
+            let sameCat = pool.filter { rec in
+                rec.item.categoryID != nil && rec.item.categoryID == anchorCatID && !pickedIDs.contains(rec.id)
+            }
+            for rec in sameCat where becauseItems.count < becauseLimit {
+                let norm = TopShelfEntry.cleanDisplayTitle(rec.item.name).lowercased()
+                guard seenBecauseTitles.insert(norm).inserted else { continue }
+                becauseItems.append(rec)
+            }
+            if becauseItems.count < becauseLimit, let anchorGenre {
+                let sameGenre = pool.filter { rec in
+                    guard !pickedIDs.contains(rec.id) else { return false }
+                    let rCatLower = rec.item.categoryID.flatMap { catLowerNames[anchor.section]?[$0] } ?? ""
+                    return matchedGenre(in: "\(rCatLower) \(rec.item.name.lowercased())", preferredGenres: [anchorGenre]) != nil
+                }
+                for rec in sameGenre where becauseItems.count < becauseLimit {
+                    let norm = TopShelfEntry.cleanDisplayTitle(rec.item.name).lowercased()
+                    guard seenBecauseTitles.insert(norm).inserted else { continue }
+                    becauseItems.append(rec)
+                }
+            }
+            if !becauseItems.isEmpty {
+                becauseTitle = TopShelfEntry.cleanDisplayTitle(anchor.item.name)
+                becauseIsFavourite = anchor.isFav
+            }
+        }
+
+        // Live Sports row (when user picked sports OR favourited live sports channels)
+        var liveSports: [StreamItem] = []
+        if !effectiveSports.isEmpty {
+            let sportTokens = effectiveSports.flatMap { sportKeywords[$0] ?? [] }
+            let liveList = libraryItems[.live] ?? []
+            let liveCatLower = catLowerNames[.live] ?? [:]
+            var scoredLive: [(item: StreamItem, score: Int)] = []
+            for ch in liveList {
+                let liveEntryID = "\(LibrarySection.live.id)-\(ch.id)"
+                if excludedLiveIDs.contains(liveEntryID) { continue }
+                if let catID = ch.categoryID, HiddenCategories.contains(hiddenCategoryKeys, section: .live, categoryID: catID) {
+                    continue
+                }
+                let catLower = ch.categoryID.flatMap { liveCatLower[$0] } ?? ""
+                if isAdultCategory(catLower) { continue }
+                let lowerName = ch.name.lowercased()
+                let combined = "\(catLower) \(lowerName)"
+                guard sportTokens.contains(where: { combined.contains($0) }) else { continue }
+                var s = 10
+                if favourites.contains(where: { $0.section == .live && $0.item.id == ch.id }) { s += 25 }
+                if !effectiveLanguages.isEmpty && matchesAnyLanguage(combined, languages: effectiveLanguages) { s += 15 }
+                if ch.artwork != nil { s += 5 }
+                if LowDataVariantMatcher.qualityTier(of: ch.name) == .fhd || LowDataVariantMatcher.qualityTier(of: ch.name) == .hd { s += 3 }
+                scoredLive.append((ch, s))
+            }
+            scoredLive.sort { $0.score > $1.score }
+            var seenNames: Set<String> = []
+            for entry in scoredLive where liveSports.count < sportsLimit {
+                let key = LowDataVariantMatcher.normalizedBaseKey(for: entry.item.name)
+                guard !key.isEmpty, seenNames.insert(key).inserted else { continue }
+                liveSports.append(entry.item)
+            }
+        }
+
+        return RecommendationResult(
+            pickedForYou: pickedForYou,
+            becauseYouWatchedTitle: becauseTitle,
+            becauseIsFavourite: becauseIsFavourite,
+            becauseYouWatched: becauseItems,
+            liveSports: liveSports
+        )
+    }
+
+    /// Returns a diverse grid of high-rated Movies & Series from the user's own catalog for Step 3 ("Pick 3+ titles you like").
+    static func onboardingSeedCandidates(
+        for draftProfile: TasteProfile,
+        libraryItems: [LibrarySection: [StreamItem]],
+        categories: [LibrarySection: [ProviderCategory]],
+        hiddenCategoryKeys: Set<String>,
+        limit: Int = 18
+    ) -> [RecommendationItem] {
+        var cleanDraft = draftProfile
+        cleanDraft.seedCategoryKeys = []
+        cleanDraft.dismissedItemIDs = []
+        let curated = curate(
+            profile: cleanDraft,
+            watchHistory: [],
+            favourites: [],
+            libraryItems: libraryItems,
+            categories: categories,
+            hiddenCategoryKeys: hiddenCategoryKeys,
+            pickedLimit: limit,
+            becauseLimit: 0,
+            sportsLimit: 0
+        )
+        return curated.pickedForYou
     }
 }

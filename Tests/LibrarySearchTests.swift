@@ -793,7 +793,199 @@ enum LibrarySearchTests {
         precondition(ParentalRatingGuard.isRestricted(ageRating: "TV-MA", maxAllowed: "PG-13"))
         precondition(!ParentalRatingGuard.isRestricted(ageRating: "TV-PG", maxAllowed: "PG-13"))
 
-        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog & low data mode: all checks passed.")
+        // TasteProfile Codable & RecommendationEngine scoring, diversity, exclusions, Because You Watched & Live Sports
+        var taste = TasteProfile.default
+        taste.contentLanguages = ["en"]
+        taste.genres = ["scifi", "action"]
+        taste.contentMix = "movies"
+        taste.sports = ["football"]
+        taste.recency = "new"
+        taste.dismissedItemIDs = ["\(LibrarySection.movies.id)-m-dismissed"]
+        let decodedTaste = try JSONDecoder().decode(TasteProfile.self, from: JSONEncoder().encode(taste))
+        precondition(decodedTaste == taste && decodedTaste.hasAnyPreferences)
+
+        let catEnSciFi = ProviderCategory(id: "cat-scifi", name: "EN | Sci-Fi Movies")
+        let catTrDrama = ProviderCategory(id: "cat-tr", name: "TR | Turkish Drama")
+        let catAdult = ProviderCategory(id: "cat-xxx", name: "Adult 18+")
+        let catSeriesAction = ProviderCategory(id: "cat-ser-act", name: "EN | Action Series")
+        let catLiveSports = ProviderCategory(id: "cat-live-sp", name: "Sports")
+        let m1 = StreamItem(id: "m1", name: "Dune Part Two (2024)", streamID: "m1", categoryID: "cat-scifi", artwork: URL(string: "https://example.com/1.jpg"), rating: 8.7)
+        let m2 = StreamItem(id: "m2", name: "Interstellar Horizon (2025)", streamID: "m2", categoryID: "cat-scifi", artwork: URL(string: "https://example.com/2.jpg"), rating: 8.3)
+        let m3 = StreamItem(id: "m3", name: "Third SciFi (2025)", streamID: "m3", categoryID: "cat-scifi", artwork: URL(string: "https://example.com/3.jpg"), rating: 8.1)
+        let mWatched = StreamItem(id: "m-watched", name: "Already Watched (2025)", streamID: "m-watched", categoryID: "cat-scifi", artwork: URL(string: "https://example.com/w.jpg"), rating: 9.0)
+        let mDismissed = StreamItem(id: "m-dismissed", name: "Dismissed Movie (2025)", streamID: "m-dismissed", categoryID: "cat-scifi", artwork: URL(string: "https://example.com/d.jpg"), rating: 9.2)
+        let mTr = StreamItem(id: "m-tr", name: "Istanbul Nights (2015)", streamID: "m-tr", categoryID: "cat-tr", artwork: URL(string: "https://example.com/tr.jpg"), rating: 6.5)
+        let mAdult = StreamItem(id: "m-xxx", name: "Blocked Title", streamID: "m-xxx", categoryID: "cat-xxx", artwork: URL(string: "https://example.com/x.jpg"), rating: 9.9)
+        let s1 = StreamItem(id: "s1", name: "Action Show (2025)", streamID: "s1", categoryID: "cat-ser-act", artwork: URL(string: "https://example.com/s1.jpg"), rating: 8.5)
+        let chSport = StreamItem(id: "l1", name: "beIN Sports 1 FHD", streamID: "l1", categoryID: "cat-live-sp", artwork: URL(string: "https://example.com/l1.png"))
+        let chNews = StreamItem(id: "l2", name: "World News", streamID: "l2", categoryID: "cat-live-news")
+
+        let recHistory = [
+            WatchHistoryEntry(section: .movies, item: mWatched, episode: nil, seasonNumber: nil, positionSeconds: 6000, durationSeconds: 6200, watchedAt: Date())
+        ]
+        let curatedRecs = RecommendationEngine.curate(
+            profile: taste,
+            watchHistory: recHistory,
+            favourites: [],
+            libraryItems: [
+                .movies: [m1, m2, m3, mWatched, mDismissed, mTr, mAdult],
+                .series: [s1],
+                .live: [chSport, chNews]
+            ],
+            categories: [
+                .movies: [catEnSciFi, catTrDrama, catAdult],
+                .series: [catSeriesAction],
+                .live: [catLiveSports]
+            ],
+            hiddenCategoryKeys: [],
+            now: Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01
+        )
+        let pickedIDs = curatedRecs.pickedForYou.map(\.item.id)
+        precondition(!pickedIDs.contains("m-watched"), "Already watched movie must be excluded")
+        precondition(!pickedIDs.contains("m-dismissed"), "Dismissed movie must be excluded")
+        precondition(!pickedIDs.contains("m-xxx"), "Adult category must be excluded")
+        precondition(curatedRecs.pickedForYou.filter { $0.item.categoryID == "cat-scifi" }.count <= 2, "Diversity cap: max 2 per category")
+        precondition(curatedRecs.pickedForYou.first?.item.categoryID == "cat-scifi", "Preferred EN Sci-Fi must rank first")
+        precondition(curatedRecs.becauseYouWatchedTitle == "Already Watched" && curatedRecs.becauseYouWatched.contains(where: { $0.item.id == "m3" }))
+        precondition(curatedRecs.liveSports.map(\.id) == ["l1"])
+        let seeds = RecommendationEngine.onboardingSeedCandidates(
+            for: taste,
+            libraryItems: [.movies: [m1, m2, mTr], .series: [s1]],
+            categories: [.movies: [catEnSciFi, catTrDrama], .series: [catSeriesAction]],
+            hiddenCategoryKeys: []
+        )
+        precondition(!seeds.isEmpty)
+
+        // Favourites-driven recommendations (even with empty TasteProfile): infers language, genre, sports, excludes favourited VOD, anchors "Because You Liked"
+        let m4 = StreamItem(id: "m4", name: "Fourth SciFi (2025)", streamID: "m4", categoryID: "cat-scifi", artwork: URL(string: "https://example.com/4.jpg"), rating: 8.0)
+        let favSciFi = FavouriteEntry(section: .movies, item: m1, addedAt: Date())
+        let favLiveSport = FavouriteEntry(section: .live, item: chSport, addedAt: Date())
+        let favOnlyRecs = RecommendationEngine.curate(
+            profile: .default,
+            watchHistory: [],
+            favourites: [favSciFi, favLiveSport],
+            libraryItems: [
+                .movies: [m1, m2, m3, m4, mTr],
+                .live: [chSport, chNews]
+            ],
+            categories: [
+                .movies: [catEnSciFi, catTrDrama],
+                .live: [catLiveSports]
+            ],
+            hiddenCategoryKeys: []
+        )
+        precondition(!favOnlyRecs.pickedForYou.contains(where: { $0.item.id == "m1" }), "Already-favourited VOD should not duplicate in Picked for You")
+        precondition(favOnlyRecs.pickedForYou.first?.item.categoryID == "cat-scifi", "Favourited category/genre/language must boost siblings to top")
+        precondition(favOnlyRecs.becauseIsFavourite && favOnlyRecs.becauseYouWatchedTitle == "Dune Part Two")
+        precondition(favOnlyRecs.liveSports.map(\.id) == ["l1"], "Favourited live sports channel must automatically surface Live Sports")
+
+        // Top Shelf uses TasteProfile recommendations directly (ranks preferred language/genre ahead of higher-rated unrelated languages)
+        let foreignHighRated = StreamItem(
+            id: "tr-hi",
+            name: "Turkish Blockbuster (2025)",
+            streamID: "tr-hi",
+            categoryID: "cat-tr",
+            artwork: URL(string: "https://example.com/tr-hi.jpg"),
+            backdrop: URL(string: "https://example.com/tr-hi-bd.jpg"),
+            rating: 9.5
+        )
+        let personalizedTopShelf = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [],
+            favourites: [],
+            libraryItems: [.movies: [foreignHighRated, m1, m2], .series: [s1]],
+            categories: [.movies: [catEnSciFi, catTrDrama], .series: [catSeriesAction]],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { item, _ in URL(string: "https://tv.example.com/movie/\(item.id).mp4") },
+            maxItems: 2,
+            tasteProfile: taste,
+            now: Date(timeIntervalSince1970: 1_767_225_600)
+        )
+        precondition(!personalizedTopShelf.entries.contains(where: { $0.id == "movies-tr-hi" }), "Unrelated language must not beat preferred TasteProfile picks on Top Shelf")
+        precondition(personalizedTopShelf.entries.first?.contextTitle.contains("PICKED FOR YOU") == true)
+
+        // "Already Watched" hides the watched movie & live channel while positively boosting similar items
+        var watchedProfile = TasteProfile.default
+        watchedProfile.sports = ["football"]
+        watchedProfile.watchedItemIDs = ["\(LibrarySection.movies.id)-m1", "\(LibrarySection.live.id)-l1"]
+        watchedProfile.watchedCategoryKeys = ["\(LibrarySection.movies.id)-cat-scifi": 1]
+        let watchedRecs = RecommendationEngine.curate(
+            profile: watchedProfile,
+            watchHistory: [],
+            favourites: [],
+            libraryItems: [
+                .movies: [m1, m2, mTr],
+                .live: [chSport, StreamItem(id: "l3", name: "Sky Sports Football", streamID: "l3", categoryID: "cat-live-sp")]
+            ],
+            categories: [
+                .movies: [catEnSciFi, catTrDrama],
+                .live: [catLiveSports]
+            ],
+            hiddenCategoryKeys: []
+        )
+        precondition(!watchedRecs.pickedForYou.contains(where: { $0.item.id == "m1" }), "Already-watched movie must be hidden")
+        precondition(watchedRecs.pickedForYou.first?.item.id == "m2", "Watched category must positively boost similar Sci-Fi movie")
+        precondition(!watchedRecs.liveSports.contains(where: { $0.id == "l1" }) && watchedRecs.liveSports.contains(where: { $0.id == "l3" }), "Already-watched live channel must be hidden from Live Sports")
+
+        // Watch Later: toggling, ignoring Live TV, Top Shelf inclusion, & RecommendationEngine integration
+        var wl: [WatchLaterEntry] = []
+        wl = WatchLaterList.toggling(in: wl, section: .live, item: chSport)
+        precondition(wl.isEmpty, "Live TV must not be added to Watch Later")
+        wl = WatchLaterList.toggling(in: wl, section: .movies, item: m1)
+        precondition(WatchLaterList.contains(wl, section: .movies, itemID: m1.id))
+        let wlTopShelf = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [],
+            favourites: [],
+            watchLater: wl,
+            libraryItems: [.movies: [m1, m2]],
+            categories: [.movies: [catEnSciFi]],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { item, _ in URL(string: "https://tv.example.com/movie/\(item.id).mp4") }
+        )
+        precondition(wlTopShelf.entries.contains(where: { $0.group == "watchLater" && $0.id == "Movies-m1" }))
+        precondition(!wlTopShelf.entries.contains(where: { $0.group == "featured" }), "Top Shelf must omit Featured row once personal Watch Later/Continue/Favourites entries exist")
+        let wlRecs = RecommendationEngine.curate(
+            profile: .default,
+            watchHistory: [],
+            favourites: [],
+            watchLater: wl,
+            libraryItems: [.movies: [m1, m2, mTr]],
+            categories: [.movies: [catEnSciFi, catTrDrama]],
+            hiddenCategoryKeys: []
+        )
+        precondition(!wlRecs.pickedForYou.contains(where: { $0.item.id == "m1" }), "Watch Later item should not duplicate in Picked for You")
+        precondition(wlRecs.pickedForYou.first?.item.id == "m2", "Watch Later item must boost similar Sci-Fi movie")
+        wl = WatchLaterList.removing(in: wl, section: .movies, itemID: m1.id)
+        precondition(wl.isEmpty)
+
+        // DownloadFilePolicy & DownloadedMediaItem
+        precondition(DownloadFilePolicy.isDownloadableURL(URL(string: "https://tv.example.com/movie/u/p/123.mp4")!))
+        precondition(DownloadFilePolicy.isDownloadableURL(URL(string: "http://tv.example.com/movie/u/p/123.mkv")!))
+        precondition(!DownloadFilePolicy.isDownloadableURL(URL(string: "https://tv.example.com/live/u/p/123.m3u8")!))
+        precondition(DownloadFilePolicy.preferredExtension(for: URL(string: "https://tv.example.com/movie/u/p/123.mkv")!, containerExtension: "mp4") == "mkv")
+        precondition(DownloadFilePolicy.preferredExtension(for: URL(string: "https://tv.example.com/movie/u/p/123")!, containerExtension: "mp4") == "mp4")
+        precondition(DownloadFilePolicy.safeFileName(entryID: "Movies-123/abc", extension: "mp4") == "Movies-123_abc.mp4")
+        let dlItem = DownloadedMediaItem(
+            id: DownloadedMediaItem.entryID(section: .movies, itemID: m1.id),
+            section: .movies,
+            item: m1,
+            parentSeries: nil,
+            seasonNumber: nil,
+            fileName: "Movies-m1.mp4",
+            artworkFileName: nil,
+            fileSizeBytes: 1_500_000_000,
+            downloadedAt: Date()
+        )
+        precondition(dlItem.displayTitle == m1.name && !dlItem.formattedSize.isEmpty)
+        precondition(!AppSettings.default.downloadOverCellular, "Downloads must default to Wi-Fi only")
+        var cellSettings = AppSettings.default
+        cellSettings.downloadOverCellular = true
+        let decodedCell = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(cellSettings))
+        precondition(decodedCell.downloadOverCellular)
+        precondition(!legacySettings.downloadOverCellular)
+
+        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later & downloads: all checks passed.")
     }
 
     private static func decode<T: Decodable>(_ json: String) throws -> T {

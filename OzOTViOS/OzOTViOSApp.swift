@@ -46,12 +46,15 @@ private struct IOSRootView: View {
     @State private var networkMonitor = NetworkConstrainedMonitor()
     @State private var store = IPTVStore()
     @State private var userStore = UserLibraryStore()
+    @State private var downloadManager = DownloadManager()
     @State private var lanSync = NearbyProviderSync()
 
     @State private var selectedTab: IOSTab = .home
     @State private var didApplyStartTab = false
     @State private var showingProviderSheet = false
     @State private var showingFavouritesSheet = false
+    @State private var showingDownloadsSheet = false
+    @State private var showingTasteOnboarding = false
     @State private var activePlayback: IOSPlaybackSession?
     @State private var pinMode: IOSPINPromptSheet.Mode?
     @State private var pendingUnlockedAction: (() -> Void)?
@@ -88,6 +91,7 @@ private struct IOSRootView: View {
                             queue: route.queue,
                             store: store,
                             userStore: userStore,
+                            downloadManager: downloadManager,
                             credentials: credentials,
                             appSettings: appSettings,
                             onPlay: { item, queue, override in
@@ -101,6 +105,7 @@ private struct IOSRootView: View {
                             series: route.series,
                             store: store,
                             userStore: userStore,
+                            downloadManager: downloadManager,
                             credentials: credentials,
                             appSettings: appSettings,
                             onPlayEpisode: { episode, season, queue, override in
@@ -138,7 +143,15 @@ private struct IOSRootView: View {
                     hiddenCategoriesCount: userStore.hiddenCategoryKeys.count,
                     watchHistoryCount: userStore.watchHistory.count,
                     learnedSeriesCount: userStore.seriesSkipProfiles.count,
+                    hasTasteProfile: userStore.tasteProfile.hasCompletedOnboarding || userStore.tasteProfile.hasAnyPreferences,
+                    tasteSummary: userStore.tasteProfile.summaryText(language: activeLanguage),
+                    dismissedRecsCount: userStore.tasteProfile.dismissedItemIDs.count,
                     onEditProvider: { showingProviderSheet = true },
+                    onConfigureTaste: { showingTasteOnboarding = true },
+                    onResetDismissedRecs: {
+                        userStore.resetDismissedRecommendations()
+                        userStore.refreshRecommendations(store: store, settings: appSettings)
+                    },
                     onSignOutProvider: {
                         ProviderCredentialsStore.clear()
                         store.clearLibrary()
@@ -180,6 +193,7 @@ private struct IOSRootView: View {
         .environment(\.layoutDirection, activeLanguage.isRTL ? .rightToLeft : .leftToRight)
         .onChange(of: appSettings) { _, updated in
             AppSettingsStore.save(updated)
+            downloadManager.setAllowsCellular(updated.downloadOverCellular)
         }
         .sheet(isPresented: $showingProviderSheet) {
             IOSProviderSheet(
@@ -205,6 +219,30 @@ private struct IOSRootView: View {
                 .environment(\.appLanguage, activeLanguage)
                 .environment(\.ozTheme, activeTheme)
         }
+        .sheet(isPresented: $showingDownloadsSheet) {
+            IOSDownloadsSheet(downloadManager: downloadManager) { entry in
+                playDownloadedEntry(entry)
+            }
+            .environment(\.appLanguage, activeLanguage)
+            .environment(\.ozTheme, activeTheme)
+        }
+        .sheet(isPresented: $showingTasteOnboarding) {
+            IOSTasteOnboardingSheet(
+                initialProfile: userStore.tasteProfile,
+                defaultLanguageCode: activeLanguage.rawValue,
+                libraryItems: store.items,
+                categories: store.categories,
+                hiddenCategoryKeys: userStore.hiddenCategoryKeys
+            ) { updatedProfile in
+                userStore.updateTasteProfile(updatedProfile)
+                userStore.refreshRecommendations(store: store, settings: appSettings)
+            }
+            .environment(\.appLanguage, activeLanguage)
+            .environment(\.ozTheme, activeTheme)
+        }
+        .task(id: "\(store.lastLibrarySyncDate?.timeIntervalSince1970 ?? 0)-\(userStore.tasteProfile.updatedAt.timeIntervalSince1970)-\(userStore.watchHistory.count)-\(userStore.favourites.count)-\(userStore.watchLater.count)-\(userStore.hiddenCategoryKeys.count)-\(appSettings.maxMovieRating)-\(appSettings.hasParentalPIN)") {
+            userStore.refreshRecommendations(store: store, settings: appSettings)
+        }
         .sheet(isPresented: Binding(get: { pinMode != nil }, set: { if !$0 { pinMode = nil; pendingUnlockedAction = nil } })) {
             if let mode = pinMode {
                 IOSPINPromptSheet(
@@ -229,6 +267,7 @@ private struct IOSRootView: View {
                 session: session,
                 store: store,
                 userStore: userStore,
+                downloadManager: downloadManager,
                 credentials: credentials,
                 appSettings: appSettings,
                 isLowDataActive: isLowDataActive,
@@ -238,6 +277,11 @@ private struct IOSRootView: View {
             )
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
+        }
+        .overlay(alignment: .bottom) {
+            if activePlayback == nil && !showingDownloadsSheet {
+                iosFloatingDownloadPopup
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) { _ in
             guard syncWithICloud else { return }
@@ -283,6 +327,7 @@ private struct IOSRootView: View {
             refreshLANShareState()
         }
         .task {
+            downloadManager.setAllowsCellular(appSettings.downloadOverCellular)
             syncWithICloud = ProviderCredentialsStore.isICloudSyncEnabled()
             credentials = ProviderCredentialsStore.load()
             if credentials.isComplete {
@@ -367,6 +412,102 @@ private struct IOSRootView: View {
                             continueWatchingShelf
                         }
 
+                        if !userStore.watchLater.isEmpty {
+                            watchLaterShelf
+                        }
+
+                        if downloadManager.hasAnyItems {
+                            downloadsShelf
+                        }
+
+                        if !userStore.tasteProfile.hasCompletedOnboarding,
+                           !userStore.tasteProfile.dismissedOnboardingBanner,
+                           !userStore.tasteProfile.hasAnyPreferences,
+                           !store.items.values.allSatisfy(\.isEmpty) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "wand.and.stars")
+                                        .font(.title3.weight(.bold))
+                                        .foregroundStyle(activeTheme.accent)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(t("Personalize Your Feed"))
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(.white)
+                                        Text(t("Pick your languages, genres, and favorite titles for smarter recommendations across Apple TV and iPhone"))
+                                            .font(.caption)
+                                            .foregroundStyle(.white.opacity(0.72))
+                                    }
+                                }
+                                HStack(spacing: 10) {
+                                    Button {
+                                        showingTasteOnboarding = true
+                                    } label: {
+                                        Label(t("Personalize"), systemImage: "sparkles")
+                                            .font(.footnote.weight(.bold))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(activeTheme.accent)
+                                    .foregroundStyle(.black)
+
+                                    Button(t("Maybe Later")) {
+                                        userStore.dismissOnboardingBanner()
+                                    }
+                                    .font(.footnote.weight(.semibold))
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(activeTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(activeTheme.accent.opacity(0.32), lineWidth: 1)
+                            )
+                            .padding(.horizontal)
+                        }
+
+                        let recs = userStore.recommendations
+                        if !recs.liveSports.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Label(t("Live Sports"), systemImage: "sportscourt.fill")
+                                    .font(.title3.bold())
+                                    .padding(.horizontal)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 12) {
+                                        ForEach(recs.liveSports) { ch in
+                                            let isFav = userStore.isFavourite(ch, in: .live)
+                                            posterNavItem(ch, section: .live, queue: recs.liveSports)
+                                                .frame(width: 144)
+                                                .contextMenu {
+                                                    Button {
+                                                        userStore.toggleFavourite(ch, in: .live, playbackURLProvider: { target, sec in
+                                                            store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                                                        })
+                                                    } label: {
+                                                        Label(isFav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: isFav ? "heart.slash" : "heart")
+                                                    }
+                                                    Button {
+                                                        userStore.markAlreadyWatched(ch, in: .live, playbackURLProvider: { target, sec in
+                                                            store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                                                        })
+                                                        userStore.refreshRecommendations(store: store, settings: appSettings)
+                                                    } label: {
+                                                        Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                                    }
+                                                    Button(role: .destructive) {
+                                                        userStore.dismissRecommendation(ch, in: .live)
+                                                        userStore.refreshRecommendations(store: store, settings: appSettings)
+                                                    } label: {
+                                                        Label(t("Not Interested"), systemImage: "hand.thumbsdown")
+                                                    }
+                                                }
+                                        }
+                                    }
+                                    .padding(.horizontal)
+                                }
+                            }
+                        }
+
                         if !userStore.favourites.isEmpty {
                             favouritesShelf
                         }
@@ -382,13 +523,16 @@ private struct IOSRootView: View {
                     .padding(.vertical, 14)
                 }
                 .refreshable {
-                    await store.connect(
-                        server: credentials.server,
-                        username: credentials.username,
-                        password: credentials.password,
-                        forceRefresh: true,
-                        refreshIntervalHours: appSettings.libraryRefreshHours
-                    )
+                    guard credentials.isComplete else { return }
+                    await Task {
+                        await store.connect(
+                            server: credentials.server,
+                            username: credentials.username,
+                            password: credentials.password,
+                            forceRefresh: true,
+                            refreshIntervalHours: appSettings.libraryRefreshHours
+                        )
+                    }.value
                 }
             }
         }
@@ -402,6 +546,14 @@ private struct IOSRootView: View {
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showingDownloadsSheet = true
+                } label: {
+                    Image(systemName: downloadManager.activeDownloadCount > 0 ? "arrow.down.circle.fill" : "arrow.down.circle")
+                        .foregroundStyle(downloadManager.hasAnyItems ? activeTheme.accent : .primary)
+                }
+                .accessibilityLabel(t("Downloads"))
+
                 if !userStore.favourites.isEmpty {
                     Button {
                         showingFavouritesSheet = true
@@ -525,6 +677,12 @@ private struct IOSRootView: View {
                             } label: {
                                 Label(t("Start Over"), systemImage: "arrow.counterclockwise")
                             }
+                            Button {
+                                userStore.markAlreadyWatched(entry.item, in: entry.section, playbackURLProvider: resolvePlaybackURL)
+                                userStore.refreshRecommendations(store: store, settings: appSettings)
+                            } label: {
+                                Label(t("Already Watched"), systemImage: "checkmark.circle")
+                            }
                             Button(role: .destructive) {
                                 userStore.hideFromContinueWatching(entry, playbackURLProvider: resolvePlaybackURL)
                             } label: {
@@ -555,6 +713,201 @@ private struct IOSRootView: View {
                     ForEach(userStore.favourites.prefix(15)) { fav in
                         posterNavItem(fav.item, section: fav.section, queue: store.items[fav.section] ?? [fav.item])
                             .frame(width: 112)
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private var watchLaterShelf: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(t("Watch Later"), systemImage: "bookmark.fill")
+                    .font(.title3.bold())
+                Spacer()
+                Text("\(userStore.watchLater.count)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(userStore.watchLater) { entry in
+                        let queue = userStore.watchLater.filter { $0.section == entry.section }.map(\.item)
+                        let isFav = userStore.isFavourite(entry.item, in: entry.section)
+                        posterNavItem(entry.item, section: entry.section, queue: queue)
+                            .frame(width: 116)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    userStore.toggleWatchLater(entry.item, in: entry.section, playbackURLProvider: resolvePlaybackURL)
+                                    userStore.refreshRecommendations(store: store, settings: appSettings)
+                                } label: {
+                                    Label(t("Remove from Watch Later"), systemImage: "bookmark.slash")
+                                }
+                                Button {
+                                    userStore.toggleFavourite(entry.item, in: entry.section, playbackURLProvider: resolvePlaybackURL)
+                                } label: {
+                                    Label(isFav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: isFav ? "heart.slash" : "heart")
+                                }
+                                if entry.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: entry.item.id) {
+                                    Button {
+                                        let remote = store.playbackURL(for: entry.item, section: .movies, server: credentials.server, username: credentials.username, password: credentials.password)
+                                        downloadManager.enqueueDownload(section: .movies, item: entry.item, url: remote)
+                                    } label: {
+                                        Label(t("Download"), systemImage: "arrow.down.circle")
+                                    }
+                                }
+                                Button {
+                                    userStore.markAlreadyWatched(entry.item, in: entry.section, playbackURLProvider: resolvePlaybackURL)
+                                    userStore.refreshRecommendations(store: store, settings: appSettings)
+                                } label: {
+                                    Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                }
+                            }
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private var downloadsShelf: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(t("Downloads"), systemImage: "arrow.down.circle.fill")
+                    .font(.title3.bold())
+                Spacer()
+                Button(t("See All")) {
+                    showingDownloadsSheet = true
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(activeTheme.accent)
+            }
+            .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(downloadManager.activeJobs) { job in
+                        Button {
+                            showingDownloadsSheet = true
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                IOSArtworkImage(url: job.parentSeries?.artwork ?? job.item.artwork, title: job.displayTitle, aspectRatio: 2 / 3)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                ProgressView(value: job.progress)
+                                    .tint(activeTheme.accent)
+                                Text(job.displayTitle)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 116)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ForEach(downloadManager.downloads) { entry in
+                        Button {
+                            playDownloadedEntry(entry)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                IOSArtworkImage(
+                                    url: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork,
+                                    title: entry.displayTitle,
+                                    aspectRatio: 2 / 3
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Text(entry.displayTitle)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Text("\(t("Offline")) · \(entry.formattedSize)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            }
+                            .frame(width: 116)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                downloadManager.deleteDownload(id: entry.id)
+                            } label: {
+                                Label(t("Delete Download"), systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private func iosRecommendationShelf(title: String, items: [RecommendationItem]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.title3.bold())
+                .lineLimit(1)
+                .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(items) { rec in
+                        let queue = items.filter { $0.section == rec.section }.map(\.item)
+                        let isFav = userStore.isFavourite(rec.item, in: rec.section)
+                        VStack(alignment: .leading, spacing: 4) {
+                            posterNavItem(rec.item, section: rec.section, queue: queue)
+                            HStack(spacing: 4) {
+                                Text(t(rec.reason))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(activeTheme.accent)
+                                    .lineLimit(1)
+                                if let rating = TopShelfEntry.formatRating(rec.item.rating) {
+                                    Text("★\(rating)")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.yellow)
+                                }
+                            }
+                        }
+                        .frame(width: 116)
+                        .contextMenu {
+                            Button {
+                                userStore.toggleFavourite(rec.item, in: rec.section, playbackURLProvider: { target, sec in
+                                    store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                                })
+                            } label: {
+                                Label(isFav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: isFav ? "heart.slash" : "heart")
+                            }
+                            let isWL = userStore.isWatchLater(rec.item, in: rec.section)
+                            Button {
+                                userStore.toggleWatchLater(rec.item, in: rec.section, playbackURLProvider: resolvePlaybackURL)
+                                userStore.refreshRecommendations(store: store, settings: appSettings)
+                            } label: {
+                                Label(isWL ? t("Remove from Watch Later") : t("Watch Later"), systemImage: isWL ? "bookmark.slash" : "bookmark")
+                            }
+                            if rec.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: rec.item.id) {
+                                Button {
+                                    let remote = store.playbackURL(for: rec.item, section: .movies, server: credentials.server, username: credentials.username, password: credentials.password)
+                                    downloadManager.enqueueDownload(section: .movies, item: rec.item, url: remote)
+                                } label: {
+                                    Label(t("Download"), systemImage: "arrow.down.circle")
+                                }
+                            }
+                            Button {
+                                userStore.markAlreadyWatched(rec.item, in: rec.section, playbackURLProvider: resolvePlaybackURL)
+                                userStore.refreshRecommendations(store: store, settings: appSettings)
+                            } label: {
+                                Label(t("Already Watched"), systemImage: "checkmark.circle")
+                            }
+                            Button(role: .destructive) {
+                                userStore.dismissRecommendation(rec.item, in: rec.section)
+                                userStore.refreshRecommendations(store: store, settings: appSettings)
+                            } label: {
+                                Label(t("Not Interested"), systemImage: "hand.thumbsdown")
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal)
@@ -593,34 +946,133 @@ private struct IOSRootView: View {
         case .movies:
             if appSettings.showMovieDetailsScreen {
                 NavigationLink(value: IOSMovieRoute(movie: item, queue: queue)) {
-                    posterCard(item, isLive: false)
+                    posterCard(item, isLive: false, section: .movies)
                 }
                 .buttonStyle(.plain)
             } else {
                 Button {
                     launchPlayback(section: .movies, item: item, queue: queue, startOverride: nil)
                 } label: {
-                    posterCard(item, isLive: false)
+                    posterCard(item, isLive: false, section: .movies)
                 }
                 .buttonStyle(.plain)
             }
         case .series:
             NavigationLink(value: IOSSeriesRoute(series: item)) {
-                posterCard(item, isLive: false)
+                posterCard(item, isLive: false, section: .series)
             }
             .buttonStyle(.plain)
         }
     }
 
-    private func posterCard(_ item: StreamItem, isLive: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            IOSArtworkImage(
-                url: item.artwork,
-                title: item.name,
-                aspectRatio: isLive ? 16 / 10 : 2 / 3,
-                contentMode: isLive ? .fit : .fill
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    @ViewBuilder
+    private var iosFloatingDownloadPopup: some View {
+        let activeJob = downloadManager.primaryActiveJob
+        let completedTitle = downloadManager.lastCompletedTitle
+        if let job = activeJob {
+            Button {
+                showingDownloadsSheet = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: job.state == .paused ? "pause.circle.fill" : "arrow.down.circle.fill")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(job.state == .paused ? .orange : activeTheme.accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(job.displayTitle)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            Text(job.state == .paused ? t("Paused") : "\(Int(job.progress * 100))%")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(job.state == .paused ? .orange : activeTheme.accent)
+                        }
+                        ProgressView(value: job.progress)
+                            .tint(job.state == .paused ? .orange : activeTheme.accent)
+                        if !job.formattedTransferStats.isEmpty {
+                            Text(job.formattedTransferStats)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.68))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(activeTheme.accent.opacity(0.45), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 60)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let completedTitle {
+            Button {
+                showingDownloadsSheet = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("\(t("Downloaded")) · \(completedTitle)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.green.opacity(0.55), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 60)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func posterCard(_ item: StreamItem, isLive: Bool, section: LibrarySection = .movies) -> some View {
+        let dlJob = isLive ? nil : downloadManager.activeJob(section: section, itemID: item.id)
+        let isDL = !isLive && downloadManager.isDownloaded(section: section, itemID: item.id)
+        return VStack(alignment: .leading, spacing: 5) {
+            ZStack(alignment: .bottomLeading) {
+                IOSArtworkImage(
+                    url: item.artwork,
+                    title: item.name,
+                    aspectRatio: isLive ? 16 / 10 : 2 / 3,
+                    contentMode: isLive ? .fit : .fill
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                if let dlJob {
+                    VStack(spacing: 4) {
+                        HStack(spacing: 4) {
+                            Image(systemName: dlJob.state == .paused ? "pause.fill" : "arrow.down")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("\(Int(dlJob.progress * 100))%")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.75), in: Capsule())
+                        ProgressView(value: dlJob.progress)
+                            .tint(dlJob.state == .paused ? .orange : activeTheme.accent)
+                    }
+                    .padding(6)
+                } else if isDL {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.green)
+                        .padding(4)
+                        .background(.black.opacity(0.72), in: Circle())
+                        .padding(5)
+                }
+            }
             Text(item.name)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.white)
@@ -647,6 +1099,7 @@ private struct IOSRootView: View {
                         defaultSortAlphabetically: appSettings.defaultSortAlphabetically,
                         showMovieDetailsScreen: appSettings.showMovieDetailsScreen,
                         userStore: userStore,
+                        downloadManager: downloadManager,
                         store: store,
                         credentials: credentials,
                         onPlayLive: { channel, queue in
@@ -663,6 +1116,7 @@ private struct IOSRootView: View {
                         queue: route.queue,
                         store: store,
                         userStore: userStore,
+                        downloadManager: downloadManager,
                         credentials: credentials,
                         appSettings: appSettings,
                         onPlay: { item, queue, override in
@@ -676,6 +1130,7 @@ private struct IOSRootView: View {
                         series: route.series,
                         store: store,
                         userStore: userStore,
+                        downloadManager: downloadManager,
                         credentials: credentials,
                         appSettings: appSettings,
                         onPlayEpisode: { episode, season, queue, override in
@@ -752,13 +1207,16 @@ private struct IOSRootView: View {
                     .padding()
                 }
                 .refreshable {
-                    await store.connect(
-                        server: credentials.server,
-                        username: credentials.username,
-                        password: credentials.password,
-                        forceRefresh: true,
-                        refreshIntervalHours: appSettings.libraryRefreshHours
-                    )
+                    guard credentials.isComplete else { return }
+                    await Task {
+                        await store.connect(
+                            server: credentials.server,
+                            username: credentials.username,
+                            password: credentials.password,
+                            forceRefresh: true,
+                            refreshIntervalHours: appSettings.libraryRefreshHours
+                        )
+                    }.value
                 }
             }
         }
@@ -888,13 +1346,34 @@ private struct IOSRootView: View {
     // MARK: - Helpers
 
     private func resolvePlaybackURL(for item: StreamItem, section: LibrarySection) -> URL? {
-        store.playbackURL(
+        if let local = downloadManager.localMediaURL(section: section, itemID: item.id) {
+            return local
+        }
+        return store.playbackURL(
             for: item,
             section: section,
             server: credentials.server,
             username: credentials.username,
             password: credentials.password
         )
+    }
+
+    private func playDownloadedEntry(_ entry: DownloadedMediaItem) {
+        if entry.section == .series {
+            let siblings = downloadManager.downloads
+                .filter { $0.section == .series && $0.parentSeries?.id == entry.parentSeries?.id }
+                .map(\.item)
+            launchPlayback(
+                section: .series,
+                item: entry.item,
+                parentSeries: entry.parentSeries,
+                seasonNumber: entry.seasonNumber,
+                queue: siblings.isEmpty ? [entry.item] : siblings,
+                startOverride: nil
+            )
+        } else {
+            launchPlayback(section: .movies, item: entry.item, queue: [entry.item], startOverride: nil)
+        }
     }
 
     private func saveProviderCredentials(_ updated: ProviderCredentials, syncWithICloud shouldSync: Bool) {
@@ -981,6 +1460,7 @@ private struct IOSCategoryItemsView: View {
     let defaultSortAlphabetically: Bool
     let showMovieDetailsScreen: Bool
     let userStore: UserLibraryStore
+    let downloadManager: DownloadManager
     let store: IPTVStore
     let credentials: ProviderCredentials
     let onPlayLive: (StreamItem, [StreamItem]) -> Void
@@ -996,6 +1476,7 @@ private struct IOSCategoryItemsView: View {
         defaultSortAlphabetically: Bool,
         showMovieDetailsScreen: Bool,
         userStore: UserLibraryStore,
+        downloadManager: DownloadManager,
         store: IPTVStore,
         credentials: ProviderCredentials,
         onPlayLive: @escaping (StreamItem, [StreamItem]) -> Void,
@@ -1007,6 +1488,7 @@ private struct IOSCategoryItemsView: View {
         self.defaultSortAlphabetically = defaultSortAlphabetically
         self.showMovieDetailsScreen = showMovieDetailsScreen
         self.userStore = userStore
+        self.downloadManager = downloadManager
         self.store = store
         self.credentials = credentials
         self.onPlayLive = onPlayLive
@@ -1098,6 +1580,28 @@ private struct IOSCategoryItemsView: View {
                                 } label: {
                                     Label(isFav ? t("Unfavourite") : t("Favourite"), systemImage: isFav ? "heart.slash" : "heart")
                                 }
+                                if section == .movies || section == .series {
+                                    let isWL = userStore.isWatchLater(item, in: section)
+                                    Button {
+                                        userStore.toggleWatchLater(item, in: section, playbackURLProvider: { target, sec in
+                                            store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                                        })
+                                    } label: {
+                                        Label(isWL ? t("Remove from Watch Later") : t("Watch Later"), systemImage: isWL ? "bookmark.slash" : "bookmark")
+                                    }
+                                }
+                                Button {
+                                    userStore.markAlreadyWatched(item, in: section, playbackURLProvider: { target, sec in
+                                        store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                                    })
+                                } label: {
+                                    Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                }
+                                Button(role: .destructive) {
+                                    userStore.dismissRecommendation(item, in: section)
+                                } label: {
+                                    Label(t("Not Interested"), systemImage: "hand.thumbsdown")
+                                }
                             }
                         }
                     }
@@ -1123,7 +1627,9 @@ private struct IOSCategoryItemsView: View {
     }
 
     private func gridPoster(_ item: StreamItem, isFav: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let dlJob = downloadManager.activeJob(section: section, itemID: item.id)
+        let isDL = downloadManager.isDownloaded(section: section, itemID: item.id)
+        return VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .topTrailing) {
                 IOSArtworkImage(url: item.artwork, title: item.name, aspectRatio: 2 / 3)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1133,6 +1639,32 @@ private struct IOSCategoryItemsView: View {
                         .foregroundStyle(.pink)
                         .padding(5)
                         .background(.black.opacity(0.65), in: Circle())
+                        .padding(5)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let dlJob {
+                    VStack(spacing: 4) {
+                        HStack(spacing: 4) {
+                            Image(systemName: dlJob.state == .paused ? "pause.fill" : "arrow.down")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("\(Int(dlJob.progress * 100))%")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.75), in: Capsule())
+                        ProgressView(value: dlJob.progress)
+                            .tint(dlJob.state == .paused ? .orange : theme.accent)
+                    }
+                    .padding(6)
+                } else if isDL {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.green)
+                        .padding(4)
+                        .background(.black.opacity(0.72), in: Circle())
                         .padding(5)
                 }
             }

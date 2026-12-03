@@ -132,6 +132,7 @@ struct IOSMovieDetailView: View {
     let queue: [StreamItem]
     let store: IPTVStore
     let userStore: UserLibraryStore
+    let downloadManager: DownloadManager
     let credentials: ProviderCredentials
     let appSettings: AppSettings
     let onPlay: (StreamItem, [StreamItem], Double?) -> Void
@@ -151,6 +152,9 @@ struct IOSMovieDetailView: View {
     }
     private var isFavourite: Bool {
         userStore.isFavourite(movie, in: .movies)
+    }
+    private var isWatchLater: Bool {
+        userStore.isWatchLater(movie, in: .movies)
     }
     private var isRestricted: Bool {
         guard appSettings.hasParentalPIN else { return false }
@@ -235,6 +239,80 @@ struct IOSMovieDetailView: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(isFavourite ? .pink : .secondary)
+
+                        Button {
+                            userStore.toggleWatchLater(movie, in: .movies, playbackURLProvider: { item, sec in
+                                store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                            })
+                        } label: {
+                            Label(isWatchLater ? t("In Watch Later") : t("Watch Later"), systemImage: isWatchLater ? "bookmark.fill" : "bookmark")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(isWatchLater ? theme.accent : .secondary)
+                    }
+
+                    let downloadedMovie = downloadManager.downloadedItem(section: .movies, itemID: movie.id)
+                    let movieJob = downloadManager.activeJob(section: .movies, itemID: movie.id)
+                    if let downloadedMovie {
+                        Button(role: .destructive) {
+                            downloadManager.deleteDownload(id: downloadedMovie.id)
+                        } label: {
+                            Label("\(t("Downloaded")) · \(downloadedMovie.formattedSize)", systemImage: "checkmark.circle.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.green)
+                    } else if let movieJob {
+                        HStack(spacing: 10) {
+                            Button {
+                                switch movieJob.state {
+                                case .failed:
+                                    downloadManager.retryDownload(id: movieJob.id)
+                                case .paused:
+                                    downloadManager.resumeDownload(id: movieJob.id)
+                                case .downloading, .queued:
+                                    downloadManager.pauseDownload(id: movieJob.id)
+                                }
+                            } label: {
+                                let label: String = switch movieJob.state {
+                                case .queued: "\(t("Queued")) · \(t("Pause"))"
+                                case .downloading: "\(t("Pause")) · \(Int(movieJob.progress * 100))%"
+                                case .paused: "\(t("Resume")) · \(Int(movieJob.progress * 100))%"
+                                case .failed: "\(t("Download Failed")) · \(t("Retry"))"
+                                }
+                                Label(
+                                    label,
+                                    systemImage: movieJob.state == .paused ? "play.circle.fill" : "pause.circle.fill"
+                                )
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(movieJob.state == .paused ? .orange : theme.accent)
+
+                            Button(role: .destructive) {
+                                downloadManager.cancelDownload(id: movieJob.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    } else {
+                        Button {
+                            let remote = store.playbackURL(for: movie, section: .movies, server: credentials.server, username: credentials.username, password: credentials.password)
+                            downloadManager.enqueueDownload(section: .movies, item: movie, url: remote)
+                        } label: {
+                            Label(t("Download"), systemImage: "arrow.down.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.secondary)
+                    }
+
+                    if let notice = downloadManager.statusNotice {
+                        Text(t(notice))
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
                 }
                 .padding(.horizontal)
@@ -319,6 +397,7 @@ struct IOSSeriesDetailView: View {
     let series: StreamItem
     let store: IPTVStore
     let userStore: UserLibraryStore
+    let downloadManager: DownloadManager
     let credentials: ProviderCredentials
     let appSettings: AppSettings
     let onPlayEpisode: (StreamItem, String, [StreamItem], Double?) -> Void
@@ -333,6 +412,7 @@ struct IOSSeriesDetailView: View {
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
     private var isFavourite: Bool { userStore.isFavourite(series, in: .series) }
+    private var isWatchLater: Bool { userStore.isWatchLater(series, in: .series) }
     private var savedEntry: WatchHistoryEntry? { userStore.historyEntry(for: series.id, in: .series) }
     private var seasons: [String] { details?.seasons ?? [] }
     private var episodesInSeason: [StreamItem] { details?.episodes[selectedSeason] ?? [] }
@@ -422,6 +502,19 @@ struct IOSSeriesDetailView: View {
                     }
                     .buttonStyle(.bordered)
                     .tint(isFavourite ? .pink : .secondary)
+
+                    Button {
+                        userStore.toggleWatchLater(series, in: .series, playbackURLProvider: { item, sec in
+                            store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                        })
+                    } label: {
+                        Image(systemName: isWatchLater ? "bookmark.fill" : "bookmark")
+                            .padding(.vertical, 10)
+                            .padding(.horizontal, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(isWatchLater ? theme.accent : .secondary)
+                    .accessibilityLabel(t(isWatchLater ? "Remove from Watch Later" : "Watch Later"))
                 }
                 .padding(.horizontal)
 
@@ -490,33 +583,108 @@ struct IOSSeriesDetailView: View {
                     LazyVStack(spacing: 10) {
                         ForEach(episodesInSeason) { ep in
                             let isCurrentSaved = savedEntry?.episode?.id == ep.id
-                            Button {
-                                attemptPlay(ep, season: selectedSeason, queue: details?.allEpisodes ?? episodesInSeason, override: nil)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    IOSArtworkImage(url: ep.artwork ?? series.artwork, title: ep.name, aspectRatio: 16 / 9)
-                                        .frame(width: 112)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(ep.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                        if isCurrentSaved, let prog = savedEntry?.progress, prog > 0.02 {
-                                            ProgressView(value: prog)
-                                                .tint(theme.accent)
+                            let epDownloaded = downloadManager.downloadedItem(section: .series, itemID: ep.id)
+                            let epJob = downloadManager.activeJob(section: .series, itemID: ep.id)
+                            HStack(spacing: 10) {
+                                Button {
+                                    attemptPlay(ep, season: selectedSeason, queue: details?.allEpisodes ?? episodesInSeason, override: nil)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        IOSArtworkImage(url: ep.artwork ?? series.artwork, title: ep.name, aspectRatio: 16 / 9)
+                                            .frame(width: 112)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(ep.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                            if let epDownloaded {
+                                                Text("\(t("Offline")) · \(epDownloaded.formattedSize)")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(.green)
+                                            } else if let epJob {
+                                                let msg: String = switch epJob.state {
+                                                case .queued: t("Queued")
+                                                case .downloading: "\(t("Downloading")) \(Int(epJob.progress * 100))%"
+                                                case .paused: "\(t("Paused")) · \(Int(epJob.progress * 100))%"
+                                                case .failed: t("Download Failed")
+                                                }
+                                                Text(msg)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(epJob.state == .paused ? .orange : theme.accent)
+                                            }
+                                            if isCurrentSaved, let prog = savedEntry?.progress, prog > 0.02 {
+                                                ProgressView(value: prog)
+                                                    .tint(theme.accent)
+                                            }
                                         }
+                                        Spacer()
                                     }
-                                    Spacer()
-                                    Image(systemName: "play.circle.fill")
-                                        .font(.title2)
-                                        .foregroundStyle(theme.accent)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(10)
-                                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    if let epDownloaded {
+                                        downloadManager.deleteDownload(id: epDownloaded.id)
+                                    } else if let epJob {
+                                        switch epJob.state {
+                                        case .failed:
+                                            downloadManager.retryDownload(id: epJob.id)
+                                        case .paused:
+                                            downloadManager.resumeDownload(id: epJob.id)
+                                        case .downloading, .queued:
+                                            downloadManager.pauseDownload(id: epJob.id)
+                                        }
+                                    } else {
+                                        let remote = store.playbackURL(for: ep, section: .series, server: credentials.server, username: credentials.username, password: credentials.password)
+                                        downloadManager.enqueueDownload(
+                                            section: .series,
+                                            item: ep,
+                                            parentSeries: series,
+                                            seasonNumber: selectedSeason,
+                                            url: remote
+                                        )
+                                    }
+                                } label: {
+                                    if epDownloaded != nil {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(.green)
+                                    } else if let epJob {
+                                        if case .downloading = epJob.state {
+                                            ZStack {
+                                                Circle().stroke(.white.opacity(0.2), lineWidth: 2.5)
+                                                Circle()
+                                                    .trim(from: 0, to: max(0.05, epJob.progress))
+                                                    .stroke(theme.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                                    .rotationEffect(.degrees(-90))
+                                                Image(systemName: "pause.fill")
+                                                    .font(.system(size: 8, weight: .bold))
+                                                    .foregroundStyle(.white)
+                                            }
+                                            .frame(width: 24, height: 24)
+                                        } else if epJob.state == .paused {
+                                            Image(systemName: "play.circle.fill")
+                                                .font(.title3)
+                                                .foregroundStyle(.orange)
+                                        } else {
+                                            Image(systemName: "arrow.clockwise.circle")
+                                                .font(.title3)
+                                                .foregroundStyle(.orange)
+                                        }
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                            .font(.title3)
+                                            .foregroundStyle(.white.opacity(0.75))
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .frame(width: 34, height: 34)
                             }
-                            .buttonStyle(.plain)
+                            .padding(10)
+                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
                         }
                     }
                     .padding(.horizontal)
@@ -821,7 +989,12 @@ struct IOSSettingsView: View {
     let hiddenCategoriesCount: Int
     let watchHistoryCount: Int
     let learnedSeriesCount: Int
+    let hasTasteProfile: Bool
+    let tasteSummary: String
+    let dismissedRecsCount: Int
     let onEditProvider: () -> Void
+    let onConfigureTaste: () -> Void
+    let onResetDismissedRecs: () -> Void
     let onSignOutProvider: () -> Void
     let onConfigurePIN: () -> Void
     let onRefreshLibrary: () async -> Void
@@ -882,7 +1055,23 @@ struct IOSSettingsView: View {
             }
 
             // 2. Everyday Playback Essentials
-            Section(t("PLAYBACK")) {
+            Section {
+                Button(action: onConfigureTaste) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(t("Taste & Recommendations"))
+                            Text(tasteSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        Text(t(hasTasteProfile ? "Update Preferences" : "Set Up"))
+                            .foregroundStyle(theme.accent)
+                    }
+                }
+                .foregroundStyle(.primary)
+
                 Picker(t("Preferred Audio Language"), selection: $settings.preferredAudioLanguage) {
                     Text(t("System Default")).tag("system")
                     Text(t("English")).tag("en")
@@ -904,7 +1093,12 @@ struct IOSSettingsView: View {
                     Text(t("Auto (Cellular / System)")).tag("cellular")
                     Text(t("Always On")).tag("on")
                 }
+                Toggle(t("Download Over Cellular"), isOn: $settings.downloadOverCellular)
                 Toggle(t("Auto-Play Next Episode"), isOn: $settings.autoPlayNextEpisode)
+            } header: {
+                Text(t("PLAYBACK"))
+            } footer: {
+                Text(t("Downloads use Wi-Fi only unless cellular downloads are enabled."))
             }
 
             // 3. Appearance & Language
@@ -982,12 +1176,6 @@ struct IOSSettingsView: View {
                         Text(t("Never")).tag(0)
                     }
                     Toggle(t("Hardware Video Decoding"), isOn: $settings.hardwareDecoding)
-                    Picker(t("End Credits Lead Time"), selection: $settings.endCreditsLeadSeconds) {
-                        Text(t("Off")).tag(0)
-                        Text("1m").tag(60)
-                        Text("2m").tag(120)
-                        Text("4m").tag(240)
-                    }
                     Picker(t("Library Auto-Refresh"), selection: $settings.libraryRefreshHours) {
                         Text(t("Every 6 Hours")).tag(6)
                         Text(t("Every 12 Hours")).tag(12)
@@ -1021,6 +1209,18 @@ struct IOSSettingsView: View {
                         }
                     }
                     .disabled(watchHistoryCount == 0)
+
+                    if dismissedRecsCount > 0 {
+                        Button(role: .destructive) {
+                            onResetDismissedRecs()
+                        } label: {
+                            HStack {
+                                Text(t("Reset Not Interested"))
+                                Spacer()
+                                Text("\(dismissedRecsCount)").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(t("Advanced Settings"))
@@ -1052,5 +1252,503 @@ struct IOSSettingsView: View {
             }
         }
         .navigationTitle(t("Settings"))
+    }
+}
+
+// MARK: - Downloads Sheet (Offline Playback Manager)
+
+struct IOSDownloadsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.appLanguage) private var lang
+    @Environment(\.ozTheme) private var theme
+
+    let downloadManager: DownloadManager
+    let onPlay: (DownloadedMediaItem) -> Void
+
+    private func t(_ key: String) -> String { L10n.t(key, language: lang) }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if !downloadManager.hasAnyItems {
+                    ContentUnavailableView(
+                        t("No downloads yet"),
+                        systemImage: "arrow.down.circle",
+                        description: Text(t("Download movies or episodes from their details screen to watch offline."))
+                    )
+                } else {
+                    List {
+                        if !downloadManager.activeJobs.isEmpty {
+                            Section(t("Downloading")) {
+                                ForEach(downloadManager.activeJobs) { job in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack {
+                                            Text(job.displayTitle)
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            if job.state == .downloading || job.state == .queued {
+                                                Button(t("Pause")) {
+                                                    downloadManager.pauseDownload(id: job.id)
+                                                }
+                                                .font(.caption.weight(.bold))
+                                            } else if job.state == .paused {
+                                                Button(t("Resume")) {
+                                                    downloadManager.resumeDownload(id: job.id)
+                                                }
+                                                .font(.caption.weight(.bold))
+                                            } else if case .failed = job.state {
+                                                Button(t("Retry")) {
+                                                    downloadManager.retryDownload(id: job.id)
+                                                }
+                                                .font(.caption.weight(.bold))
+                                            }
+                                            Button(t("Cancel"), role: .destructive) {
+                                                downloadManager.cancelDownload(id: job.id)
+                                            }
+                                            .font(.caption.weight(.semibold))
+                                        }
+                                        switch job.state {
+                                        case .queued:
+                                            Text(t("Queued")).font(.caption).foregroundStyle(.secondary)
+                                        case .downloading:
+                                            if !downloadManager.allowsCellularDownloads && job.bytesWritten == 0 && job.progress == 0 {
+                                                Text(t("Waiting for Wi-Fi…"))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            ProgressView(value: job.progress)
+                                                .tint(theme.accent)
+                                            HStack {
+                                                Text("\(Int(job.progress * 100))%")
+                                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                                    .foregroundStyle(theme.accent)
+                                                if !job.formattedTransferStats.isEmpty {
+                                                    Text("· \(job.formattedTransferStats)")
+                                                        .font(.caption2.monospacedDigit())
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                        case .paused:
+                                            ProgressView(value: job.progress)
+                                                .tint(.orange)
+                                            HStack {
+                                                Text("\(t("Paused")) · \(Int(job.progress * 100))%")
+                                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                                    .foregroundStyle(.orange)
+                                                if !job.formattedTransferStats.isEmpty {
+                                                    Text("· \(job.formattedTransferStats)")
+                                                        .font(.caption2.monospacedDigit())
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                        case .failed(let err):
+                                            Text("\(t("Download Failed")): \(err)")
+                                                .font(.caption)
+                                                .foregroundStyle(.orange)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+
+                        if !downloadManager.downloads.isEmpty {
+                            Section {
+                                ForEach(downloadManager.downloads) { entry in
+                                    Button {
+                                        dismiss()
+                                        onPlay(entry)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            IOSArtworkImage(
+                                                url: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork,
+                                                title: entry.displayTitle,
+                                                aspectRatio: 2 / 3
+                                            )
+                                            .frame(width: 48)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(entry.displayTitle)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(2)
+                                                Text("\(t("Offline")) · \(entry.formattedSize)")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.green)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "play.circle.fill")
+                                                .font(.title2)
+                                                .foregroundStyle(theme.accent)
+                                        }
+                                    }
+                                    .swipeActions {
+                                        Button(role: .destructive) {
+                                            downloadManager.deleteDownload(id: entry.id)
+                                        } label: {
+                                            Label(t("Delete Download"), systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            } header: {
+                                HStack {
+                                    Text(t("Downloaded"))
+                                    Spacer()
+                                    Text(downloadManager.formattedTotalStorage)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(t("Downloads"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if downloadManager.hasAnyItems {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(t("Delete All Downloads"), role: .destructive) {
+                            downloadManager.deleteAllDownloads()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(t("Done")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 3-Step Taste & Recommendations Wizard (iPhone & iPad)
+
+struct IOSTasteOnboardingSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.appLanguage) private var lang
+    @Environment(\.ozTheme) private var theme
+
+    let libraryItems: [LibrarySection: [StreamItem]]
+    let categories: [LibrarySection: [ProviderCategory]]
+    let hiddenCategoryKeys: Set<String>
+    let onSave: (TasteProfile) -> Void
+
+    @State private var step = 1
+    @State private var draft: TasteProfile
+    @State private var seedCandidates: [RecommendationItem] = []
+
+    init(
+        initialProfile: TasteProfile,
+        defaultLanguageCode: String,
+        libraryItems: [LibrarySection: [StreamItem]],
+        categories: [LibrarySection: [ProviderCategory]],
+        hiddenCategoryKeys: Set<String>,
+        onSave: @escaping (TasteProfile) -> Void
+    ) {
+        self.libraryItems = libraryItems
+        self.categories = categories
+        self.hiddenCategoryKeys = hiddenCategoryKeys
+        self.onSave = onSave
+        var starting = initialProfile
+        if starting.contentLanguages.isEmpty {
+            let validCodes = Set(RecommendationEngine.languageOptions.map(\.id))
+            var defaults: [String] = []
+            if validCodes.contains(defaultLanguageCode) {
+                defaults.append(defaultLanguageCode)
+            }
+            if !defaults.contains("en") {
+                defaults.append("en")
+            }
+            starting.contentLanguages = defaults
+        }
+        _draft = State(initialValue: starting)
+    }
+
+    private func t(_ key: String) -> String { L10n.t(key, language: lang) }
+
+    private func toggleValue(_ value: String, in array: inout [String]) {
+        if let idx = array.firstIndex(of: value) {
+            array.remove(at: idx)
+        } else {
+            array.append(value)
+        }
+    }
+
+    private func toggleSeed(_ rec: RecommendationItem) {
+        let entryID = rec.id
+        if let idx = draft.seedItemIDs.firstIndex(of: entryID) {
+            draft.seedItemIDs.remove(at: idx)
+        } else {
+            draft.seedItemIDs.append(entryID)
+        }
+        var catKeys: [String] = []
+        for selectedID in draft.seedItemIDs {
+            if let match = seedCandidates.first(where: { $0.id == selectedID }),
+               let catID = match.item.categoryID {
+                let key = "\(match.section.id)-\(catID)"
+                if !catKeys.contains(key) { catKeys.append(key) }
+            }
+        }
+        draft.seedCategoryKeys = catKeys
+    }
+
+    private func finishAndSave() {
+        var finalProfile = draft
+        finalProfile.hasCompletedOnboarding = true
+        finalProfile.dismissedOnboardingBanner = true
+        onSave(finalProfile)
+        dismiss()
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    ForEach(1...4, id: \.self) { idx in
+                        Capsule()
+                            .fill(idx <= step ? theme.accent : Color.white.opacity(0.16))
+                            .frame(height: 4)
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.top, 8)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text(L10n.format("Step {1} of 4", "\(step)", language: lang))
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(theme.accent)
+
+                        switch step {
+                        case 1: stepLanguages
+                        case 2: stepGenres
+                        case 3: stepFormatAndSports
+                        default: stepPickTitles
+                        }
+                    }
+                    .padding()
+                }
+
+                Divider()
+
+                HStack(spacing: 12) {
+                    if step > 1 {
+                        Button(t("Back")) {
+                            withAnimation { step -= 1 }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    Spacer()
+                    if step < 4 {
+                        Button(t("Next")) {
+                            if step == 3 {
+                                let draftCopy = draft
+                                let items = libraryItems
+                                let cats = categories
+                                let hidden = hiddenCategoryKeys
+                                Task {
+                                    let picks = await Task.detached(priority: .userInitiated) {
+                                        RecommendationEngine.onboardingSeedCandidates(
+                                            for: draftCopy,
+                                            libraryItems: items,
+                                            categories: cats,
+                                            hiddenCategoryKeys: hidden,
+                                            limit: 12
+                                        )
+                                    }.value
+                                    seedCandidates = picks
+                                    withAnimation { step = 4 }
+                                }
+                            } else {
+                                withAnimation { step += 1 }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                        .foregroundStyle(.black)
+                    } else {
+                        Button(t("Finish")) {
+                            finishAndSave()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                        .foregroundStyle(.black)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle(t("Personalize OzOTV"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(t("Cancel")) { dismiss() }
+                }
+                if step > 1 || draft.hasCompletedOnboarding {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(t("Save & Close")) { finishAndSave() }
+                    }
+                }
+            }
+        }
+    }
+
+    private var stepLanguages: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(t("Content Languages")).font(.title3.bold())
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
+                ForEach(RecommendationEngine.languageOptions) { opt in
+                    let selected = draft.contentLanguages.contains(opt.id)
+                    Button {
+                        toggleValue(opt.id, in: &draft.contentLanguages)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            Text(t(opt.titleKey)).lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 10)
+                        .background(selected ? theme.accent : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(selected ? .black : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var stepGenres: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(t("Favorite Genres")).font(.title3.bold())
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
+                ForEach(RecommendationEngine.genreOptions) { opt in
+                    let selected = draft.genres.contains(opt.id)
+                    Button {
+                        toggleValue(opt.id, in: &draft.genres)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : opt.icon)
+                            Text(t(opt.titleKey)).lineLimit(1)
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 10)
+                        .background(selected ? theme.accent : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(selected ? .black : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var stepFormatAndSports: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(t("Sports Interests")).font(.headline)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
+                    ForEach(RecommendationEngine.sportOptions) { opt in
+                        let selected = draft.sports.contains(opt.id)
+                        Button {
+                            toggleValue(opt.id, in: &draft.sports)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: selected ? "checkmark.circle.fill" : opt.icon)
+                                Text(t(opt.titleKey)).lineLimit(1)
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .padding(.horizontal, 10)
+                            .background(selected ? theme.accent : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(selected ? .black : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(t("Movies vs. TV Series")).font(.headline)
+                Picker(t("Movies vs. TV Series"), selection: $draft.contentMix) {
+                    Text(t("Balanced")).tag("balanced")
+                    Text(t("Mostly Movies")).tag("movies")
+                    Text(t("Mostly Series")).tag("series")
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(t("Release Era")).font(.headline)
+                Picker(t("Release Era"), selection: $draft.recency) {
+                    Text(t("All Eras")).tag("all")
+                    Text(t("New Releases")).tag("new")
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(t("Audio & Subtitles Style")).font(.headline)
+                Picker(t("Audio & Subtitles Style"), selection: $draft.dubSubPreference) {
+                    Text(t("No Preference")).tag("any")
+                    Text(t("Subtitled")).tag("subtitled")
+                    Text(t("Dubbed")).tag("dubbed")
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+    }
+
+    private var stepPickTitles: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("Pick Titles You Like")).font(.title3.bold())
+                    Text(t("Select 3 or more titles to teach OzOTV your exact taste"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !draft.seedItemIDs.isEmpty {
+                    Text(L10n.format("{1} selected", "\(draft.seedItemIDs.count)", language: lang))
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(theme.accent)
+                }
+            }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 10)], spacing: 12) {
+                ForEach(seedCandidates.prefix(12)) { rec in
+                    let isSelected = draft.seedItemIDs.contains(rec.id)
+                    Button {
+                        toggleSeed(rec)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ZStack(alignment: .topTrailing) {
+                                IOSArtworkImage(url: rec.item.artwork, title: rec.item.name, aspectRatio: 2 / 3)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.white, theme.accent)
+                                        .padding(6)
+                                }
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isSelected ? theme.accent : .clear, lineWidth: 2.5)
+                            )
+                            Text(rec.item.name)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
     }
 }

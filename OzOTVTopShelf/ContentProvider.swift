@@ -12,7 +12,7 @@ final class ContentProvider: TVTopShelfContentProvider {
 
         let entries: [TopShelfEntry]
         if let items = snapshot?.items, !items.isEmpty {
-            entries = Array(items.prefix(8))
+            entries = Array(items.prefix(12))
         } else if let fallbackURL = URL(string: "ozotv://open") {
             entries = [
                 TopShelfEntry(
@@ -85,6 +85,7 @@ final class ContentProvider: TVTopShelfContentProvider {
     ) -> TVTopShelfSectionedContent? {
         let groupOrder: [(key: String, title: String)] = [
             ("continue", L10n.t("Continue Watching", language: language)),
+            ("watchLater", L10n.t("Watch Later", language: language)),
             ("favourites", L10n.t("Favourites", language: language)),
             ("featured", L10n.t("Featured", language: language))
         ]
