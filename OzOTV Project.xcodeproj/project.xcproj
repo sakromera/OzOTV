@@ -168,6 +168,7 @@
         "INFOPLIST_FILE": "OzOTVTopShelf/Info.plist",
         "INFOPLIST_KEY_CFBundleDisplayName": "OzOTVTopShelf",
         "INFOPLIST_KEY_NSHumanReadableCopyright": "",
+        "INFOPLIST_KEY_UIRequiredDeviceCapabilities": "arm64",
         "LD_RUNPATH_SEARCH_PATHS": [
           "@executable_path/Frameworks",
           "@executable_path/../../Frameworks",
