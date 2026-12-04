@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Shared iOS Artwork & Cards
 
@@ -158,8 +159,8 @@ struct IOSMovieDetailView: View {
         userStore.isWatchLater(movie, in: .movies)
     }
     private var isRestricted: Bool {
-        guard appSettings.hasParentalPIN else { return false }
-        return ParentalRatingGuard.isRestricted(ageRating: info?.parentsGuide?.ageRating, maxAllowed: appSettings.maxMovieRating)
+        let effectiveMax = userStore.effectiveMaxMovieRating(settings: appSettings)
+        return ParentalRatingGuard.isRestricted(ageRating: info?.parentsGuide?.ageRating, maxAllowed: effectiveMax)
     }
 
     var body: some View {
@@ -418,8 +419,8 @@ struct IOSSeriesDetailView: View {
     private var seasons: [String] { details?.seasons ?? [] }
     private var episodesInSeason: [StreamItem] { details?.episodes[selectedSeason] ?? [] }
     private var isRestricted: Bool {
-        guard appSettings.hasParentalPIN else { return false }
-        return ParentalRatingGuard.isRestricted(ageRating: mediaInfo?.parentsGuide?.ageRating, maxAllowed: appSettings.maxMovieRating)
+        let effectiveMax = userStore.effectiveMaxMovieRating(settings: appSettings)
+        return ParentalRatingGuard.isRestricted(ageRating: mediaInfo?.parentsGuide?.ageRating, maxAllowed: effectiveMax)
     }
 
     private func attemptPlay(_ episode: StreamItem, season: String, queue: [StreamItem], override: Double?) {
@@ -744,12 +745,15 @@ struct IOSProviderSheet: View {
     let onTryDemo: (() -> Void)?
     let onSave: (ProviderCredentials, Bool) -> Void
 
+    @State private var sourceType: ProviderSourceType
     @State private var server: String
     @State private var username: String
     @State private var password: String
+    @State private var xmltvURL: String
     @State private var syncWithICloud: Bool
     @State private var savedProviders: [SavedProviderProfile] = []
     @State private var importStatus: String?
+    @State private var showM3UFileImporter = false
 
     init(
         initialCredentials: ProviderCredentials,
@@ -765,9 +769,11 @@ struct IOSProviderSheet: View {
         self.isDemoMode = isDemoMode
         self.onTryDemo = onTryDemo
         self.onSave = onSave
+        _sourceType = State(initialValue: initialCredentials.isM3U ? .m3u : .xtream)
         _server = State(initialValue: initialCredentials.server)
         _username = State(initialValue: initialCredentials.username)
         _password = State(initialValue: initialCredentials.password)
+        _xmltvURL = State(initialValue: initialCredentials.xmltvURL)
         _syncWithICloud = State(initialValue: initialSync)
     }
 
@@ -781,9 +787,11 @@ struct IOSProviderSheet: View {
                         ForEach(savedProviders) { profile in
                             let isCurrent = profile.credentials.normalized == initialCredentials.normalized && !isDemoMode
                             Button {
+                                sourceType = profile.credentials.isM3U ? .m3u : .xtream
                                 server = profile.credentials.server
                                 username = profile.credentials.username
                                 password = profile.credentials.password
+                                xmltvURL = profile.credentials.xmltvURL
                                 onSave(profile.credentials, syncWithICloud)
                                 dismiss()
                             } label: {
@@ -792,7 +800,7 @@ struct IOSProviderSheet: View {
                                         Text(profile.name)
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.primary)
-                                        Text(profile.credentials.username)
+                                        Text(profile.credentials.isM3U ? "M3U Playlist" : profile.credentials.username)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -842,15 +850,46 @@ struct IOSProviderSheet: View {
                     }
                 }
 
-                Section(t("Xtream Provider")) {
-                    TextField("http://server:port", text: $server)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    TextField(t("Username"), text: $username)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField(t("Password"), text: $password)
+                Section(t("Provider Type")) {
+                    Picker(t("Provider Type"), selection: $sourceType) {
+                        Text("Xtream Codes").tag(ProviderSourceType.xtream)
+                        Text("M3U / M3U8 Playlist").tag(ProviderSourceType.m3u)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if sourceType == .xtream {
+                    Section(t("Xtream Provider")) {
+                        TextField("http://server:port", text: $server)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        TextField(t("Username"), text: $username)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField(t("Password"), text: $password)
+                        TextField(t("Optional XMLTV EPG URL (.xml / .xml.gz)"), text: $xmltvURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                    }
+                } else {
+                    Section(t("M3U / M3U8 Playlist")) {
+                        TextField("https://example.com/playlist.m3u", text: $server)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        TextField(t("Optional XMLTV EPG URL (.xml / .xml.gz)"), text: $xmltvURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        Button {
+                            showM3UFileImporter = true
+                        } label: {
+                            Label(t("Import Local .m3u / .m3u8 File"), systemImage: "doc.badge.plus")
+                                .foregroundStyle(theme.accent)
+                        }
+                    }
                 }
 
                 Section {
@@ -885,13 +924,46 @@ struct IOSProviderSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(t("Save")) {
-                        let creds = ProviderCredentials(server: server, username: username, password: password).normalized
+                        let creds = ProviderCredentials(
+                            server: server,
+                            username: sourceType == .m3u ? "" : username,
+                            password: sourceType == .m3u ? "" : password,
+                            sourceType: sourceType,
+                            xmltvURL: xmltvURL
+                        ).normalized
                         onSave(creds, syncWithICloud)
                         dismiss()
                     }
-                    .disabled(server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(
+                        sourceType == .m3u
+                            ? server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            : (server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                               || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                               || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    )
+                }
+            }
+            .fileImporter(
+                isPresented: $showM3UFileImporter,
+                allowedContentTypes: [UTType.m3uPlaylist, UTType.plainText, UTType.data],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let picked = urls.first {
+                    let accessed = picked.startAccessingSecurityScopedResource()
+                    defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
+                    if let docs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                        let dir = docs.appendingPathComponent("OzOTV", isDirectory: true)
+                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        let dest = dir.appendingPathComponent("imported-\(picked.lastPathComponent)")
+                        try? FileManager.default.removeItem(at: dest)
+                        if (try? FileManager.default.copyItem(at: picked, to: dest)) != nil {
+                            sourceType = .m3u
+                            server = dest.absoluteString
+                            importStatus = "Loaded local file: \(picked.lastPathComponent)"
+                        } else {
+                            importStatus = "Could not import playlist file."
+                        }
+                    }
                 }
             }
             .onAppear {
@@ -994,6 +1066,7 @@ struct IOSSettingsView: View {
     let tasteSummary: String
     let dismissedRecsCount: Int
     let onEditProvider: () -> Void
+    let onManageProfiles: () -> Void
     let onConfigureTaste: () -> Void
     let onResetDismissedRecs: () -> Void
     let onSignOutProvider: () -> Void
@@ -1002,8 +1075,10 @@ struct IOSSettingsView: View {
     let onUnhideAllCategories: () -> Void
     let onClearWatchHistory: () -> Void
     let onResetLearnedTimings: () -> Void
+    var activeProfileName: String = "Main"
 
     @State private var showAdvanced = false
+    @State private var showTraktSheet = false
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
@@ -1077,17 +1152,44 @@ struct IOSSettingsView: View {
                     Text(t("System Default")).tag("system")
                     Text(t("English")).tag("en")
                     Text(t("Arabic")).tag("ar")
+                    Text("Français").tag("fr")
+                    Text("Español").tag("es")
+                    Text("Deutsch").tag("de")
+                    Text("Türkçe").tag("tr")
                 }
                 Picker(t("Preferred Subtitle Language"), selection: $settings.preferredSubtitleLanguage) {
                     Text(t("Off")).tag("off")
                     Text(t("System Default")).tag("system")
                     Text(t("English")).tag("en")
                     Text(t("Arabic")).tag("ar")
+                    Text("Français").tag("fr")
+                    Text("Español").tag("es")
+                    Text("Deutsch").tag("de")
+                    Text("Türkçe").tag("tr")
                 }
+                Toggle(t("Remember Track Languages"), isOn: $settings.rememberTrackLanguages)
                 Picker(t("Subtitle Size"), selection: $settings.subtitleSize) {
                     Text(t("Small")).tag("small")
                     Text(t("Medium")).tag("medium")
                     Text(t("Large")).tag("large")
+                }
+                Picker(t("Subtitle Color"), selection: $settings.subtitleColor) {
+                    Text(t("White")).tag("white")
+                    Text(t("Yellow")).tag("yellow")
+                    Text(t("Cyan")).tag("cyan")
+                    Text(t("Green")).tag("green")
+                }
+                Picker(t("Subtitle Background"), selection: $settings.subtitleBackgroundOpacity) {
+                    Text(t("None")).tag(0)
+                    Text("50%").tag(128)
+                    Text("80%").tag(204)
+                }
+                Picker(t("Default Playback Speed"), selection: $settings.defaultPlaybackSpeed) {
+                    Text("0.75×").tag(0.75)
+                    Text("1×").tag(1.0)
+                    Text("1.25×").tag(1.25)
+                    Text("1.5×").tag(1.5)
+                    Text("2×").tag(2.0)
                 }
                 Picker(t("Low Data Mode"), selection: $settings.lowDataMode) {
                     Text(t("Off")).tag("off")
@@ -1118,8 +1220,17 @@ struct IOSSettingsView: View {
                 }
             }
 
-            // 4. Parental Controls
-            Section(t("PARENTAL CONTROLS")) {
+            // 4. Profiles & Parental Controls
+            Section(t("PROFILES & PARENTAL CONTROLS")) {
+                Button(action: onManageProfiles) {
+                    HStack {
+                        Label(t("Profiles & Kids Mode"), systemImage: "person.2.fill")
+                        Spacer()
+                        Text(activeProfileName).foregroundStyle(.secondary)
+                    }
+                }
+                .foregroundStyle(.primary)
+
                 Button(action: onConfigurePIN) {
                     HStack {
                         Text(t("Parental PIN"))
@@ -1177,6 +1288,31 @@ struct IOSSettingsView: View {
                         Text(t("Never")).tag(0)
                     }
                     Toggle(t("Hardware Video Decoding"), isOn: $settings.hardwareDecoding)
+                    Toggle(t("Stream Diagnostics by Default"), isOn: $settings.showStreamStats)
+                    Picker(t("Broadcast Deinterlace"), selection: $settings.deinterlaceMode) {
+                        Text(t("Auto")).tag("auto")
+                        Text(t("Off")).tag("off")
+                        Text(t("On (Yadif 2x)")).tag("on")
+                    }
+                    Toggle(t("Audio Loudness Normalization"), isOn: $settings.audioNormalization)
+                    Stepper(value: $settings.audioBoostPercent, in: 100...200, step: 25) {
+                        HStack {
+                            Text(t("Default Audio Boost"))
+                            Spacer()
+                            Text("\(settings.audioBoostPercent)%").foregroundStyle(.secondary)
+                        }
+                    }
+                    Button {
+                        showTraktSheet = true
+                    } label: {
+                        HStack {
+                            Label("Trakt.tv Sync", systemImage: "arrow.triangle.2.circlepath")
+                            Spacer()
+                            Text(TraktConfigStore.load().isReady ? t("Connected") : t("Off"))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .foregroundStyle(.primary)
                     Picker(t("Library Auto-Refresh"), selection: $settings.libraryRefreshHours) {
                         Text(t("Every 6 Hours")).tag(6)
                         Text(t("Every 12 Hours")).tag(12)
@@ -1253,6 +1389,9 @@ struct IOSSettingsView: View {
             }
         }
         .navigationTitle(t("Settings"))
+        .sheet(isPresented: $showTraktSheet) {
+            TraktSettingsSheet()
+        }
     }
 }
 

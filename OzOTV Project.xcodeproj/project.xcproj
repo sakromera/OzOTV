@@ -35,12 +35,15 @@
         }, {
           "target": "OzOTVTopShelf",
           "inclusions": [
+            "ExtendedFeatures.swift",
             "Library.swift",
             "Localization.swift",
           ],
         }, {
           "target": "OzOTViOS",
           "inclusions": [
+            "ExtendedFeatures.swift",
+            "ExtendedViews.swift",
             "Library.swift",
             "Localization.swift",
             "PrivacyInfo.xcprivacy",

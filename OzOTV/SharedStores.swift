@@ -5,6 +5,11 @@ import Network
 #if os(tvOS)
 import TVServices
 #endif
+#if os(iOS)
+import UserNotifications
+import CoreSpotlight
+import UniformTypeIdentifiers
+#endif
 
 struct AppLanguageEnvironmentKey: EnvironmentKey {
     static let defaultValue: AppLanguage = .english
@@ -83,11 +88,16 @@ final class IPTVStore {
     var isDemoMode = false
     var message: String?
     var lastLibrarySyncDate: Date?
+    var accountInfo: XtreamAccountInfo?
+    var xmltvPrograms: [String: [EPGProgram]] = [:]
+    var isLoadingXMLTV = false
     private var loadedAccountKey: String?
     private var epgCache: [String: (fetchedAt: Date, programs: [EPGProgram])] = [:]
+    private var fullEPGCache: [String: (fetchedAt: Date, programs: [EPGProgram])] = [:]
     private(set) var mediaInfoCache: [String: MediaInfoDetails] = [:]
     private var liveLogoIndex: [String: String] = [:]
     private var liveLogoLoadTask: Task<Void, Never>?
+    private var xmltvLoadTask: Task<Void, Never>?
 
     func clearLibrary() {
         items = [:]
@@ -95,6 +105,10 @@ final class IPTVStore {
         categoryPreviews = [:]
         lastLibrarySyncDate = nil
         loadedAccountKey = nil
+        accountInfo = nil
+        xmltvPrograms = [:]
+        fullEPGCache = [:]
+        epgCache = [:]
         isDemoMode = false
         hasError = false
         message = nil
@@ -125,6 +139,211 @@ final class IPTVStore {
     }
 
     func connect(
+        credentials: ProviderCredentials,
+        forceRefresh: Bool = false,
+        refreshIntervalHours: Int = 24,
+        lowDataActive: Bool = false
+    ) async {
+        let clean = credentials.normalized
+        if clean.isM3U {
+            await connectM3U(
+                source: clean.server,
+                xmltvURLString: clean.xmltvURL,
+                forceRefresh: forceRefresh,
+                refreshIntervalHours: refreshIntervalHours,
+                lowDataActive: lowDataActive
+            )
+        } else {
+            await connect(
+                server: clean.server,
+                username: clean.username,
+                password: clean.password,
+                forceRefresh: forceRefresh,
+                refreshIntervalHours: refreshIntervalHours,
+                lowDataActive: lowDataActive
+            )
+            if !clean.xmltvURL.isEmpty, let epgURL = URL(string: clean.xmltvURL) {
+                loadXMLTVInBackground(from: epgURL)
+            }
+        }
+    }
+
+    func connectM3U(
+        source: String,
+        xmltvURLString: String = "",
+        forceRefresh: Bool = false,
+        refreshIntervalHours: Int = 24,
+        lowDataActive: Bool = false
+    ) async {
+        isDemoMode = false
+        accountInfo = nil
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            hasError = true
+            message = "Enter a valid M3U playlist URL."
+            return
+        }
+        let accountKey = LibraryCacheStore.accountKey(server: trimmed, username: "m3u")
+
+        if !forceRefresh {
+            if loadedAccountKey == accountKey && !items.isEmpty {
+                if lowDataActive {
+                    hasError = false
+                    return
+                }
+                if let lastSync = lastLibrarySyncDate,
+                   LibraryCacheStore.isFresh(savedAt: lastSync, refreshIntervalHours: refreshIntervalHours) {
+                    hasError = false
+                    return
+                }
+            }
+            if loadedAccountKey != accountKey || items.isEmpty {
+                let loadedCache: (
+                    snapshot: CachedLibrarySnapshot,
+                    items: [LibrarySection: [StreamItem]],
+                    categories: [LibrarySection: [ProviderCategory]],
+                    previews: [LibrarySection: [String: CategoryPreviewSummary]]
+                )? = await Task.detached(priority: .userInitiated) {
+                    guard let snapshot = LibraryCacheStore.load(forAccountKey: accountKey) else { return nil }
+                    let cachedItems: [LibrarySection: [StreamItem]] = [
+                        .live: snapshot.live,
+                        .movies: snapshot.movies,
+                        .series: snapshot.series
+                    ]
+                    let cachedCategories: [LibrarySection: [ProviderCategory]] = [
+                        .live: snapshot.liveCategories,
+                        .movies: snapshot.movieCategories,
+                        .series: snapshot.seriesCategories
+                    ]
+                    let cachedPreviews = cachedItems.mapValues { CategoryPreviewBuilder.build(from: $0) }
+                    return (snapshot, cachedItems, cachedCategories, cachedPreviews)
+                }.value
+
+                if let loadedCache {
+                    items = loadedCache.items
+                    categories = loadedCache.categories
+                    categoryPreviews = loadedCache.previews
+                    lastLibrarySyncDate = loadedCache.snapshot.savedAt
+                    loadedAccountKey = accountKey
+                    hasError = false
+                    let total = loadedCache.items.values.reduce(0) { $0 + $1.count }
+                    message = total > 0 ? "Cached M3U · \(total) titles loaded" : nil
+                    if !xmltvURLString.isEmpty, let url = URL(string: xmltvURLString) {
+                        loadXMLTVInBackground(from: url)
+                    }
+                    if total > 0 && (lowDataActive || LibraryCacheStore.isFresh(savedAt: loadedCache.snapshot.savedAt, refreshIntervalHours: refreshIntervalHours)) {
+                        return
+                    }
+                }
+            }
+        }
+
+        isLoading = true
+        hasError = false
+        message = nil
+        defer { isLoading = false }
+
+        do {
+            let playlistText: String
+            if trimmed.hasPrefix("#EXTM3U") {
+                playlistText = trimmed
+            } else if let url = URL(string: trimmed) {
+                if url.isFileURL {
+                    playlistText = try String(contentsOf: url, encoding: .utf8)
+                } else {
+                    var req = URLRequest(url: url, timeoutInterval: 30)
+                    req.setValue("OzOTV/1.1", forHTTPHeaderField: "User-Agent")
+                    let (data, response) = try await URLSession.shared.data(for: req)
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        throw URLError(.badServerResponse)
+                    }
+                    playlistText = String(data: data, encoding: .utf8)
+                        ?? String(data: data, encoding: .isoLatin1)
+                        ?? ""
+                }
+            } else {
+                throw URLError(.badURL)
+            }
+
+            let parsed = await Task.detached(priority: .userInitiated) {
+                let res = M3UParser.parse(playlistText)
+                let loadedItems: [LibrarySection: [StreamItem]] = [
+                    .live: res.live,
+                    .movies: res.movies,
+                    .series: res.series
+                ]
+                let loadedCats: [LibrarySection: [ProviderCategory]] = [
+                    .live: res.liveCategories,
+                    .movies: res.movieCategories,
+                    .series: res.seriesCategories
+                ]
+                let previews = loadedItems.mapValues { CategoryPreviewBuilder.build(from: $0) }
+                return (res, loadedItems, loadedCats, previews)
+            }.value
+
+            let now = Date()
+            items = parsed.1
+            categories = parsed.2
+            categoryPreviews = parsed.3
+            lastLibrarySyncDate = now
+            loadedAccountKey = accountKey
+            let total = parsed.0.totalCount
+            message = total > 0 ? "M3U Loaded · \(total) titles" : "Playlist loaded, but no playable streams were found."
+
+            if !lowDataActive {
+                enrichLiveArtworkIfNeeded()
+            }
+            if let epgURL = URL(string: xmltvURLString), !xmltvURLString.isEmpty {
+                loadXMLTVInBackground(from: epgURL)
+            } else if let embedded = parsed.0.embeddedEPGURL {
+                loadXMLTVInBackground(from: embedded)
+            }
+            if total > 0 {
+                let snapshot = CachedLibrarySnapshot(
+                    accountKey: accountKey,
+                    savedAt: now,
+                    live: parsed.0.live,
+                    movies: parsed.0.movies,
+                    series: parsed.0.series,
+                    liveCategories: parsed.0.liveCategories,
+                    movieCategories: parsed.0.movieCategories,
+                    seriesCategories: parsed.0.seriesCategories
+                )
+                Task.detached(priority: .utility) {
+                    LibraryCacheStore.save(snapshot)
+                }
+            }
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                return
+            }
+            hasError = true
+            message = error.localizedDescription
+        }
+    }
+
+    func loadXMLTVInBackground(from url: URL) {
+        xmltvLoadTask?.cancel()
+        isLoadingXMLTV = true
+        xmltvLoadTask = Task { [weak self] in
+            defer {
+                Task { @MainActor in self?.isLoadingXMLTV = false }
+            }
+            var req = URLRequest(url: url, timeoutInterval: 40)
+            req.setValue("OzOTV/1.1", forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await URLSession.shared.data(for: req),
+                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true else {
+                return
+            }
+            let parsed = await Task.detached(priority: .utility) {
+                XMLTVParser.parse(data: data)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.xmltvPrograms = parsed
+        }
+    }
+
+    func connect(
         server: String,
         username: String,
         password: String,
@@ -132,6 +351,19 @@ final class IPTVStore {
         refreshIntervalHours: Int = 24,
         lowDataActive: Bool = false
     ) async {
+        // Auto-detect M3U playlist URL passed through legacy signature
+        let trimmedServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && password.isEmpty
+            && (trimmedServer.lowercased().hasSuffix(".m3u") || trimmedServer.lowercased().hasSuffix(".m3u8") || trimmedServer.hasPrefix("#EXTM3U")) {
+            await connectM3U(
+                source: trimmedServer,
+                forceRefresh: forceRefresh,
+                refreshIntervalHours: refreshIntervalHours,
+                lowDataActive: lowDataActive
+            )
+            return
+        }
         isDemoMode = false
         guard let base = URL(string: server.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             hasError = true
@@ -233,6 +465,9 @@ final class IPTVStore {
             message = total > 0 ? "Connected · \(total) titles loaded" : "Connected, but this account has no titles."
             if !lowDataActive {
                 enrichLiveArtworkIfNeeded()
+            }
+            Task { [weak self] in
+                await self?.fetchAccountInfo(base: base, username: username, password: password)
             }
             if total > 0 {
                 let snapshot = CachedLibrarySnapshot(
@@ -352,11 +587,72 @@ final class IPTVStore {
         return try JSONDecoder().decode(SeriesDetails.self, from: data)
     }
 
+    private func fetchAccountInfo(base: URL, username: String, password: String) async {
+        guard var components = URLComponents(url: base.appendingPathComponent("player_api.php"), resolvingAgainstBaseURL: false) else {
+            return
+        }
+        components.queryItems = [
+            URLQueryItem(name: "username", value: username),
+            URLQueryItem(name: "password", value: password)
+        ]
+        guard let url = components.url else { return }
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        if let (data, response) = try? await URLSession.shared.data(for: request),
+           (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
+           let info = XtreamAccountInfo.decode(from: data) {
+            accountInfo = info
+        }
+    }
+
+    func xmltvPrograms(for item: StreamItem) -> [EPGProgram]? {
+        if let epgID = item.epgChannelID?.lowercased(), let list = xmltvPrograms[epgID], !list.isEmpty {
+            return list
+        }
+        let lowerName = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let list = xmltvPrograms[lowerName], !list.isEmpty {
+            return list
+        }
+        return nil
+    }
+
+    private func demoEPGPrograms(for streamID: String) -> [EPGProgram] {
+        let cal = Calendar.current
+        let now = Date()
+        let comps = cal.dateComponents([.year, .month, .day, .hour], from: now)
+        let hourStart = cal.date(from: comps) ?? now
+        let titles = [
+            "Open Cinema Replay",
+            "Live Multi-Track Broadcast",
+            "Blender Documentary Hour",
+            "Evening Feature Showcase",
+            "Late Night Shorts"
+        ]
+        return (-1...3).map { offset in
+            let start = hourStart.addingTimeInterval(Double(offset) * 3600)
+            let end = start.addingTimeInterval(3600)
+            let label = titles[(offset + 1) % titles.count]
+            return EPGProgram(
+                id: "demo-epg-\(streamID)-\(offset)",
+                title: label,
+                description: "Sample schedule entry for Demo Mode.",
+                start: start,
+                end: end
+            )
+        }
+    }
+
     func fetchShortEPG(streamID: String, server: String, username: String, password: String) async -> [EPGProgram] {
+        if isDemoMode {
+            return demoEPGPrograms(for: streamID)
+        }
+        if let liveItem = items[.live]?.first(where: { $0.streamID == streamID || $0.id == streamID }),
+           let xmltv = xmltvPrograms(for: liveItem) {
+            return xmltv
+        }
         if let cached = epgCache[streamID], Date.now.timeIntervalSince(cached.fetchedAt) < 180 {
             return cached.programs
         }
-        guard let base = URL(string: server) else { return [] }
+        guard !username.isEmpty, !password.isEmpty, let base = URL(string: server) else { return [] }
         guard let data = try? await fetchData(
             base: base,
             username: username,
@@ -372,6 +668,58 @@ final class IPTVStore {
         let programs = EPGParser.decodeShortEPG(from: data)
         epgCache[streamID] = (.now, programs)
         return programs
+    }
+
+    func fetchFullEPG(for item: StreamItem, credentials: ProviderCredentials) async -> [EPGProgram] {
+        if isDemoMode {
+            return demoEPGPrograms(for: item.streamID ?? item.id)
+        }
+        if let xmltv = xmltvPrograms(for: item) {
+            return xmltv
+        }
+        let cacheKey = item.streamID ?? item.id
+        if let cached = fullEPGCache[cacheKey], Date.now.timeIntervalSince(cached.fetchedAt) < 300 {
+            return cached.programs
+        }
+        let clean = credentials.normalized
+        guard !clean.isM3U,
+              let streamID = item.streamID, !streamID.isEmpty,
+              let base = URL(string: clean.server) else {
+            return fullEPGCache[cacheKey]?.programs ?? []
+        }
+
+        // get_simple_data_table returns past (catch-up) + future programs on Xtream servers
+        if let data = try? await fetchData(
+            base: base,
+            username: clean.username,
+            password: clean.password,
+            action: "get_simple_data_table",
+            additionalQueryItems: [URLQueryItem(name: "stream_id", value: streamID)]
+        ) {
+            let programs = EPGParser.decodeShortEPG(from: data)
+            if !programs.isEmpty {
+                fullEPGCache[cacheKey] = (.now, programs)
+                epgCache[cacheKey] = (.now, programs)
+                return programs
+            }
+        }
+
+        if let data = try? await fetchData(
+            base: base,
+            username: clean.username,
+            password: clean.password,
+            action: "get_short_epg",
+            additionalQueryItems: [
+                URLQueryItem(name: "stream_id", value: streamID),
+                URLQueryItem(name: "limit", value: "24")
+            ]
+        ) {
+            let programs = EPGParser.decodeShortEPG(from: data)
+            fullEPGCache[cacheKey] = (.now, programs)
+            epgCache[cacheKey] = (.now, programs)
+            return programs
+        }
+        return fullEPGCache[cacheKey]?.programs ?? []
     }
 
     func fetchMediaInfo(
@@ -608,13 +956,20 @@ final class UserLibraryStore {
     private static let hiddenCategoriesUpdatedAtKey = "ozotv.hiddenCategoriesUpdatedAt.v1"
     private static let seriesSkipProfilesKey = "ozotv.seriesSkipProfiles.v1"
     private static let tasteProfileKey = "ozotv.tasteProfile.v1"
+    private static let customChannelListsKey = "ozotv.customChannelLists.v1"
+    private static let pinnedCategoriesKey = "ozotv.pinnedCategories.v1"
+    private static let lastChannelRecallKey = "ozotv.lastChannelRecall.v1"
 
     private static let cloudHistoryKey = "ozotv.icloud.watchHistory.v1"
     private static let cloudFavouritesKey = "ozotv.icloud.favourites.v1"
     private static let cloudWatchLaterKey = "ozotv.icloud.watchLater.v1"
     private static let cloudHiddenCategoriesKey = "ozotv.icloud.hiddenCategories.v1"
     private static let cloudTasteProfileKey = "ozotv.icloud.tasteProfile.v1"
+    private static let cloudCustomListsKey = "ozotv.icloud.customChannelLists.v1"
+    private static let cloudPinnedCategoriesKey = "ozotv.icloud.pinnedCategories.v1"
 
+    var profiles: [UserProfile]
+    var activeProfile: UserProfile
     var watchHistory: [WatchHistoryEntry]
     var favourites: [FavouriteEntry]
     var watchLater: [WatchLaterEntry]
@@ -622,6 +977,10 @@ final class UserLibraryStore {
     var hiddenCategoryKeys: Set<String>
     var seriesSkipProfiles: [String: SeriesSkipProfile]
     var tasteProfile: TasteProfile
+    var customChannelLists: [CustomChannelList]
+    var pinnedCategoryKeys: Set<String>
+    var lastChannelRecall: LastChannelRecall
+    var programReminders: [ProgramReminder]
     var recommendations: RecommendationResult = .empty
 
     private var historyClearedAt: Date?
@@ -634,21 +993,257 @@ final class UserLibraryStore {
         WatchHistory.continueWatching(from: watchHistory)
     }
 
+    private func scopedKey(_ base: String) -> String {
+        activeProfile.storagePrefix + base
+    }
+
     init() {
         let defaults = UserDefaults.standard
-        watchHistory = Self.decode([WatchHistoryEntry].self, forKey: Self.historyKey, from: defaults) ?? []
-        historyClearedAt = defaults.object(forKey: Self.historyClearedAtKey) as? Date
-        favourites = Self.decode([FavouriteEntry].self, forKey: Self.favouritesKey, from: defaults) ?? []
-        favouritesUpdatedAt = (defaults.object(forKey: Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
-        watchLater = Self.decode([WatchLaterEntry].self, forKey: Self.watchLaterKey, from: defaults) ?? []
-        watchLaterUpdatedAt = (defaults.object(forKey: Self.watchLaterUpdatedAtKey) as? Date) ?? .distantPast
-        lastPlayed = Self.decode(TopShelfEntry.self, forKey: Self.lastPlayedKey, from: defaults)
-        hiddenCategoryKeys = Set(defaults.stringArray(forKey: Self.hiddenCategoriesKey) ?? [])
-        hiddenCategoriesUpdatedAt = (defaults.object(forKey: Self.hiddenCategoriesUpdatedAtKey) as? Date) ?? .distantPast
+        let loadedProfiles = UserProfileStore.loadProfiles(defaults: defaults)
+        let savedActiveID = UserProfileStore.activeProfileID(defaults: defaults)
+        let resolvedActive = loadedProfiles.first(where: { $0.id == savedActiveID }) ?? loadedProfiles[0]
+        profiles = loadedProfiles
+        activeProfile = resolvedActive
+        let p = resolvedActive.storagePrefix
+        watchHistory = Self.decode([WatchHistoryEntry].self, forKey: p + Self.historyKey, from: defaults) ?? []
+        historyClearedAt = defaults.object(forKey: p + Self.historyClearedAtKey) as? Date
+        favourites = Self.decode([FavouriteEntry].self, forKey: p + Self.favouritesKey, from: defaults) ?? []
+        favouritesUpdatedAt = (defaults.object(forKey: p + Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
+        watchLater = Self.decode([WatchLaterEntry].self, forKey: p + Self.watchLaterKey, from: defaults) ?? []
+        watchLaterUpdatedAt = (defaults.object(forKey: p + Self.watchLaterUpdatedAtKey) as? Date) ?? .distantPast
+        lastPlayed = Self.decode(TopShelfEntry.self, forKey: p + Self.lastPlayedKey, from: defaults)
+        hiddenCategoryKeys = Set(defaults.stringArray(forKey: p + Self.hiddenCategoriesKey) ?? [])
+        hiddenCategoriesUpdatedAt = (defaults.object(forKey: p + Self.hiddenCategoriesUpdatedAtKey) as? Date) ?? .distantPast
         seriesSkipProfiles = Self.decode([String: SeriesSkipProfile].self, forKey: Self.seriesSkipProfilesKey, from: defaults) ?? [:]
-        tasteProfile = Self.decode(TasteProfile.self, forKey: Self.tasteProfileKey, from: defaults) ?? .default
+        tasteProfile = Self.decode(TasteProfile.self, forKey: p + Self.tasteProfileKey, from: defaults) ?? .default
+        customChannelLists = Self.decode([CustomChannelList].self, forKey: p + Self.customChannelListsKey, from: defaults) ?? []
+        pinnedCategoryKeys = Set(defaults.stringArray(forKey: p + Self.pinnedCategoriesKey) ?? [])
+        lastChannelRecall = Self.decode(LastChannelRecall.self, forKey: p + Self.lastChannelRecallKey, from: defaults) ?? LastChannelRecall()
+        programReminders = ProgramReminderStore.load(defaults: defaults)
         syncFromICloud()
     }
+
+    func effectiveMaxMovieRating(settings: AppSettings) -> String {
+        if activeProfile.isKids {
+            return activeProfile.maxRating
+        }
+        return settings.hasParentalPIN ? settings.maxMovieRating : "all"
+    }
+
+    func effectiveSettingsForProfile(_ settings: AppSettings) -> AppSettings {
+        guard activeProfile.isKids else { return settings }
+        var copy = settings
+        copy.maxMovieRating = activeProfile.maxRating
+        return copy
+    }
+
+    func switchProfile(to profile: UserProfile) {
+        guard profiles.contains(where: { $0.id == profile.id }) else { return }
+        activeProfile = profile
+        UserProfileStore.setActiveProfileID(profile.id)
+        let defaults = UserDefaults.standard
+        let p = profile.storagePrefix
+        watchHistory = Self.decode([WatchHistoryEntry].self, forKey: p + Self.historyKey, from: defaults) ?? []
+        historyClearedAt = defaults.object(forKey: p + Self.historyClearedAtKey) as? Date
+        favourites = Self.decode([FavouriteEntry].self, forKey: p + Self.favouritesKey, from: defaults) ?? []
+        favouritesUpdatedAt = (defaults.object(forKey: p + Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
+        watchLater = Self.decode([WatchLaterEntry].self, forKey: p + Self.watchLaterKey, from: defaults) ?? []
+        watchLaterUpdatedAt = (defaults.object(forKey: p + Self.watchLaterUpdatedAtKey) as? Date) ?? .distantPast
+        lastPlayed = Self.decode(TopShelfEntry.self, forKey: p + Self.lastPlayedKey, from: defaults)
+        hiddenCategoryKeys = Set(defaults.stringArray(forKey: p + Self.hiddenCategoriesKey) ?? [])
+        hiddenCategoriesUpdatedAt = (defaults.object(forKey: p + Self.hiddenCategoriesUpdatedAtKey) as? Date) ?? .distantPast
+        tasteProfile = Self.decode(TasteProfile.self, forKey: p + Self.tasteProfileKey, from: defaults) ?? .default
+        customChannelLists = Self.decode([CustomChannelList].self, forKey: p + Self.customChannelListsKey, from: defaults) ?? []
+        pinnedCategoryKeys = Set(defaults.stringArray(forKey: p + Self.pinnedCategoriesKey) ?? [])
+        lastChannelRecall = Self.decode(LastChannelRecall.self, forKey: p + Self.lastChannelRecallKey, from: defaults) ?? LastChannelRecall()
+        syncFromICloud()
+    }
+
+    @discardableResult
+    func addProfile(name: String, isKids: Bool, accentTheme: String = "cyan") -> UserProfile {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = trimmed.isEmpty ? (isKids ? "Kids" : "Profile \(profiles.count + 1)") : trimmed
+        let profile = UserProfile(
+            id: isKids && !profiles.contains(where: { $0.id == "kids" }) ? "kids" : UUID().uuidString.lowercased(),
+            name: cleanName,
+            avatarSymbol: isKids ? "figure.and.child.holdinghands" : "person.crop.circle.fill",
+            accentTheme: isKids ? "amber" : accentTheme,
+            isKids: isKids,
+            maxRating: isKids ? "PG" : "all"
+        )
+        profiles.append(profile)
+        UserProfileStore.saveProfiles(profiles)
+        return profile
+    }
+
+    func deleteProfile(_ profile: UserProfile) {
+        guard profile.id != UserProfile.defaultID else { return }
+        profiles.removeAll { $0.id == profile.id }
+        UserProfileStore.saveProfiles(profiles)
+        if activeProfile.id == profile.id, let first = profiles.first {
+            switchProfile(to: first)
+        }
+    }
+
+    // MARK: Custom Channel Lists, Pinned Categories & Channel Zapping
+
+    @discardableResult
+    func createCustomChannelList(name: String) -> CustomChannelList {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let list = CustomChannelList(name: trimmed.isEmpty ? "My Channels" : trimmed)
+        customChannelLists.append(list)
+        saveCustomChannelLists(syncCloud: true)
+        return list
+    }
+
+    func deleteCustomChannelList(id: String) {
+        customChannelLists.removeAll { $0.id == id }
+        saveCustomChannelLists(syncCloud: true)
+    }
+
+    func toggleChannel(_ channelID: String, inList listID: String) {
+        if let list = customChannelLists.first(where: { $0.id == listID }), list.channelIDs.contains(channelID) {
+            customChannelLists = CustomChannelListManager.removing(channelID: channelID, from: listID, in: customChannelLists)
+        } else {
+            customChannelLists = CustomChannelListManager.adding(channelID: channelID, to: listID, in: customChannelLists)
+        }
+        saveCustomChannelLists(syncCloud: true)
+    }
+
+    func moveChannel(inList listID: String, from sourceIndex: Int, to destinationIndex: Int) {
+        customChannelLists = CustomChannelListManager.movingChannel(
+            in: listID,
+            from: sourceIndex,
+            to: destinationIndex,
+            in: customChannelLists
+        )
+        saveCustomChannelLists(syncCloud: true)
+    }
+
+    func isPinnedCategory(_ categoryID: String, in section: LibrarySection) -> Bool {
+        pinnedCategoryKeys.contains(HiddenCategories.key(section: section, categoryID: categoryID))
+    }
+
+    func togglePinnedCategory(_ categoryID: String, in section: LibrarySection) {
+        let key = HiddenCategories.key(section: section, categoryID: categoryID)
+        if pinnedCategoryKeys.contains(key) {
+            pinnedCategoryKeys.remove(key)
+        } else {
+            pinnedCategoryKeys.insert(key)
+        }
+        savePinnedCategories(syncCloud: true)
+    }
+
+    func moveFavourite(from sourceIndex: Int, to destinationIndex: Int) {
+        guard sourceIndex >= 0, sourceIndex < favourites.count else { return }
+        let moved = favourites.remove(at: sourceIndex)
+        let clamped = max(0, min(destinationIndex, favourites.count))
+        favourites.insert(moved, at: clamped)
+        favouritesUpdatedAt = .now
+        saveFavourites(syncCloud: true)
+    }
+
+    func recordLiveChannelTune(_ channelID: String) {
+        lastChannelRecall.recordTune(to: channelID)
+        Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
+    }
+
+    func previousLiveChannel(in liveItems: [StreamItem]) -> StreamItem? {
+        guard let prevID = lastChannelRecall.previousChannelID else { return nil }
+        return liveItems.first { $0.id == prevID || $0.streamID == prevID }
+    }
+
+    // MARK: Program Reminders (iOS Local Notifications)
+
+    func hasReminder(for programID: String) -> Bool {
+        programReminders.contains { $0.id == programID }
+    }
+
+    func toggleReminder(for program: EPGProgram, channel: StreamItem, streamURL: URL?) {
+        if hasReminder(for: program.id) {
+            cancelReminder(id: program.id)
+            return
+        }
+        let reminder = ProgramReminder(
+            id: program.id,
+            channelID: channel.id,
+            channelName: channel.name,
+            programTitle: program.title,
+            startDate: program.start,
+            streamURLString: streamURL?.absoluteString
+        )
+        programReminders.append(reminder)
+        programReminders.sort { $0.startDate < $1.startDate }
+        ProgramReminderStore.save(programReminders)
+        #if os(iOS)
+        scheduleNotification(for: reminder)
+        #endif
+    }
+
+    func cancelReminder(id: String) {
+        programReminders.removeAll { $0.id == id }
+        ProgramReminderStore.save(programReminders)
+        #if os(iOS)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["ozotv-reminder-\(id)"])
+        #endif
+    }
+
+    #if os(iOS)
+    private func scheduleNotification(for reminder: ProgramReminder) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let fireDate = max(reminder.startDate.addingTimeInterval(-300), Date().addingTimeInterval(5))
+            let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fireDate)
+            let content = UNMutableNotificationContent()
+            content.title = reminder.channelName
+            content.body = "\(reminder.programTitle) starts soon — tap to watch in OzOTV."
+            content.sound = .default
+            content.userInfo = [
+                "channelID": reminder.channelID,
+                "channelName": reminder.channelName,
+                "streamURL": reminder.streamURLString ?? ""
+            ]
+            let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+            let request = UNNotificationRequest(identifier: "ozotv-reminder-\(reminder.id)", content: content, trigger: trigger)
+            center.add(request)
+        }
+    }
+
+    func indexSpotlightItems(downloads: [DownloadedMediaItem] = []) {
+        var searchable: [CSSearchableItem] = []
+        for fav in favourites.prefix(40) {
+            let attrs = CSSearchableItemAttributeSet(contentType: .movie)
+            attrs.title = fav.item.name
+            attrs.contentDescription = "OzOTV \(fav.section.rawValue) Favourite"
+            attrs.keywords = ["OzOTV", "IPTV", fav.section.rawValue, fav.item.name]
+            let item = CSSearchableItem(
+                uniqueIdentifier: "ozotv-fav::\(fav.section.id)::\(fav.item.id)",
+                domainIdentifier: "com.sakromera.ozotv.favourites",
+                attributeSet: attrs
+            )
+            searchable.append(item)
+        }
+        for dl in downloads.prefix(40) {
+            let attrs = CSSearchableItemAttributeSet(contentType: .movie)
+            attrs.title = dl.displayTitle
+            attrs.contentDescription = "OzOTV Offline Download"
+            attrs.keywords = ["OzOTV", "Offline", "Download", dl.displayTitle]
+            let item = CSSearchableItem(
+                uniqueIdentifier: "ozotv-dl::\(dl.id)",
+                domainIdentifier: "com.sakromera.ozotv.downloads",
+                attributeSet: attrs
+            )
+            searchable.append(item)
+        }
+        CSSearchableIndex.default().deleteSearchableItems(
+            withDomainIdentifiers: ["com.sakromera.ozotv.favourites", "com.sakromera.ozotv.downloads"]
+        ) { _ in
+            guard !searchable.isEmpty else { return }
+            CSSearchableIndex.default().indexSearchableItems(searchable)
+        }
+    }
+    #endif
 
     func isWatchLater(_ item: StreamItem, in section: LibrarySection) -> Bool {
         WatchLaterList.contains(watchLater, section: section, itemID: item.id)
@@ -754,7 +1349,7 @@ final class UserLibraryStore {
             }
             if lastPlayed?.id == entryID {
                 lastPlayed = nil
-                UserDefaults.standard.removeObject(forKey: Self.lastPlayedKey)
+                UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
             }
             syncTopShelf(playbackURLProvider: playbackURLProvider)
         }
@@ -1038,7 +1633,7 @@ final class UserLibraryStore {
         saveHistory()
         if lastPlayed?.id == entry.id {
             lastPlayed = nil
-            UserDefaults.standard.removeObject(forKey: Self.lastPlayedKey)
+            UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
         }
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
@@ -1046,7 +1641,7 @@ final class UserLibraryStore {
     func clearHistory(playbackURLProvider: (StreamItem, LibrarySection) -> URL?) {
         watchHistory = []
         historyClearedAt = .now
-        UserDefaults.standard.set(historyClearedAt, forKey: Self.historyClearedAtKey)
+        UserDefaults.standard.set(historyClearedAt, forKey: scopedKey(Self.historyClearedAtKey))
         saveHistory(syncCloud: true)
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
@@ -1056,7 +1651,7 @@ final class UserLibraryStore {
         let cloud = NSUbiquitousKeyValueStore.default
         cloud.synchronize()
 
-        if let data = cloud.data(forKey: Self.cloudHistoryKey),
+        if let data = cloud.data(forKey: scopedKey(Self.cloudHistoryKey)),
            let remote = try? JSONDecoder().decode(SyncedHistoryPayload.self, from: data) {
             let merged = UserLibrarySyncMerger.mergeHistory(
                 local: watchHistory,
@@ -1067,13 +1662,13 @@ final class UserLibraryStore {
                 watchHistory = merged.entries
                 historyClearedAt = merged.clearedAt
                 if let clearDate = merged.clearedAt {
-                    UserDefaults.standard.set(clearDate, forKey: Self.historyClearedAtKey)
+                    UserDefaults.standard.set(clearDate, forKey: scopedKey(Self.historyClearedAtKey))
                 }
                 saveHistory(syncCloud: false)
             }
         }
 
-        if let data = cloud.data(forKey: Self.cloudFavouritesKey),
+        if let data = cloud.data(forKey: scopedKey(Self.cloudFavouritesKey)),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[FavouriteEntry]>.self, from: data) {
             let resolved = UserLibrarySyncMerger.resolveLatest(
                 local: favourites,
@@ -1087,7 +1682,7 @@ final class UserLibraryStore {
             }
         }
 
-        if let data = cloud.data(forKey: Self.cloudWatchLaterKey),
+        if let data = cloud.data(forKey: scopedKey(Self.cloudWatchLaterKey)),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[WatchLaterEntry]>.self, from: data) {
             let resolved = UserLibrarySyncMerger.resolveLatest(
                 local: watchLater,
@@ -1101,7 +1696,7 @@ final class UserLibraryStore {
             }
         }
 
-        if let data = cloud.data(forKey: Self.cloudHiddenCategoriesKey),
+        if let data = cloud.data(forKey: scopedKey(Self.cloudHiddenCategoriesKey)),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[String]>.self, from: data) {
             let resolved = UserLibrarySyncMerger.resolveLatest(
                 local: Array(hiddenCategoryKeys).sorted(),
@@ -1115,11 +1710,25 @@ final class UserLibraryStore {
             }
         }
 
-        if let data = cloud.data(forKey: Self.cloudTasteProfileKey),
+        if let data = cloud.data(forKey: scopedKey(Self.cloudTasteProfileKey)),
            let remote = try? JSONDecoder().decode(TasteProfile.self, from: data),
            remote.updatedAt > tasteProfile.updatedAt {
             tasteProfile = remote
             saveTasteProfile(syncCloud: false)
+        }
+
+        if let data = cloud.data(forKey: scopedKey(Self.cloudCustomListsKey)),
+           let remote = try? JSONDecoder().decode([CustomChannelList].self, from: data),
+           !remote.isEmpty, customChannelLists.isEmpty {
+            customChannelLists = remote
+            saveCustomChannelLists(syncCloud: false)
+        }
+
+        if let data = cloud.data(forKey: scopedKey(Self.cloudPinnedCategoriesKey)),
+           let remote = try? JSONDecoder().decode([String].self, from: data),
+           !remote.isEmpty, pinnedCategoryKeys.isEmpty {
+            pinnedCategoryKeys = Set(remote)
+            savePinnedCategories(syncCloud: false)
         }
     }
 
@@ -1321,7 +1930,7 @@ final class UserLibraryStore {
     }
 
     private func saveHistory(syncCloud: Bool = true) {
-        Self.encode(watchHistory, forKey: Self.historyKey, into: UserDefaults.standard)
+        Self.encode(watchHistory, forKey: scopedKey(Self.historyKey), into: UserDefaults.standard)
         guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let payload = SyncedHistoryPayload(
             updatedAt: .now,
@@ -1330,58 +1939,82 @@ final class UserLibraryStore {
         )
         if let data = try? JSONEncoder().encode(payload) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: Self.cloudHistoryKey)
+            cloud.set(data, forKey: scopedKey(Self.cloudHistoryKey))
             cloud.synchronize()
         }
     }
 
     private func saveFavourites(syncCloud: Bool = true) {
-        Self.encode(favourites, forKey: Self.favouritesKey, into: UserDefaults.standard)
-        UserDefaults.standard.set(favouritesUpdatedAt, forKey: Self.favouritesUpdatedAtKey)
+        Self.encode(favourites, forKey: scopedKey(Self.favouritesKey), into: UserDefaults.standard)
+        UserDefaults.standard.set(favouritesUpdatedAt, forKey: scopedKey(Self.favouritesUpdatedAtKey))
+        #if os(iOS)
+        indexSpotlightItems()
+        #endif
         guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let envelope = SyncedCollectionEnvelope(updatedAt: favouritesUpdatedAt, value: favourites)
         if let data = try? JSONEncoder().encode(envelope) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: Self.cloudFavouritesKey)
+            cloud.set(data, forKey: scopedKey(Self.cloudFavouritesKey))
             cloud.synchronize()
         }
     }
 
     private func saveWatchLater(syncCloud: Bool = true) {
-        Self.encode(watchLater, forKey: Self.watchLaterKey, into: UserDefaults.standard)
-        UserDefaults.standard.set(watchLaterUpdatedAt, forKey: Self.watchLaterUpdatedAtKey)
+        Self.encode(watchLater, forKey: scopedKey(Self.watchLaterKey), into: UserDefaults.standard)
+        UserDefaults.standard.set(watchLaterUpdatedAt, forKey: scopedKey(Self.watchLaterUpdatedAtKey))
         guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let envelope = SyncedCollectionEnvelope(updatedAt: watchLaterUpdatedAt, value: watchLater)
         if let data = try? JSONEncoder().encode(envelope) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: Self.cloudWatchLaterKey)
+            cloud.set(data, forKey: scopedKey(Self.cloudWatchLaterKey))
             cloud.synchronize()
         }
     }
 
     private func saveHiddenCategories(syncCloud: Bool = true) {
         let sorted = Array(hiddenCategoryKeys).sorted()
-        UserDefaults.standard.set(sorted, forKey: Self.hiddenCategoriesKey)
-        UserDefaults.standard.set(hiddenCategoriesUpdatedAt, forKey: Self.hiddenCategoriesUpdatedAtKey)
+        UserDefaults.standard.set(sorted, forKey: scopedKey(Self.hiddenCategoriesKey))
+        UserDefaults.standard.set(hiddenCategoriesUpdatedAt, forKey: scopedKey(Self.hiddenCategoriesUpdatedAtKey))
         guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let envelope = SyncedCollectionEnvelope(updatedAt: hiddenCategoriesUpdatedAt, value: sorted)
         if let data = try? JSONEncoder().encode(envelope) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: Self.cloudHiddenCategoriesKey)
+            cloud.set(data, forKey: scopedKey(Self.cloudHiddenCategoriesKey))
             cloud.synchronize()
         }
     }
 
     private func saveLastPlayed() {
-        Self.encode(lastPlayed, forKey: Self.lastPlayedKey, into: UserDefaults.standard)
+        Self.encode(lastPlayed, forKey: scopedKey(Self.lastPlayedKey), into: UserDefaults.standard)
     }
 
     private func saveTasteProfile(syncCloud: Bool = true) {
-        Self.encode(tasteProfile, forKey: Self.tasteProfileKey, into: UserDefaults.standard)
+        Self.encode(tasteProfile, forKey: scopedKey(Self.tasteProfileKey), into: UserDefaults.standard)
         guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         if let data = try? JSONEncoder().encode(tasteProfile) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: Self.cloudTasteProfileKey)
+            cloud.set(data, forKey: scopedKey(Self.cloudTasteProfileKey))
+            cloud.synchronize()
+        }
+    }
+
+    private func saveCustomChannelLists(syncCloud: Bool = true) {
+        Self.encode(customChannelLists, forKey: scopedKey(Self.customChannelListsKey), into: UserDefaults.standard)
+        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        if let data = try? JSONEncoder().encode(customChannelLists) {
+            let cloud = NSUbiquitousKeyValueStore.default
+            cloud.set(data, forKey: scopedKey(Self.cloudCustomListsKey))
+            cloud.synchronize()
+        }
+    }
+
+    private func savePinnedCategories(syncCloud: Bool = true) {
+        let sorted = Array(pinnedCategoryKeys).sorted()
+        UserDefaults.standard.set(sorted, forKey: scopedKey(Self.pinnedCategoriesKey))
+        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        if let data = try? JSONEncoder().encode(sorted) {
+            let cloud = NSUbiquitousKeyValueStore.default
+            cloud.set(data, forKey: scopedKey(Self.cloudPinnedCategoriesKey))
             cloud.synchronize()
         }
     }
@@ -1409,23 +2042,45 @@ final class NearbyProviderSync {
 
     private static let serviceType = "_ozotv-sync._tcp"
     private var listener: NWListener?
+    private var handoffListener: NWListener?
     private var browser: NWBrowser?
     var isSharing = false
+    var isListeningForHandoff = false
     var discoveredPeers: [Peer] = []
+    var incomingHandoff: HandoffPlaybackPayload?
     var statusMessage: String?
 
     func startSharing(credentials: ProviderCredentials) {
         stopSharing()
-        guard let payload = try? JSONEncoder().encode(credentials.normalized) else { return }
+        guard let payload = NearbySyncEnvelope.encode(.credentials(credentials.normalized)) else { return }
         guard let listener = try? NWListener(using: .tcp) else {
             statusMessage = "Could not start local Wi-Fi sharing."
             return
         }
         listener.service = NWListener.Service(name: UIDevice.current.name, type: Self.serviceType)
-        listener.newConnectionHandler = { connection in
+        listener.newConnectionHandler = { [weak self] connection in
             connection.start(queue: .main)
-            connection.send(content: payload, isComplete: true, completion: .contentProcessed { _ in
+            // Receive in parallel with sending credentials so a Handoff sender is never hit with a premature cancel/RST
+            var closed = false
+            let closeOnce: () -> Void = {
+                guard !closed else { return }
+                closed = true
                 connection.cancel()
+            }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, _ in
+                if let data, case let .handoff(handoff) = NearbySyncEnvelope.decode(from: data) {
+                    Task { @MainActor [weak self] in
+                        self?.incomingHandoff = handoff
+                    }
+                    closeOnce()
+                } else if isComplete {
+                    closeOnce()
+                }
+            }
+            connection.send(content: payload, isComplete: true, completion: .contentProcessed { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    closeOnce()
+                }
             })
         }
         listener.stateUpdateHandler = { [weak self] state in
@@ -1451,6 +2106,90 @@ final class NearbyProviderSync {
         listener?.cancel()
         listener = nil
         isSharing = false
+    }
+
+    /// Advertises this device on local Wi-Fi to receive "Send to Apple TV" playback handoffs.
+    func startHandoffReceiver() {
+        guard handoffListener == nil else { return }
+        guard let listener = try? NWListener(using: .tcp) else { return }
+        listener.service = NWListener.Service(name: UIDevice.current.name, type: Self.serviceType)
+        listener.newConnectionHandler = { [weak self] connection in
+            connection.start(queue: .main)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, _, _ in
+                if let data, case let .handoff(payload) = NearbySyncEnvelope.decode(from: data) {
+                    Task { @MainActor [weak self] in
+                        self?.incomingHandoff = payload
+                    }
+                }
+                connection.cancel()
+            }
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            Task { @MainActor in
+                switch state {
+                case .ready: self.isListeningForHandoff = true
+                case .failed, .cancelled:
+                    self.isListeningForHandoff = false
+                    self.handoffListener = nil
+                default: break
+                }
+            }
+        }
+        handoffListener = listener
+        listener.start(queue: .main)
+    }
+
+    func stopHandoffReceiver() {
+        handoffListener?.cancel()
+        handoffListener = nil
+        isListeningForHandoff = false
+    }
+
+    func sendHandoff(_ payload: HandoffPlaybackPayload, to peer: Peer, completion: @escaping @MainActor (Bool) -> Void) {
+        guard let data = NearbySyncEnvelope.encode(.handoff(payload)) else {
+            completion(false)
+            return
+        }
+        statusMessage = "Sending to \(peer.name)…"
+        let connection = NWConnection(to: peer.endpoint, using: .tcp)
+        var finished = false
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                // Drain any peer response bytes so closing does not emit TCP RST before peer finishes reading our Handoff
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, _, _ in
+                    connection.cancel()
+                }
+                connection.send(content: data, isComplete: true, completion: .contentProcessed { error in
+                    guard !finished else { return }
+                    finished = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        connection.cancel()
+                    }
+                    Task { @MainActor [weak self] in
+                        if error == nil {
+                            self?.statusMessage = "Sent to \(peer.name)."
+                            completion(true)
+                        } else {
+                            self?.statusMessage = "Could not send to \(peer.name)."
+                            completion(false)
+                        }
+                    }
+                })
+            case .failed:
+                guard !finished else { return }
+                finished = true
+                connection.cancel()
+                Task { @MainActor [weak self] in
+                    self?.statusMessage = "Connection to \(peer.name) failed."
+                    completion(false)
+                }
+            default:
+                break
+            }
+        }
+        connection.start(queue: .main)
     }
 
     func startBrowsing() {
@@ -1485,7 +2224,10 @@ final class NearbyProviderSync {
             switch state {
             case .ready:
                 connection.receiveMessage { [weak self] data, _, _, _ in
-                    let decoded = data.flatMap { try? JSONDecoder().decode(ProviderCredentials.self, from: $0) }?.normalized
+                    var decoded: ProviderCredentials?
+                    if let data, case let .credentials(creds) = NearbySyncEnvelope.decode(from: data) {
+                        decoded = creds.normalized
+                    }
                     connection.cancel()
                     guard let self else { return }
                     Task { @MainActor in

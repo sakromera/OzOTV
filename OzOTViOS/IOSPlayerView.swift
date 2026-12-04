@@ -217,6 +217,12 @@ struct IOSPlayerView: View {
     @State private var showOptionsSheet = false
     @State private var showInfoSheet = false
     @State private var showChaptersSheet = false
+    @State private var showExternalSubtitlesSheet = false
+    @State private var showSendToTVSheet = false
+    @State private var showDiagnosticsHUD = false
+    @State private var audioBoostPercent: Int = 100
+    @State private var deinterlaceMode: String = "auto"
+    @State private var forceSoftwareDecoder: Bool = false
     @State private var isScreenLocked = false
     @State private var showUnlockButton = false
     @State private var unlockHideTask: Task<Void, Never>?
@@ -249,6 +255,10 @@ struct IOSPlayerView: View {
         _sleepTimerRemainingSeconds = State(
             initialValue: appSettings.sleepTimerMinutes > 0 ? appSettings.sleepTimerMinutes * 60 : nil
         )
+        _showDiagnosticsHUD = State(initialValue: appSettings.showStreamStats)
+        _audioBoostPercent = State(initialValue: appSettings.audioBoostPercent)
+        _deinterlaceMode = State(initialValue: appSettings.deinterlaceMode)
+        _forceSoftwareDecoder = State(initialValue: !appSettings.hardwareDecoding)
     }
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
@@ -511,20 +521,32 @@ struct IOSPlayerView: View {
                 player.rate = Float(playbackSpeed)
             }
             saveProgress(force: true)
+            scrobbleTrakt(action: .stop)
             pollTask?.cancel()
             hudHideTask?.cancel()
             skipFeedbackTask?.cancel()
             clearRemoteCommands()
             player.stop()
         }
+        .overlay(alignment: .topLeading) {
+            if showDiagnosticsHUD {
+                StreamDiagnosticsOverlay(player: player, hardwareDecoding: !forceSoftwareDecoder)
+                    .padding(.top, 56)
+                    .padding(.leading, 16)
+            }
+        }
         .sheet(isPresented: $showTracksSheet) { tracksSheet }
         .sheet(isPresented: $showOptionsSheet) { optionsSheet }
         .sheet(isPresented: $showInfoSheet) { infoSheet }
         .sheet(isPresented: $showChaptersSheet) { chaptersSheet }
+        .sheet(isPresented: $showExternalSubtitlesSheet) { externalSubtitlesSheet }
+        .sheet(isPresented: $showSendToTVSheet) { sendToTVSheet }
         .onChange(of: showTracksSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showOptionsSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showInfoSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showChaptersSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
+        .onChange(of: showExternalSubtitlesSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
+        .onChange(of: showSendToTVSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: downloadManager.downloads.count) { _, _ in
             guard !isLive, !isPlayingLocalFile else { return }
             if downloadManager.localMediaURL(section: session.section, itemID: currentItem.id) != nil {
@@ -658,6 +680,26 @@ struct IOSPlayerView: View {
                                 .frame(width: 34, height: 34)
                         }
                     }
+
+                    if isLive, let prevLive = userStore.previousLiveChannel(in: store.items[.live] ?? []), prevLive.id != currentItem.id {
+                        Button {
+                            switchItem(prevLive)
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward.circle")
+                                .font(.body.weight(.semibold))
+                                .frame(width: 34, height: 34)
+                        }
+                        .accessibilityLabel(t("Last Channel"))
+                    }
+
+                    Button {
+                        showSendToTVSheet = true
+                    } label: {
+                        Image(systemName: "appletv.fill")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 34, height: 34)
+                    }
+                    .accessibilityLabel(t("Send to Apple TV"))
 
                     Button {
                         refreshTracks()
@@ -1245,6 +1287,12 @@ struct IOSPlayerView: View {
                                 if tracks.indices.contains(idx) {
                                     tracks[idx].isSelectedExclusively = true
                                     selectedAudioIndex = idx
+                                    if appSettings.rememberTrackLanguages,
+                                       let code = TrackLanguageMatcher.inferLanguageCode(from: name) {
+                                        var updated = AppSettingsStore.load()
+                                        updated.preferredAudioLanguage = code
+                                        AppSettingsStore.save(updated)
+                                    }
                                 }
                             } label: {
                                 HStack {
@@ -1264,6 +1312,11 @@ struct IOSPlayerView: View {
                     Button {
                         player.textTracks.forEach { $0.isSelected = false }
                         selectedSubtitleIndex = nil
+                        if appSettings.rememberTrackLanguages {
+                            var updated = AppSettingsStore.load()
+                            updated.preferredSubtitleLanguage = "off"
+                            AppSettingsStore.save(updated)
+                        }
                     } label: {
                         HStack {
                             Text(t("Off"))
@@ -1281,6 +1334,12 @@ struct IOSPlayerView: View {
                             if tracks.indices.contains(idx) {
                                 tracks[idx].isSelectedExclusively = true
                                 selectedSubtitleIndex = idx
+                                if appSettings.rememberTrackLanguages,
+                                   let code = TrackLanguageMatcher.inferLanguageCode(from: name) {
+                                    var updated = AppSettingsStore.load()
+                                    updated.preferredSubtitleLanguage = code
+                                    AppSettingsStore.save(updated)
+                                }
                             }
                         } label: {
                             HStack {
@@ -1292,6 +1351,16 @@ struct IOSPlayerView: View {
                             }
                         }
                         .foregroundStyle(.primary)
+                    }
+
+                    Button {
+                        showTracksSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            showExternalSubtitlesSheet = true
+                        }
+                    } label: {
+                        Label(t("Search / Load External Subtitles (.srt / .vtt)"), systemImage: "magnifyingglass.circle")
+                            .foregroundStyle(theme.accent)
                     }
                 }
             }
@@ -1388,7 +1457,67 @@ struct IOSPlayerView: View {
                     }
                 }
 
+                if !isLive {
+                    Section(t("Playback Speed")) {
+                        Picker(t("Speed"), selection: $playbackSpeed) {
+                            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                Text(rate == 1.0 ? "1× (Normal)" : String(format: "%.2g×", rate)).tag(rate)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: playbackSpeed) { _, newValue in
+                            player.rate = Float(newValue)
+                        }
+                    }
+                }
+
+                Section(t("Broadcast & Diagnostics")) {
+                    Toggle(t("Stream Diagnostics (Stats for Nerds)"), isOn: $showDiagnosticsHUD)
+
+                    Stepper(value: $audioBoostPercent, in: 100...200, step: 25) {
+                        HStack {
+                            Text(t("Audio Boost"))
+                            Spacer()
+                            Text("\(audioBoostPercent)%").foregroundStyle(.secondary)
+                        }
+                    }
+                    .onChange(of: audioBoostPercent) { _, newValue in
+                        player.audio?.volume = Int32(newValue)
+                    }
+
+                    if isLive {
+                        Picker(t("Deinterlace"), selection: $deinterlaceMode) {
+                            Text(t("Auto")).tag("auto")
+                            Text(t("Off")).tag("off")
+                            Text(t("On (Yadif 2x)")).tag("on")
+                        }
+                        .onChange(of: deinterlaceMode) { _, newValue in
+                            var runtime = appSettings
+                            runtime.deinterlaceMode = newValue
+                            OzVLCPlayerConfig.applyRuntimeSettings(to: player, settings: runtime, isLive: true)
+                        }
+                    }
+
+                    Toggle(t("Software Decoder Fallback"), isOn: $forceSoftwareDecoder)
+                        .onChange(of: forceSoftwareDecoder) { _, _ in
+                            loadAndPlay(
+                                currentItem,
+                                initialStartOverride: isLive ? nil : currentSeconds,
+                                silentReconnect: true
+                            )
+                        }
+                }
+
                 Section {
+                    Button {
+                        showOptionsSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            showSendToTVSheet = true
+                        }
+                    } label: {
+                        Label(t("Send to Apple TV"), systemImage: "appletv.fill")
+                    }
+
                     Button {
                         showOptionsSheet = false
                         lockScreen()
@@ -1542,17 +1671,18 @@ struct IOSPlayerView: View {
             isLoadingStream = false
             return
         }
-        if !appSettings.hardwareDecoding {
-            media.addOption(":avcodec-hw=none")
-        }
-        media.addOption(":freetype-rel-fontsize=\(appSettings.subtitleFreetypeRelFontSize)")
+        var effectiveSettings = appSettings
+        effectiveSettings.hardwareDecoding = !forceSoftwareDecoder
+        effectiveSettings.deinterlaceMode = deinterlaceMode
+        effectiveSettings.audioBoostPercent = audioBoostPercent
+        OzVLCPlayerConfig.applyMediaOptions(
+            to: media,
+            settings: effectiveSettings,
+            isLive: isLive,
+            useLowData: isUsingLowData
+        )
         if !isLive && url.pathExtension.lowercased() != "m3u8" {
             media.addOption(":demux=avformat")
-        }
-        if isUsingLowData {
-            media.addOption(":adaptive-logic=lowest")
-            media.addOption(":adaptive-maxheight=480")
-            media.addOption(":adaptive-maxwidth=854")
         }
         let baseCaching = isLive ? appSettings.liveCachingMs : 1500
         let caching = isUsingLowData ? min(baseCaching, isLive ? 1000 : 800) : baseCaching
@@ -1570,6 +1700,12 @@ struct IOSPlayerView: View {
             player.currentVideoSubTitleDelay = subtitleDelayMs * 1000
         }
         player.play()
+        OzVLCPlayerConfig.applyRuntimeSettings(to: player, settings: effectiveSettings, isLive: isLive)
+        if isLive {
+            userStore.recordLiveChannelTune(item.id)
+        } else {
+            scrobbleTrakt(action: .start)
+        }
 
         userStore.recordPlaybackStart(
             section: session.section,
@@ -1997,6 +2133,65 @@ struct IOSPlayerView: View {
                 store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
             }
         )
+    }
+
+    @ViewBuilder
+    private var externalSubtitlesSheet: some View {
+        ExternalSubtitleSheet(
+            initialQuery: primaryEntity.name,
+            imdbID: mediaInfo?.imdbID
+        ) { localURL, _ in
+            _ = player.addPlaybackSlave(localURL, type: .subtitle, enforce: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                refreshTracks()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sendToTVSheet: some View {
+        if let currentURL = urlProvider(currentItem) ?? currentItem.directSource {
+            SendToAppleTVSheet(
+                payload: HandoffPlaybackPayload(
+                    item: currentItem,
+                    section: session.section,
+                    playbackURLString: currentURL.absoluteString,
+                    positionSeconds: isLive ? 0 : currentSeconds,
+                    senderName: UIDevice.current.name,
+                    seriesTitle: session.parentSeries?.name,
+                    seasonNumber: session.seasonNumber.flatMap(Int.init),
+                    episodeNumber: currentItem.episodeNumber,
+                    sentAt: .now
+                ),
+                onSent: {
+                    player.pause()
+                }
+            )
+        }
+    }
+
+    private func scrobbleTrakt(action: TraktScrobbler.Action) {
+        guard !isLive else { return }
+        let config = TraktConfigStore.load()
+        guard config.isReady else { return }
+        let pct = durationSeconds > 10 ? (currentSeconds / durationSeconds) * 100.0 : 0
+        let title = primaryEntity.name
+        let imdb = mediaInfo?.imdbID
+        let isEpisode = session.section == .series
+        let season = session.seasonNumber.flatMap(Int.init)
+        let epNum = currentItem.episodeNumber
+        Task.detached(priority: .utility) {
+            await TraktScrobbler.scrobble(
+                action: action,
+                title: title,
+                imdbID: imdb,
+                isEpisode: isEpisode,
+                season: season,
+                episode: epNum,
+                progressPercent: pct,
+                config: config
+            )
+        }
     }
 
     private func loadInfoIfNeeded() {

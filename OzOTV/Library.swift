@@ -28,6 +28,10 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
     var backdrop: URL?
     var rating: Double?
     var addedTimestamp: Int?
+    var epgChannelID: String?
+    var tvArchive: Bool?
+    var tvArchiveDurationDays: Int?
+    var catchupSourceTemplate: String?
 
     init(
         id: String,
@@ -40,7 +44,11 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         artwork: URL? = nil,
         backdrop: URL? = nil,
         rating: Double? = nil,
-        addedTimestamp: Int? = nil
+        addedTimestamp: Int? = nil,
+        epgChannelID: String? = nil,
+        tvArchive: Bool? = nil,
+        tvArchiveDurationDays: Int? = nil,
+        catchupSourceTemplate: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -53,6 +61,10 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         self.backdrop = backdrop
         self.rating = rating
         self.addedTimestamp = addedTimestamp
+        self.epgChannelID = epgChannelID
+        self.tvArchive = tvArchive
+        self.tvArchiveDurationDays = tvArchiveDurationDays
+        self.catchupSourceTemplate = catchupSourceTemplate
     }
 
     enum CodingKeys: String, CodingKey {
@@ -62,6 +74,10 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         case episodeNumber = "episode_num", info
         case backdropPath = "backdrop_path", rating, rating5 = "rating_5based"
         case added, lastModified = "last_modified"
+        case epgChannelID = "epg_channel_id"
+        case tvArchive = "tv_archive"
+        case tvArchiveDurationDays = "tv_archive_duration"
+        case catchupSourceTemplate = "catchup_source"
     }
 
     private struct EpisodeInfoArtwork: Decodable {
@@ -107,6 +123,17 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
             rating = nil
         }
         addedTimestamp = values.intValue(forKey: .added) ?? values.intValue(forKey: .lastModified)
+        let rawEpg = values.stringValue(forKey: .epgChannelID)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        epgChannelID = (rawEpg?.isEmpty == false) ? rawEpg : nil
+        if let archiveBool = try? values.decodeIfPresent(Bool.self, forKey: .tvArchive) {
+            tvArchive = archiveBool
+        } else if let archiveInt = values.intValue(forKey: .tvArchive) {
+            tvArchive = archiveInt > 0
+        } else {
+            tvArchive = nil
+        }
+        tvArchiveDurationDays = values.intValue(forKey: .tvArchiveDurationDays)
+        catchupSourceTemplate = try? values.decodeIfPresent(String.self, forKey: .catchupSourceTemplate)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -122,6 +149,16 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         try container.encodeIfPresent(backdrop?.absoluteString, forKey: .backdropPath)
         try container.encodeIfPresent(rating, forKey: .rating)
         try container.encodeIfPresent(addedTimestamp, forKey: .added)
+        try container.encodeIfPresent(epgChannelID, forKey: .epgChannelID)
+        try container.encodeIfPresent(tvArchive, forKey: .tvArchive)
+        try container.encodeIfPresent(tvArchiveDurationDays, forKey: .tvArchiveDurationDays)
+        try container.encodeIfPresent(catchupSourceTemplate, forKey: .catchupSourceTemplate)
+    }
+
+    var supportsCatchUp: Bool {
+        if tvArchive == true && (tvArchiveDurationDays ?? 1) > 0 { return true }
+        if let tpl = catchupSourceTemplate, !tpl.isEmpty { return true }
+        return false
     }
 
     func episodeTitle(fallbackNumber: Int? = nil) -> String {
@@ -1919,23 +1956,73 @@ nonisolated enum SharedTopShelfStore {
     }
 }
 
+nonisolated enum ProviderSourceType: String, Codable, Hashable, Sendable {
+    case xtream
+    case m3u
+}
+
 nonisolated struct ProviderCredentials: Codable, Equatable, Hashable, Sendable {
     var server: String
     var username: String
     var password: String
+    var sourceType: ProviderSourceType = .xtream
+    var xmltvURL: String = ""
 
     static let empty = ProviderCredentials(server: "", username: "", password: "")
+
+    init(
+        server: String,
+        username: String,
+        password: String,
+        sourceType: ProviderSourceType = .xtream,
+        xmltvURL: String = ""
+    ) {
+        self.server = server
+        self.username = username
+        self.password = password
+        self.sourceType = sourceType
+        self.xmltvURL = xmltvURL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case server, username, password, sourceType, xmltvURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        server = (try? c.decode(String.self, forKey: .server)) ?? ""
+        username = (try? c.decode(String.self, forKey: .username)) ?? ""
+        password = (try? c.decode(String.self, forKey: .password)) ?? ""
+        sourceType = (try? c.decode(ProviderSourceType.self, forKey: .sourceType)) ?? .xtream
+        xmltvURL = (try? c.decode(String.self, forKey: .xmltvURL)) ?? ""
+    }
 
     var normalized: ProviderCredentials {
         ProviderCredentials(
             server: server.trimmingCharacters(in: .whitespacesAndNewlines),
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-            password: password
+            password: password,
+            sourceType: sourceType,
+            xmltvURL: xmltvURL.trimmingCharacters(in: .whitespacesAndNewlines)
         )
+    }
+
+    var isM3U: Bool {
+        if sourceType == .m3u { return true }
+        let lower = server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && password.isEmpty
+            && (lower.hasSuffix(".m3u") || lower.hasSuffix(".m3u8") || lower.contains("type=m3u")) {
+            return true
+        }
+        return false
     }
 
     var isComplete: Bool {
         let clean = normalized
+        if clean.isM3U {
+            return !clean.server.isEmpty && (clean.server.hasPrefix("http://") || clean.server.hasPrefix("https://") || clean.server.hasPrefix("file://") || clean.server.hasPrefix("#EXTM3U"))
+        }
         return !clean.server.isEmpty && !clean.username.isEmpty && !clean.password.isEmpty
     }
 }
@@ -2873,6 +2960,13 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
     var libraryRefreshHours: Int = 24
     var lowDataMode: String = "off"
     var downloadOverCellular: Bool = false
+    var subtitleColor: String = "white"
+    var subtitleBackgroundOpacity: Int = 128
+    var rememberTrackLanguages: Bool = true
+    var deinterlaceMode: String = "auto"
+    var audioNormalization: Bool = false
+    var audioBoostPercent: Int = 100
+    var showStreamStats: Bool = false
 
     static let `default` = AppSettings()
 
@@ -2889,6 +2983,16 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// libVLC `:freetype-color` 24-bit RGB integer.
+    var subtitleFreetypeColorRGB: Int {
+        switch subtitleColor {
+        case "yellow": return 0xFFFF00
+        case "cyan": return 0x38BDF8
+        case "green": return 0x4ADE80
+        default: return 0xFFFFFF
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
         case appLanguage, accentTheme, startScreen, defaultSortAlphabetically, showContinueWatchingOnHome
         case skipStepSeconds, defaultAspectRatio, preferredAudioLanguage
@@ -2897,6 +3001,8 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         case openingCreditsSeconds, endCreditsLeadSeconds, autoPlayNextEpisode
         case skipCardDismissSeconds, showMovieDetailsScreen, parentalPIN, maxMovieRating
         case topShelfStyle, topShelfContent, libraryRefreshHours, lowDataMode, downloadOverCellular
+        case subtitleColor, subtitleBackgroundOpacity, rememberTrackLanguages
+        case deinterlaceMode, audioNormalization, audioBoostPercent, showStreamStats
     }
 
     init() {}
@@ -2933,6 +3039,13 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         libraryRefreshHours = (try? c.decode(Int.self, forKey: .libraryRefreshHours)) ?? 24
         lowDataMode = (try? c.decode(String.self, forKey: .lowDataMode)) ?? "off"
         downloadOverCellular = (try? c.decode(Bool.self, forKey: .downloadOverCellular)) ?? false
+        subtitleColor = (try? c.decode(String.self, forKey: .subtitleColor)) ?? "white"
+        subtitleBackgroundOpacity = (try? c.decode(Int.self, forKey: .subtitleBackgroundOpacity)) ?? 128
+        rememberTrackLanguages = (try? c.decode(Bool.self, forKey: .rememberTrackLanguages)) ?? true
+        deinterlaceMode = (try? c.decode(String.self, forKey: .deinterlaceMode)) ?? "auto"
+        audioNormalization = (try? c.decode(Bool.self, forKey: .audioNormalization)) ?? false
+        audioBoostPercent = (try? c.decode(Int.self, forKey: .audioBoostPercent)) ?? 100
+        showStreamStats = (try? c.decode(Bool.self, forKey: .showStreamStats)) ?? false
     }
 }
 
@@ -2983,6 +3096,14 @@ nonisolated enum TrackLanguageMatcher {
             tokens = ["arabic", "عربي", "العربية", "[ar]", "(ar)", " ara", "ar "]
         case "en":
             tokens = ["english", "[en]", "(en)", " eng", "en "]
+        case "fr":
+            tokens = ["french", "français", "francais", "[fr]", "(fr)", " fra", " fre", "fr "]
+        case "es":
+            tokens = ["spanish", "español", "espanol", "[es]", "(es)", " spa", "es "]
+        case "de":
+            tokens = ["german", "deutsch", "[de]", "(de)", " deu", " ger", "de "]
+        case "tr":
+            tokens = ["turkish", "türkçe", "turkce", "[tr]", "(tr)", " tur", "tr "]
         default:
             return nil
         }
@@ -2990,6 +3111,15 @@ nonisolated enum TrackLanguageMatcher {
             let lower = " \(raw.lowercased()) "
             return tokens.contains { lower.contains($0) }
         }
+    }
+
+    static func inferLanguageCode(from trackName: String) -> String? {
+        for code in ["ar", "en", "fr", "es", "de", "tr"] {
+            if matchingIndex(in: [trackName], languageCode: code) != nil {
+                return code
+            }
+        }
+        return nil
     }
 }
 

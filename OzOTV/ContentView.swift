@@ -28,6 +28,10 @@ struct ContentView: View {
     @State private var showingSettings = false
     @State private var showingTasteOnboarding = false
     @State private var showingSearchOverlay = false
+    @State private var showingTVGuide = false
+    @State private var showingMultiView = false
+    @State private var showingCustomLists = false
+    @State private var showingProfiles = false
     @State private var pinPromptMode: PINPromptMode?
     @State private var didApplyStartupScreen = false
     @State private var selectedItem: StreamItem?
@@ -223,9 +227,7 @@ struct ContentView: View {
         refreshLANShareState()
         Task {
             await store.connect(
-                server: credentials.server,
-                username: credentials.username,
-                password: credentials.password,
+                credentials: credentials,
                 forceRefresh: true,
                 refreshIntervalHours: appSettings.libraryRefreshHours
             )
@@ -243,12 +245,28 @@ struct ContentView: View {
     }
 
     private func refreshLANShareState() {
-        // Advertise on the home Wi-Fi while sync is enabled so another Apple TV on the same network can auto-import
+        // Advertise on the home Wi-Fi for both credential sync and "Send to Apple TV" playback handoff
         if syncWithICloud && credentials.isComplete {
+            lanSync.stopHandoffReceiver()
             lanSync.startSharing(credentials: credentials)
         } else {
             lanSync.stopSharing()
+            lanSync.startHandoffReceiver()
         }
+    }
+
+    private func handleIncomingHandoff(_ payload: HandoffPlaybackPayload) {
+        var playable = payload.item
+        if playable.directSource == nil, let url = payload.playbackURL {
+            playable.directSource = url
+        }
+        selectedPlaybackSection = payload.section
+        activePlaybackSeries = nil
+        activeSeriesDetails = nil
+        activeSeasonNumber = payload.seasonNumber.map(String.init)
+        playbackStartOverrideSeconds = payload.positionSeconds > 3 ? payload.positionSeconds : nil
+        playbackQueue = payload.section == .live ? (store.items[.live] ?? [playable]) : [playable]
+        selectedItem = playable
     }
 
     private func toggleFavourite(_ item: StreamItem, in section: LibrarySection) {
@@ -514,6 +532,89 @@ struct ContentView: View {
             .environment(\.locale, Locale(identifier: activeLanguage.localeIdentifier))
             .environment(\.layoutDirection, activeLanguage.isRTL ? .rightToLeft : .leftToRight)
         }
+        .fullScreenCover(isPresented: $showingTVGuide) {
+            TVGuideView(
+                store: store,
+                userLibrary: userStore,
+                credentials: credentials,
+                onPlayChannel: { channel, _ in
+                    selectedPlaybackSection = .live
+                    activePlaybackSeries = nil
+                    activeSeriesDetails = nil
+                    activeSeasonNumber = nil
+                    playbackStartOverrideSeconds = nil
+                    playbackQueue = store.items[.live] ?? [channel]
+                    selectedItem = channel
+                },
+                onPlayCatchUp: { channel, program, catchUpURL in
+                    let titled = StreamItem(
+                        id: "catchup-\(channel.id)-\(Int(program.start.timeIntervalSince1970))",
+                        name: "\(channel.name) · \(program.title)",
+                        streamID: channel.streamID,
+                        categoryID: channel.categoryID,
+                        directSource: catchUpURL,
+                        artwork: channel.artwork
+                    )
+                    selectedPlaybackSection = .movies
+                    activePlaybackSeries = nil
+                    activeSeriesDetails = nil
+                    activeSeasonNumber = nil
+                    playbackStartOverrideSeconds = 0
+                    playbackQueue = [titled]
+                    selectedItem = titled
+                }
+            )
+            .environment(\.appLanguage, activeLanguage)
+            .environment(\.ozTheme, activeTheme)
+        }
+        .fullScreenCover(isPresented: $showingMultiView) {
+            MultiViewScreen(
+                store: store,
+                userLibrary: userStore,
+                credentials: credentials,
+                initialChannels: [],
+                onExpandChannel: { channel, _ in
+                    selectedPlaybackSection = .live
+                    activePlaybackSeries = nil
+                    activeSeriesDetails = nil
+                    activeSeasonNumber = nil
+                    playbackStartOverrideSeconds = nil
+                    playbackQueue = store.items[.live] ?? [channel]
+                    selectedItem = channel
+                }
+            )
+        }
+        .sheet(isPresented: $showingCustomLists) {
+            CustomChannelListsView(
+                store: store,
+                userLibrary: userStore,
+                credentials: credentials,
+                onPlayChannel: { channel, _ in
+                    selectedPlaybackSection = .live
+                    activePlaybackSeries = nil
+                    activeSeriesDetails = nil
+                    activeSeasonNumber = nil
+                    playbackStartOverrideSeconds = nil
+                    playbackQueue = store.items[.live] ?? [channel]
+                    selectedItem = channel
+                }
+            )
+        }
+        .sheet(isPresented: $showingProfiles) {
+            UserProfilesSheet(
+                userLibrary: userStore,
+                parentalPIN: appSettings.parentalPIN
+            ) { _ in
+                let effective = userStore.effectiveSettingsForProfile(appSettings)
+                userStore.refreshRecommendations(store: store, settings: effective)
+                userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
+            }
+        }
+        .onChange(of: lanSync.incomingHandoff) { _, payload in
+            guard let payload else { return }
+            lanSync.incomingHandoff = nil
+            handleIncomingHandoff(payload)
+        }
         .fullScreenCover(isPresented: $showingTasteOnboarding) {
             TasteOnboardingView(
                 initialProfile: userStore.tasteProfile,
@@ -522,17 +623,18 @@ struct ContentView: View {
                 categories: store.categories,
                 hiddenCategoryKeys: userStore.hiddenCategoryKeys
             ) { updatedProfile in
+                let effective = userStore.effectiveSettingsForProfile(appSettings)
                 userStore.updateTasteProfile(updatedProfile)
-                userStore.refreshRecommendations(store: store, settings: appSettings)
-                userStore.syncTopShelf(store: store, credentials: credentials, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
+                userStore.refreshRecommendations(store: store, settings: effective)
+                userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
             }
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
             .environment(\.locale, Locale(identifier: activeLanguage.localeIdentifier))
             .environment(\.layoutDirection, activeLanguage.isRTL ? .rightToLeft : .leftToRight)
         }
-        .task(id: "\(store.lastLibrarySyncDate?.timeIntervalSince1970 ?? 0)-\(userStore.tasteProfile.updatedAt.timeIntervalSince1970)-\(userStore.watchHistory.count)-\(userStore.favourites.count)-\(userStore.watchLater.count)-\(userStore.hiddenCategoryKeys.count)-\(appSettings.maxMovieRating)-\(appSettings.hasParentalPIN)") {
-            userStore.refreshRecommendations(store: store, settings: appSettings)
+        .task(id: "\(store.lastLibrarySyncDate?.timeIntervalSince1970 ?? 0)-\(userStore.activeProfile.id)-\(userStore.tasteProfile.updatedAt.timeIntervalSince1970)-\(userStore.watchHistory.count)-\(userStore.favourites.count)-\(userStore.watchLater.count)-\(userStore.hiddenCategoryKeys.count)-\(appSettings.maxMovieRating)-\(appSettings.hasParentalPIN)") {
+            userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings))
         }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) { _ in
             guard syncWithICloud else { return }
@@ -543,9 +645,7 @@ struct ContentView: View {
                 SavedProvidersStore.upsert(credentials: synced, syncToICloud: false)
                 Task {
                     await store.connect(
-                        server: synced.server,
-                        username: synced.username,
-                        password: synced.password,
+                        credentials: synced,
                         refreshIntervalHours: appSettings.libraryRefreshHours
                     )
                     userStore.syncTopShelf(store: store, credentials: synced, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
@@ -555,6 +655,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else {
                 lanSync.stopSharing()
+                lanSync.stopHandoffReceiver()
                 return
             }
             downloadManager.refreshManifest()
@@ -568,9 +669,7 @@ struct ContentView: View {
                         triggeredConnect = true
                         Task {
                             await store.connect(
-                                server: synced.server,
-                                username: synced.username,
-                                password: synced.password,
+                                credentials: synced,
                                 refreshIntervalHours: appSettings.libraryRefreshHours
                             )
                             userStore.syncTopShelf(store: store, credentials: synced, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
@@ -587,9 +686,7 @@ struct ContentView: View {
                !LibraryCacheStore.isFresh(savedAt: lastSync, refreshIntervalHours: appSettings.libraryRefreshHours) {
                 Task {
                     await store.connect(
-                        server: credentials.server,
-                        username: credentials.username,
-                        password: credentials.password,
+                        credentials: credentials,
                         refreshIntervalHours: appSettings.libraryRefreshHours,
                         lowDataActive: isLowDataActive
                     )
@@ -615,9 +712,7 @@ struct ContentView: View {
             userStore.syncTopShelf(settings: appSettings, playbackURLProvider: resolvePlaybackURL)
             if credentials.isComplete {
                 await store.connect(
-                    server: credentials.server,
-                    username: credentials.username,
-                    password: credentials.password,
+                    credentials: credentials,
                     refreshIntervalHours: appSettings.libraryRefreshHours,
                     lowDataActive: isLowDataActive
                 )
@@ -864,6 +959,9 @@ struct ContentView: View {
                     },
                     onPlaybackStarted: {
                         playbackStartOverrideSeconds = nil
+                        if selectedPlaybackSection == .live {
+                            userStore.recordLiveChannelTune(item.id)
+                        }
                         let season = activeSeasonNumber ?? activeSeriesDetails?.seasonNumber(containing: item.id)
                         userStore.recordPlaybackStart(
                             section: selectedPlaybackSection,
@@ -874,6 +972,14 @@ struct ContentView: View {
                             playbackURLProvider: resolvePlaybackURL
                         )
                     },
+                    onRecallLastChannel: selectedPlaybackSection == .live
+                        ? userStore.previousLiveChannel(in: store.items[.live] ?? []).flatMap { prev in
+                            prev.id == item.id ? nil : {
+                                playbackStartOverrideSeconds = nil
+                                selectedItem = prev
+                            }
+                        }
+                        : nil,
                     onProgressUpdate: { position, duration, syncTopShelf in
                         let nextSeason = neighbors.next.flatMap { activeSeriesDetails?.seasonNumber(containing: $0.id) }
                         userStore.updatePlaybackProgress(
@@ -932,7 +1038,7 @@ struct ContentView: View {
                 isFavourite: userStore.isFavourite(series, in: .series),
                 isWatchLater: userStore.isWatchLater(series, in: .series),
                 downloadManager: downloadManager,
-                maxMovieRating: appSettings.hasParentalPIN ? appSettings.maxMovieRating : "all",
+                maxMovieRating: userStore.effectiveMaxMovieRating(settings: appSettings),
                 initialFocusedEpisodeID: lastFocusedEpisodeBySeries[series.id],
                 onEpisodeFocusChange: { episodeID in
                     lastFocusedEpisodeBySeries[series.id] = episodeID
@@ -972,9 +1078,15 @@ struct ContentView: View {
                     activeSeriesDetails = nil
                 },
                 onPlayEpisode: { episode, season, episodes, resolvedSeries, startFromBeginning, isRestricted in
-                    if isRestricted && appSettings.hasParentalPIN {
-                        pinPromptMode = .unlockSeriesEpisode(episode, season, episodes, resolvedSeries, startFromBeginning)
-                        return
+                    if isRestricted {
+                        if appSettings.hasParentalPIN {
+                            pinPromptMode = .unlockSeriesEpisode(episode, season, episodes, resolvedSeries, startFromBeginning)
+                        } else if userStore.activeProfile.isKids {
+                            showingProfiles = true
+                        }
+                        if appSettings.hasParentalPIN || userStore.activeProfile.isKids {
+                            return
+                        }
                     }
                     selectedPlaybackSection = .series
                     activePlaybackSeries = resolvedSeries
@@ -993,7 +1105,7 @@ struct ContentView: View {
                 isFavourite: userStore.isFavourite(movie, in: .movies),
                 isWatchLater: userStore.isWatchLater(movie, in: .movies),
                 downloadManager: downloadManager,
-                maxMovieRating: appSettings.hasParentalPIN ? appSettings.maxMovieRating : "all",
+                maxMovieRating: userStore.effectiveMaxMovieRating(settings: appSettings),
                 onToggleFavourite: {
                     toggleFavourite(movie, in: .movies)
                 },
@@ -1018,9 +1130,15 @@ struct ContentView: View {
                     selectedMovieQueue = []
                 },
                 onPlay: { startFromBeginning, isRestricted in
-                    if isRestricted && appSettings.hasParentalPIN {
-                        pinPromptMode = .unlockMovie(movie, startFromBeginning)
-                        return
+                    if isRestricted {
+                        if appSettings.hasParentalPIN {
+                            pinPromptMode = .unlockMovie(movie, startFromBeginning)
+                        } else if userStore.activeProfile.isKids {
+                            showingProfiles = true
+                        }
+                        if appSettings.hasParentalPIN || userStore.activeProfile.isKids {
+                            return
+                        }
                     }
                     selectedPlaybackSection = .movies
                     activePlaybackSeries = nil
@@ -1056,6 +1174,7 @@ struct ContentView: View {
                 dismissedRecsCount: userStore.tasteProfile.dismissedItemIDs.count,
                 onBack: { showingAppSettings = false },
                 onEditProvider: { showingSettings = true },
+                onManageProfiles: { showingProfiles = true },
                 onConfigureTaste: { showingTasteOnboarding = true },
                 onResetDismissedRecs: {
                     userStore.resetDismissedRecommendations()
@@ -1073,9 +1192,7 @@ struct ContentView: View {
                 onRefreshLibrary: {
                     guard credentials.isComplete else { return }
                     await store.connect(
-                        server: credentials.server,
-                        username: credentials.username,
-                        password: credentials.password,
+                        credentials: credentials,
                         forceRefresh: true,
                         refreshIntervalHours: appSettings.libraryRefreshHours
                     )
@@ -1090,7 +1207,8 @@ struct ContentView: View {
                 },
                 onResetLearnedTimings: {
                     userStore.clearSeriesSkipProfiles()
-                }
+                },
+                activeProfileName: userStore.activeProfile.name
             )
             .id(pageIdentity)
             .transition(pageTransition)
@@ -1413,6 +1531,15 @@ struct ContentView: View {
                 }
                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 13))
                 .focused($focusedHomeTarget, equals: .favourites)
+
+                Button {
+                    showingProfiles = true
+                } label: {
+                    Label(userStore.activeProfile.name, systemImage: userStore.activeProfile.avatarSymbol)
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(userStore.activeProfile.isKids ? .orange : .white)
+                }
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
 
                 Button {
                     lastFocusedHomeTarget = .provider
@@ -2328,6 +2455,32 @@ struct ContentView: View {
                     ProgressView().tint(activeTheme.accent)
                 }
 
+                if section == .live {
+                    Button {
+                        showingTVGuide = true
+                    } label: {
+                        Label(t("TV Guide"), systemImage: "calendar.day.timeline.left")
+                            .font(.system(size: 21, weight: .semibold))
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 18, verticalPadding: 12))
+
+                    Button {
+                        showingMultiView = true
+                    } label: {
+                        Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
+                            .font(.system(size: 21, weight: .semibold))
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 18, verticalPadding: 12))
+
+                    Button {
+                        showingCustomLists = true
+                    } label: {
+                        Label(t("Lists"), systemImage: "list.star")
+                            .font(.system(size: 21, weight: .semibold))
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 18, verticalPadding: 12))
+                }
+
                 Button {
                     showingSearchOverlay = true
                 } label: {
@@ -2358,9 +2511,7 @@ struct ContentView: View {
                 Button {
                     Task {
                         await store.connect(
-                            server: credentials.server,
-                            username: credentials.username,
-                            password: credentials.password,
+                            credentials: credentials,
                             forceRefresh: true,
                             refreshIntervalHours: appSettings.libraryRefreshHours
                         )
@@ -2422,9 +2573,7 @@ struct ContentView: View {
                     Button {
                         Task {
                             await store.connect(
-                                server: credentials.server,
-                                username: credentials.username,
-                                password: credentials.password,
+                                credentials: credentials,
                                 forceRefresh: true,
                                 refreshIntervalHours: appSettings.libraryRefreshHours
                             )
@@ -2475,7 +2624,12 @@ struct ContentView: View {
                 in: activeSection,
                 hiddenKeys: userStore.hiddenCategoryKeys,
                 includeHidden: showHiddenCategories
-            )
+            ).sorted { lhs, rhs in
+                let lp = userStore.isPinnedCategory(lhs.id, in: activeSection)
+                let rp = userStore.isPinnedCategory(rhs.id, in: activeSection)
+                if lp != rp { return lp }
+                return false
+            }
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     LazyVGrid(
@@ -2490,6 +2644,7 @@ struct ContentView: View {
                             let preview = previews[category.id]
                             let count = preview?.itemCount ?? 0
                             let isHidden = userStore.isCategoryHidden(category.id, in: activeSection)
+                            let isPinned = userStore.isPinnedCategory(category.id, in: activeSection)
                             Button {
                                 lastFocusedCategoryBySection[activeSection] = category.id
                                 selectedCategoryID = category.id
@@ -2497,7 +2652,7 @@ struct ContentView: View {
                                 sortAlphabetically = activeSection != .live && appSettings.defaultSortAlphabetically
                             } label: {
                                 CategoryMosaicCard(
-                                    title: category.name,
+                                    title: isPinned ? "📌 \(category.name)" : category.name,
                                     subtitle: isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()),
                                     section: activeSection,
                                     artworkURLs: preview?.artworkURLs ?? [],
@@ -2511,6 +2666,14 @@ struct ContentView: View {
                             .focused($focusedCategoryID, equals: category.id)
                             .id(category.id)
                             .contextMenu {
+                                Button {
+                                    userStore.togglePinnedCategory(category.id, in: activeSection)
+                                } label: {
+                                    Label(
+                                        isPinned ? t("Unpin Category") : t("Pin Category to Top"),
+                                        systemImage: isPinned ? "pin.slash" : "pin"
+                                    )
+                                }
                                 Button(role: isHidden ? nil : .destructive) {
                                     userStore.toggleCategoryHidden(category.id, in: activeSection)
                                 } label: {
@@ -4687,9 +4850,11 @@ private final class PhoneSetupServer {
 private struct ProviderSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appLanguage) private var lang
+    @State private var sourceType: ProviderSourceType
     @State private var server: String
     @State private var username: String
     @State private var password: String
+    @State private var xmltvURL: String
     @State private var syncWithICloud: Bool
     @State private var nearbySync = NearbyProviderSync()
     @State private var phoneServer = PhoneSetupServer()
@@ -4708,9 +4873,11 @@ private struct ProviderSettingsView: View {
         onTryDemo: (() -> Void)? = nil,
         onSave: @escaping (ProviderCredentials, Bool) -> Void
     ) {
+        _sourceType = State(initialValue: initialCredentials.isM3U ? .m3u : .xtream)
         _server = State(initialValue: initialCredentials.server)
         _username = State(initialValue: initialCredentials.username)
         _password = State(initialValue: initialCredentials.password)
+        _xmltvURL = State(initialValue: initialCredentials.xmltvURL)
         _syncWithICloud = State(initialValue: initialSyncWithICloud)
         self.allowsCancel = allowsCancel
         self.isDemoMode = isDemoMode
@@ -4719,7 +4886,13 @@ private struct ProviderSettingsView: View {
     }
 
     private var draft: ProviderCredentials {
-        ProviderCredentials(server: server, username: username, password: password)
+        ProviderCredentials(
+            server: server,
+            username: sourceType == .m3u ? "" : username,
+            password: sourceType == .m3u ? "" : password,
+            sourceType: sourceType,
+            xmltvURL: xmltvURL
+        )
     }
 
     var body: some View {
@@ -4732,6 +4905,23 @@ private struct ProviderSettingsView: View {
                 }
                 Text(L10n.t("Connect your provider", language: lang))
                     .font(.system(size: 38, weight: .bold, design: .rounded))
+                HStack(spacing: 14) {
+                    Button {
+                        sourceType = .xtream
+                    } label: {
+                        Text("Xtream Codes")
+                            .font(.system(size: 22, weight: .bold))
+                    }
+                    .buttonStyle(OzButtonStyle(variant: sourceType == .xtream ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+
+                    Button {
+                        sourceType = .m3u
+                    } label: {
+                        Text("M3U / M3U8 Playlist")
+                            .font(.system(size: 22, weight: .bold))
+                    }
+                    .buttonStyle(OzButtonStyle(variant: sourceType == .m3u ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+                }
                 Text(
                     L10n.t(
                         syncWithICloud
@@ -4742,19 +4932,30 @@ private struct ProviderSettingsView: View {
                 )
                 .font(.system(size: 22))
                 .foregroundStyle(.secondary)
-                TextField(L10n.t("Server URL (https://example.com:8080)", language: lang), text: $server)
+                TextField(
+                    L10n.t(sourceType == .m3u ? "M3U Playlist URL (https://example.com/playlist.m3u)" : "Server URL (https://example.com:8080)", language: lang),
+                    text: $server
+                )
                     .font(.system(size: 25))
 #if !os(macOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
 #endif
-                TextField(L10n.t("Username", language: lang), text: $username)
-                    .font(.system(size: 25))
+                if sourceType == .xtream {
+                    TextField(L10n.t("Username", language: lang), text: $username)
+                        .font(.system(size: 25))
+#if !os(macOS)
+                        .textInputAutocapitalization(.never)
+#endif
+                    SecureField(L10n.t("Password", language: lang), text: $password)
+                        .font(.system(size: 25))
+                }
+                TextField(L10n.t("Optional XMLTV EPG URL (.xml / .xml.gz)", language: lang), text: $xmltvURL)
+                    .font(.system(size: 23))
 #if !os(macOS)
                     .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
 #endif
-                SecureField(L10n.t("Password", language: lang), text: $password)
-                    .font(.system(size: 25))
                 Toggle(isOn: $syncWithICloud) {
                     Text(L10n.t("Sync with iCloud", language: lang))
                         .font(.system(size: 25, weight: .semibold))
@@ -4772,9 +4973,11 @@ private struct ProviderSettingsView: View {
                                 Button {
                                     nearbySync.importCredentials(from: peer) { imported in
                                         guard let imported else { return }
+                                        sourceType = imported.isM3U ? .m3u : .xtream
                                         server = imported.server
                                         username = imported.username
                                         password = imported.password
+                                        xmltvURL = imported.xmltvURL
                                         onSave(imported, syncWithICloud)
                                         if allowsCancel {
                                             dismiss()
@@ -4808,9 +5011,11 @@ private struct ProviderSettingsView: View {
                                     let isCurrent = profile.credentials.normalized == draft.normalized && !isDemoMode
                                     HStack(spacing: 8) {
                                         Button {
+                                            sourceType = profile.credentials.isM3U ? .m3u : .xtream
                                             server = profile.credentials.server
                                             username = profile.credentials.username
                                             password = profile.credentials.password
+                                            xmltvURL = profile.credentials.xmltvURL
                                             onSave(profile.credentials, syncWithICloud)
                                             if allowsCancel { dismiss() }
                                         } label: {
@@ -4821,7 +5026,7 @@ private struct ProviderSettingsView: View {
                                                     Text(profile.name)
                                                         .font(.system(size: 19, weight: .bold))
                                                         .lineLimit(1)
-                                                    Text(profile.credentials.username)
+                                                    Text(profile.credentials.isM3U ? "M3U Playlist" : profile.credentials.username)
                                                         .font(.system(size: 15))
                                                         .foregroundStyle(.secondary)
                                                         .lineLimit(1)
@@ -5460,6 +5665,7 @@ private struct SettingsView: View {
     let dismissedRecsCount: Int
     let onBack: () -> Void
     let onEditProvider: () -> Void
+    let onManageProfiles: () -> Void
     let onConfigureTaste: () -> Void
     let onResetDismissedRecs: () -> Void
     let onConfigurePIN: () -> Void
@@ -5468,9 +5674,11 @@ private struct SettingsView: View {
     let onUnhideAllCategories: () -> Void
     let onClearWatchHistory: () -> Void
     let onResetLearnedTimings: () -> Void
+    var activeProfileName: String = "Main"
 
     @State private var feedbackMessage: String?
     @State private var showAdvanced = false
+    @State private var showTraktSheet = false
     @FocusState private var focusedPrimaryButton: Bool
 
     private func t(_ key: String) -> String {
@@ -5669,14 +5877,21 @@ private struct SettingsView: View {
                             subtitle: t("Automatically selects a matching audio track when available"),
                             value: languageLabel(settings.preferredAudioLanguage)
                         ) {
-                            settings.preferredAudioLanguage = cycle(settings.preferredAudioLanguage, in: ["system", "ar", "en"])
+                            settings.preferredAudioLanguage = cycle(settings.preferredAudioLanguage, in: ["system", "ar", "en", "fr", "es", "de", "tr"])
                         }
                         settingRow(
                             title: t("Preferred Subtitles"),
                             subtitle: t("Default subtitle track selection on playback start"),
                             value: languageLabel(settings.preferredSubtitleLanguage, allowOff: true)
                         ) {
-                            settings.preferredSubtitleLanguage = cycle(settings.preferredSubtitleLanguage, in: ["off", "system", "ar", "en"])
+                            settings.preferredSubtitleLanguage = cycle(settings.preferredSubtitleLanguage, in: ["off", "system", "ar", "en", "fr", "es", "de", "tr"])
+                        }
+                        settingRow(
+                            title: t("Remember Track Languages"),
+                            subtitle: t("Automatically remember your chosen audio & subtitle language across episodes"),
+                            value: t(settings.rememberTrackLanguages ? "On" : "Off")
+                        ) {
+                            settings.rememberTrackLanguages.toggle()
                         }
                         settingRow(
                             title: t("Subtitle Size"),
@@ -5684,6 +5899,27 @@ private struct SettingsView: View {
                             value: t(settings.subtitleSize == "small" ? "Small" : (settings.subtitleSize == "large" ? "Large" : "Medium"))
                         ) {
                             settings.subtitleSize = cycle(settings.subtitleSize, in: ["small", "medium", "large"])
+                        }
+                        settingRow(
+                            title: t("Subtitle Color"),
+                            subtitle: t("Customize subtitle text color"),
+                            value: t(settings.subtitleColor.capitalized)
+                        ) {
+                            settings.subtitleColor = cycle(settings.subtitleColor, in: ["white", "yellow", "cyan", "green"])
+                        }
+                        settingRow(
+                            title: t("Subtitle Background"),
+                            subtitle: t("Subtitle backdrop box opacity for readability"),
+                            value: settings.subtitleBackgroundOpacity == 0 ? t("None") : (settings.subtitleBackgroundOpacity >= 180 ? "80%" : "50%")
+                        ) {
+                            settings.subtitleBackgroundOpacity = cycle(settings.subtitleBackgroundOpacity, in: [0, 128, 204])
+                        }
+                        settingRow(
+                            title: t("Default Playback Speed"),
+                            subtitle: t("Default VOD playback speed"),
+                            value: String(format: "%.2g×", settings.defaultPlaybackSpeed)
+                        ) {
+                            settings.defaultPlaybackSpeed = cycle(settings.defaultPlaybackSpeed, in: [0.75, 1.0, 1.25, 1.5, 2.0])
                         }
                         settingRow(
                             title: t("Low Data Mode"),
@@ -5729,6 +5965,13 @@ private struct SettingsView: View {
 
                     // 4. Family & Parental Controls
                     settingsSection(t("FAMILY & PARENTAL CONTROL"), icon: "lock.shield.fill") {
+                        settingRow(
+                            title: t("Profiles & Kids Mode"),
+                            subtitle: t("Separate Favourites, Watch History, and age limits per family member"),
+                            value: activeProfileName
+                        ) {
+                            onManageProfiles()
+                        }
                         settingRow(
                             title: t("Parental Control PIN"),
                             subtitle: t("Require a 4-digit PIN to unhide categories or play restricted movies"),
@@ -5835,6 +6078,41 @@ private struct SettingsView: View {
                                 settings.audioDelayMs = cycle(settings.audioDelayMs, in: [0, 100, 200, 300, 500, -500, -300, -200, -100])
                             }
                             settingRow(
+                                title: t("Broadcast Deinterlace"),
+                                subtitle: t("Smooth interlaced 1080i live TV sports broadcasts"),
+                                value: t(settings.deinterlaceMode == "on" ? "On (Yadif 2x)" : (settings.deinterlaceMode == "off" ? "Off" : "Auto"))
+                            ) {
+                                settings.deinterlaceMode = cycle(settings.deinterlaceMode, in: ["auto", "on", "off"])
+                            }
+                            settingRow(
+                                title: t("Audio Loudness Normalization"),
+                                subtitle: t("Night-mode volume leveling for quiet broadcast channels"),
+                                value: t(settings.audioNormalization ? "On" : "Off")
+                            ) {
+                                settings.audioNormalization.toggle()
+                            }
+                            settingRow(
+                                title: t("Default Audio Boost"),
+                                subtitle: t("Boost software gain on quiet live streams"),
+                                value: "\(settings.audioBoostPercent)%"
+                            ) {
+                                settings.audioBoostPercent = cycle(settings.audioBoostPercent, in: [100, 125, 150, 175, 200])
+                            }
+                            settingRow(
+                                title: t("Stream Diagnostics (Stats for Nerds)"),
+                                subtitle: t("Show resolution, codec, FPS, bitrate & dropped frames by default"),
+                                value: t(settings.showStreamStats ? "On" : "Off")
+                            ) {
+                                settings.showStreamStats.toggle()
+                            }
+                            settingRow(
+                                title: "Trakt.tv Sync",
+                                subtitle: t("Auto-scrobble movies and episodes to your Trakt account"),
+                                value: t(TraktConfigStore.load().isReady ? "Connected" : "Off")
+                            ) {
+                                showTraktSheet = true
+                            }
+                            settingRow(
                                 title: t("Player HUD Auto-Hide"),
                                 subtitle: t("How long controls stay visible before fading out"),
                                 value: "\(settings.hudAutoHideSeconds)s"
@@ -5923,6 +6201,9 @@ private struct SettingsView: View {
             DispatchQueue.main.async {
                 focusedPrimaryButton = true
             }
+        }
+        .sheet(isPresented: $showTraktSheet) {
+            TraktSettingsSheet()
         }
     }
 
@@ -6243,7 +6524,7 @@ private struct PlayerView: View {
     private enum Control: Hashable {
         case scrubber
         case previous, previousChapter, stepBack, playPause, goLive, stepForward, nextChapter, next
-        case chapters, mediaInfo, queueToggle, download, favourite, aspectOptions, trackOptions, close
+        case chapters, mediaInfo, queueToggle, download, favourite, lastChannel, aspectOptions, trackOptions, close
     }
 
     private let accentRed = Color(red: 1.0, green: 0.04, blue: 0.04)
@@ -6290,6 +6571,12 @@ private struct PlayerView: View {
     @State private var activeAspectRatio: String = "default"
     @State private var activeAudioDelayMs: Int = 0
     @State private var activeSubtitleDelayMs: Int = 0
+    @State private var activePlaybackSpeed: Double = 1.0
+    @State private var showDiagnosticsHUD: Bool = false
+    @State private var showExternalSubtitlesSheet: Bool = false
+    @State private var activeAudioBoostPercent: Int = 100
+    @State private var activeDeinterlaceMode: String = "auto"
+    @State private var forceSoftwareDecoder: Bool = false
     @State private var reconnectAttempt = 0
     @State private var reconnectTask: Task<Void, Never>?
     @State private var reconnectFailed = false
@@ -6336,6 +6623,7 @@ private struct PlayerView: View {
     let loadEPG: (() async -> [EPGProgram])?
     let onToggleFavourite: () -> Void
     let onPlaybackStarted: () -> Void
+    let onRecallLastChannel: (() -> Void)?
     let onProgressUpdate: (Double, Double, Bool) -> Void
     let onSnapshot: (Data) -> Void
     let onBack: () -> Void
@@ -6487,28 +6775,29 @@ private struct PlayerView: View {
 
     private func makeConfiguredMedia(forceFreshLive: Bool = false) -> VLCMedia? {
         let activeURL = effectivePlaybackURL
-        let media = VLCMedia(url: activeURL)
-        if !appSettings.hardwareDecoding {
-            media?.addOption(":avcodec-hw=none")
-        }
-        media?.addOption(":freetype-rel-fontsize=\(appSettings.subtitleFreetypeRelFontSize)")
+        guard let media = VLCMedia(url: activeURL) else { return nil }
+        var effectiveSettings = appSettings
+        effectiveSettings.hardwareDecoding = !forceSoftwareDecoder
+        effectiveSettings.deinterlaceMode = activeDeinterlaceMode
+        effectiveSettings.audioBoostPercent = activeAudioBoostPercent
+        OzVLCPlayerConfig.applyMediaOptions(
+            to: media,
+            settings: effectiveSettings,
+            isLive: !allowsSeeking,
+            useLowData: isUsingLowData
+        )
         if allowsSeeking && activeURL.pathExtension.lowercased() != "m3u8" {
             // VLC 4.0's native MKV demuxer opens extra HTTP Range connections without loading Cues and stalls on Xtream tokens
-            media?.addOption(":demux=avformat")
-        }
-        if isUsingLowData {
-            media?.addOption(":adaptive-logic=lowest")
-            media?.addOption(":adaptive-maxheight=480")
-            media?.addOption(":adaptive-maxwidth=854")
+            media.addOption(":demux=avformat")
         }
         if !allowsSeeking {
             let baseCaching = forceFreshLive ? 600 : appSettings.liveCachingMs
             let caching = isUsingLowData ? min(baseCaching, 1000) : baseCaching
-            media?.addOption(":network-caching=\(caching)")
-            media?.addOption(":live-caching=\(caching)")
+            media.addOption(":network-caching=\(caching)")
+            media.addOption(":live-caching=\(caching)")
         } else if isUsingLowData {
-            media?.addOption(":network-caching=800")
-            media?.addOption(":file-caching=600")
+            media.addOption(":network-caching=800")
+            media.addOption(":file-caching=600")
         }
         return media
     }
@@ -6602,8 +6891,32 @@ private struct PlayerView: View {
         player.audio?.isMuted = isApplyingResume
         player.media = makeConfiguredMedia(forceFreshLive: forceFreshLive)
         player.play()
+        var runtimeSettings = appSettings
+        runtimeSettings.deinterlaceMode = activeDeinterlaceMode
+        runtimeSettings.audioBoostPercent = activeAudioBoostPercent
+        OzVLCPlayerConfig.applyRuntimeSettings(to: player, settings: runtimeSettings, isLive: !allowsSeeking)
         if !silentReconnect {
             onPlaybackStarted()
+            if allowsSeeking {
+                let config = TraktConfigStore.load()
+                if config.isReady {
+                    let tTitle = title
+                    let imdb = mediaInfo?.imdbID
+                    let isEp = isSeriesPlayback
+                    Task.detached(priority: .utility) {
+                        await TraktScrobbler.scrobble(
+                            action: .start,
+                            title: tTitle,
+                            imdbID: imdb,
+                            isEpisode: isEp,
+                            season: nil,
+                            episode: nil,
+                            progressPercent: 1,
+                            config: config
+                        )
+                    }
+                }
+            }
         }
 
         startupTask = Task {
@@ -7651,6 +7964,16 @@ private struct PlayerView: View {
                                             onToggleFavourite()
                                         }
 
+                                        if let onRecallLastChannel {
+                                            iconTile(
+                                                .lastChannel,
+                                                systemImage: "arrow.uturn.backward.circle",
+                                                accessibilityLabel: L10n.t("Last Channel Recall", language: lang)
+                                            ) {
+                                                onRecallLastChannel()
+                                            }
+                                        }
+
                                         iconTile(
                                             .trackOptions,
                                             systemImage: "captions.bubble",
@@ -7850,8 +8173,23 @@ private struct PlayerView: View {
                 .allowsHitTesting(reconnectFailed)
             }
         }
+        .overlay(alignment: .topLeading) {
+            if showDiagnosticsHUD {
+                StreamDiagnosticsOverlay(player: player, hardwareDecoding: !forceSoftwareDecoder)
+                    .padding(.top, 52)
+                    .padding(.leading, 56)
+            }
+        }
         .sheet(isPresented: $showingAspectOptions) {
             tvPlayerOptionsSheet
+        }
+        .sheet(isPresented: $showExternalSubtitlesSheet) {
+            ExternalSubtitleSheet(
+                initialQuery: title,
+                imdbID: mediaInfo?.imdbID
+            ) { localURL, _ in
+                _ = player.addPlaybackSlave(localURL, type: .subtitle, enforce: true)
+            }
         }
         .confirmationDialog(L10n.t("Audio & Subtitles", language: lang), isPresented: $showingTrackOptions, titleVisibility: .visible) {
             ForEach(Array(audioTrackNames.enumerated()), id: \.offset) { index, name in
@@ -7859,21 +8197,41 @@ private struct PlayerView: View {
                 Button("\(prefix)\(L10n.format("Audio: {1}", name, language: lang))") {
                     if index < player.audioTracks.count {
                         player.audioTracks[index].isSelectedExclusively = true
+                        if appSettings.rememberTrackLanguages,
+                           let code = TrackLanguageMatcher.inferLanguageCode(from: name) {
+                            var updated = AppSettingsStore.load()
+                            updated.preferredAudioLanguage = code
+                            AppSettingsStore.save(updated)
+                        }
                     }
                 }
             }
             if !subtitleTrackNames.isEmpty {
                 Button(selectedSubtitleIndex == nil ? "✓ \(L10n.t("Subtitles Off", language: lang))" : L10n.t("Subtitles Off", language: lang)) {
                     player.deselectAllTextTracks()
+                    if appSettings.rememberTrackLanguages {
+                        var updated = AppSettingsStore.load()
+                        updated.preferredSubtitleLanguage = "off"
+                        AppSettingsStore.save(updated)
+                    }
                 }
                 ForEach(Array(subtitleTrackNames.enumerated()), id: \.offset) { index, name in
                     let prefix = selectedSubtitleIndex == index ? "✓ " : ""
                     Button("\(prefix)\(L10n.format("Subtitle: {1}", name, language: lang))") {
                         if index < player.textTracks.count {
                             player.textTracks[index].isSelectedExclusively = true
+                            if appSettings.rememberTrackLanguages,
+                               let code = TrackLanguageMatcher.inferLanguageCode(from: name) {
+                                var updated = AppSettingsStore.load()
+                                updated.preferredSubtitleLanguage = code
+                                AppSettingsStore.save(updated)
+                            }
                         }
                     }
                 }
+            }
+            Button(L10n.t("Search External Subtitles (.srt / .vtt)", language: lang)) {
+                showExternalSubtitlesSheet = true
             }
             Button(L10n.t("Cancel", language: lang), role: .cancel) {}
         }
@@ -7955,6 +8313,11 @@ private struct PlayerView: View {
             activeAspectRatio = appSettings.defaultAspectRatio
             activeAudioDelayMs = appSettings.audioDelayMs
             activeSubtitleDelayMs = 0
+            activePlaybackSpeed = appSettings.defaultPlaybackSpeed
+            showDiagnosticsHUD = appSettings.showStreamStats
+            activeAudioBoostPercent = appSettings.audioBoostPercent
+            activeDeinterlaceMode = appSettings.deinterlaceMode
+            forceSoftwareDecoder = !appSettings.hardwareDecoding
             forceFullQuality = false
             localDownloadedURL = url.isFileURL ? url : downloadManager.localMediaURL(section: playbackSection, itemID: playableItemID)
             reconnectAttempt = 0
@@ -8128,11 +8491,12 @@ private struct PlayerView: View {
             ? L10n.t("Auto (Default)", language: lang)
             : activeAspectRatio
 
-        return VStack(spacing: 28) {
+        return VStack(spacing: 24) {
             Text(L10n.t("Player Options", language: lang))
                 .font(.system(size: 38, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
 
+            ScrollView(.vertical) {
             VStack(spacing: 16) {
                 Button {
                     let idx = sleepOptions.firstIndex(of: currentSleepMinutes) ?? 0
@@ -8203,6 +8567,132 @@ private struct PlayerView: View {
                 }
                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
 
+                if allowsSeeking {
+                    let speedOptions = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+                    Button {
+                        let idx = speedOptions.firstIndex(where: { abs($0 - activePlaybackSpeed) < 0.02 }) ?? 2
+                        let next = speedOptions[(idx + 1) % speedOptions.count]
+                        activePlaybackSpeed = next
+                        player.rate = Float(next)
+                    } label: {
+                        HStack {
+                            Label(L10n.t("Playback Speed", language: lang), systemImage: "gauge.with.needle")
+                            Spacer()
+                            Text(String(format: "%.2g×", activePlaybackSpeed))
+                                .monospacedDigit()
+                                .foregroundStyle(.cyan)
+                        }
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
+                        .frame(width: 640)
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+                } else if let onRecallLastChannel {
+                    Button {
+                        showingAspectOptions = false
+                        onRecallLastChannel()
+                    } label: {
+                        HStack {
+                            Label(L10n.t("Last Channel Recall", language: lang), systemImage: "arrow.uturn.backward.circle")
+                            Spacer()
+                            Text(L10n.t("Switch", language: lang))
+                                .foregroundStyle(.cyan)
+                        }
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
+                        .frame(width: 640)
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+                }
+
+                Button {
+                    showDiagnosticsHUD.toggle()
+                } label: {
+                    HStack {
+                        Label(L10n.t("Stream Diagnostics", language: lang), systemImage: "waveform.path.ecg")
+                        Spacer()
+                        Text(L10n.t(showDiagnosticsHUD ? "On" : "Off", language: lang))
+                            .foregroundStyle(.cyan)
+                    }
+                    .font(.system(size: 26, weight: .semibold, design: .rounded))
+                    .frame(width: 640)
+                }
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+
+                Button {
+                    let boostOptions = [100, 125, 150, 175, 200]
+                    let idx = boostOptions.firstIndex(of: activeAudioBoostPercent) ?? 0
+                    let next = boostOptions[(idx + 1) % boostOptions.count]
+                    activeAudioBoostPercent = next
+                    player.audio?.volume = Int32(next)
+                } label: {
+                    HStack {
+                        Label(L10n.t("Audio Boost", language: lang), systemImage: "speaker.wave.3.fill")
+                        Spacer()
+                        Text("\(activeAudioBoostPercent)%")
+                            .monospacedDigit()
+                            .foregroundStyle(.cyan)
+                    }
+                    .font(.system(size: 26, weight: .semibold, design: .rounded))
+                    .frame(width: 640)
+                }
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+
+                if !allowsSeeking {
+                    Button {
+                        let modes = ["auto", "on", "off"]
+                        let idx = modes.firstIndex(of: activeDeinterlaceMode) ?? 0
+                        activeDeinterlaceMode = modes[(idx + 1) % modes.count]
+                        var rt = appSettings
+                        rt.deinterlaceMode = activeDeinterlaceMode
+                        OzVLCPlayerConfig.applyRuntimeSettings(to: player, settings: rt, isLive: true)
+                    } label: {
+                        HStack {
+                            Label(L10n.t("Deinterlace", language: lang), systemImage: "lines.measurement.horizontal")
+                            Spacer()
+                            Text(L10n.t(activeDeinterlaceMode == "on" ? "On (Yadif 2x)" : (activeDeinterlaceMode == "off" ? "Off" : "Auto"), language: lang))
+                                .foregroundStyle(.cyan)
+                        }
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
+                        .frame(width: 640)
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+                }
+
+                Button {
+                    forceSoftwareDecoder.toggle()
+                    showingAspectOptions = false
+                    startPlayback(
+                        startSeconds: allowsSeeking ? currentSeconds : 0,
+                        forceFreshLive: !allowsSeeking
+                    )
+                } label: {
+                    HStack {
+                        Label(L10n.t("Decoder Mode", language: lang), systemImage: "cpu")
+                        Spacer()
+                        Text(L10n.t(forceSoftwareDecoder ? "Software" : "Hardware", language: lang))
+                            .foregroundStyle(.cyan)
+                    }
+                    .font(.system(size: 26, weight: .semibold, design: .rounded))
+                    .frame(width: 640)
+                }
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+
+                Button {
+                    showingAspectOptions = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        showExternalSubtitlesSheet = true
+                    }
+                } label: {
+                    HStack {
+                        Label(L10n.t("External Subtitles", language: lang), systemImage: "captions.bubble")
+                        Spacer()
+                        Text(L10n.t("Search", language: lang))
+                            .foregroundStyle(.cyan)
+                    }
+                    .font(.system(size: 26, weight: .semibold, design: .rounded))
+                    .frame(width: 640)
+                }
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
+
                 if lowDataActive {
                     let qualityLabel = forceFullQuality
                         ? L10n.t("Full Quality", language: lang)
@@ -8227,6 +8717,9 @@ private struct PlayerView: View {
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 18))
                 }
             }
+            .padding(.vertical, 8)
+            }
+            .frame(maxHeight: 620)
 
             Button(L10n.t("Done", language: lang)) {
                 showingAspectOptions = false

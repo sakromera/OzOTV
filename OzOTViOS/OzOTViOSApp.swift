@@ -1,6 +1,36 @@
 import AVFoundation
+import CoreSpotlight
 import SwiftUI
 import UIKit
+import UserNotifications
+
+private final class OzNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = OzNotificationDelegate()
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let info = response.notification.request.content.userInfo
+        let channelName = (info["channelName"] as? String) ?? ""
+        let channelID = (info["channelID"] as? String) ?? ""
+        guard !channelName.isEmpty || !channelID.isEmpty else { return }
+        await MainActor.run {
+            NotificationCenter.default.post(
+                name: OzOTVLaunchNotification.playChannelName,
+                object: nil,
+                userInfo: ["channelName": channelName, "channelID": channelID]
+            )
+        }
+    }
+}
 
 @main
 struct OzOTViOSApp: App {
@@ -8,6 +38,7 @@ struct OzOTViOSApp: App {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback)
         try? session.setActive(true)
+        UNUserNotificationCenter.current().delegate = OzNotificationDelegate.shared
     }
 
     var body: some Scene {
@@ -55,6 +86,10 @@ private struct IOSRootView: View {
     @State private var showingFavouritesSheet = false
     @State private var showingDownloadsSheet = false
     @State private var showingTasteOnboarding = false
+    @State private var showingTVGuide = false
+    @State private var showingMultiView = false
+    @State private var showingCustomLists = false
+    @State private var showingProfilesSheet = false
     @State private var activePlayback: IOSPlaybackSession?
     @State private var pinMode: IOSPINPromptSheet.Mode?
     @State private var pendingUnlockedAction: (() -> Void)?
@@ -147,6 +182,7 @@ private struct IOSRootView: View {
                     tasteSummary: userStore.tasteProfile.summaryText(language: activeLanguage),
                     dismissedRecsCount: userStore.tasteProfile.dismissedItemIDs.count,
                     onEditProvider: { showingProviderSheet = true },
+                    onManageProfiles: { showingProfilesSheet = true },
                     onConfigureTaste: { showingTasteOnboarding = true },
                     onResetDismissedRecs: {
                         userStore.resetDismissedRecommendations()
@@ -162,9 +198,7 @@ private struct IOSRootView: View {
                     onRefreshLibrary: {
                         guard credentials.isComplete else { return }
                         await store.connect(
-                            server: credentials.server,
-                            username: credentials.username,
-                            password: credentials.password,
+                            credentials: credentials,
                             forceRefresh: true,
                             refreshIntervalHours: appSettings.libraryRefreshHours
                         )
@@ -180,7 +214,8 @@ private struct IOSRootView: View {
                     },
                     onResetLearnedTimings: {
                         userStore.clearSeriesSkipProfiles()
-                    }
+                    },
+                    activeProfileName: userStore.activeProfile.name
                 )
             }
             .tabItem { Label(t("Settings"), systemImage: "gearshape.fill") }
@@ -226,6 +261,63 @@ private struct IOSRootView: View {
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
         }
+        .sheet(isPresented: $showingTVGuide) {
+            TVGuideView(
+                store: store,
+                userLibrary: userStore,
+                credentials: credentials,
+                onPlayChannel: { channel, _ in
+                    launchPlayback(section: .live, item: channel, queue: store.items[.live] ?? [channel], startOverride: nil)
+                },
+                onPlayCatchUp: { channel, program, catchUpURL in
+                    var replayItem = channel
+                    replayItem.directSource = catchUpURL
+                    let titled = StreamItem(
+                        id: "catchup-\(channel.id)-\(Int(program.start.timeIntervalSince1970))",
+                        name: "\(channel.name) · \(program.title)",
+                        streamID: channel.streamID,
+                        categoryID: channel.categoryID,
+                        directSource: catchUpURL,
+                        artwork: channel.artwork
+                    )
+                    launchPlayback(section: .movies, item: titled, queue: [titled], startOverride: 0)
+                }
+            )
+            .environment(\.appLanguage, activeLanguage)
+            .environment(\.ozTheme, activeTheme)
+        }
+        .fullScreenCover(isPresented: $showingMultiView) {
+            MultiViewScreen(
+                store: store,
+                userLibrary: userStore,
+                credentials: credentials,
+                initialChannels: [],
+                onExpandChannel: { channel, _ in
+                    launchPlayback(section: .live, item: channel, queue: store.items[.live] ?? [channel], startOverride: nil)
+                }
+            )
+        }
+        .sheet(isPresented: $showingCustomLists) {
+            CustomChannelListsView(
+                store: store,
+                userLibrary: userStore,
+                credentials: credentials,
+                onPlayChannel: { channel, _ in
+                    launchPlayback(section: .live, item: channel, queue: store.items[.live] ?? [channel], startOverride: nil)
+                }
+            )
+        }
+        .sheet(isPresented: $showingProfilesSheet) {
+            UserProfilesSheet(
+                userLibrary: userStore,
+                parentalPIN: appSettings.parentalPIN
+            ) { _ in
+                userStore.refreshRecommendations(
+                    store: store,
+                    settings: userStore.effectiveSettingsForProfile(appSettings)
+                )
+            }
+        }
         .sheet(isPresented: $showingTasteOnboarding) {
             IOSTasteOnboardingSheet(
                 initialProfile: userStore.tasteProfile,
@@ -235,13 +327,13 @@ private struct IOSRootView: View {
                 hiddenCategoryKeys: userStore.hiddenCategoryKeys
             ) { updatedProfile in
                 userStore.updateTasteProfile(updatedProfile)
-                userStore.refreshRecommendations(store: store, settings: appSettings)
+                userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings))
             }
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
         }
-        .task(id: "\(store.lastLibrarySyncDate?.timeIntervalSince1970 ?? 0)-\(userStore.tasteProfile.updatedAt.timeIntervalSince1970)-\(userStore.watchHistory.count)-\(userStore.favourites.count)-\(userStore.watchLater.count)-\(userStore.hiddenCategoryKeys.count)-\(appSettings.maxMovieRating)-\(appSettings.hasParentalPIN)") {
-            userStore.refreshRecommendations(store: store, settings: appSettings)
+        .task(id: "\(store.lastLibrarySyncDate?.timeIntervalSince1970 ?? 0)-\(userStore.activeProfile.id)-\(userStore.tasteProfile.updatedAt.timeIntervalSince1970)-\(userStore.watchHistory.count)-\(userStore.favourites.count)-\(userStore.watchLater.count)-\(userStore.hiddenCategoryKeys.count)-\(appSettings.maxMovieRating)-\(appSettings.hasParentalPIN)") {
+            userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings))
         }
         .sheet(isPresented: Binding(get: { pinMode != nil }, set: { if !$0 { pinMode = nil; pendingUnlockedAction = nil } })) {
             if let mode = pinMode {
@@ -292,11 +384,41 @@ private struct IOSRootView: View {
                 SavedProvidersStore.upsert(credentials: synced, syncToICloud: false)
                 Task {
                     await store.connect(
-                        server: synced.server,
-                        username: synced.username,
-                        password: synced.password,
+                        credentials: synced,
                         refreshIntervalHours: appSettings.libraryRefreshHours
                     )
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: OzOTVLaunchNotification.playChannelName)) { note in
+            let channelID = (note.userInfo?["channelID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let query = (note.userInfo?["channelName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let live = store.items[.live] ?? []
+            if !channelID.isEmpty, let exact = live.first(where: { $0.id == channelID || $0.streamID == channelID }) {
+                launchPlayback(section: .live, item: exact, queue: live, startOverride: nil)
+            } else if !query.isEmpty, let match = live.first(where: { $0.name.localizedCaseInsensitiveContains(query) }) {
+                launchPlayback(section: .live, item: match, queue: live, startOverride: nil)
+            } else if !query.isEmpty {
+                selectedTab = .live
+                liveSearchText = query
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: OzOTVLaunchNotification.resumeWatchingName)) { _ in
+            if let latest = userStore.continueWatching.first {
+                playHistoryEntry(latest, startFromBeginning: false)
+            }
+        }
+        .onContinueUserActivity(CSSearchableItemActionType) { activity in
+            guard let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String else { return }
+            if id.hasPrefix("ozotv-dl::") {
+                let dlID = String(id.dropFirst("ozotv-dl::".count))
+                if let dl = downloadManager.downloads.first(where: { $0.id == dlID }) {
+                    playDownloadedEntry(dl)
+                }
+            } else if id.hasPrefix("ozotv-fav::") {
+                let parts = id.split(separator: "::").map(String.init)
+                if parts.count == 3, let fav = userStore.favourites.first(where: { $0.section.id == parts[1] && $0.item.id == parts[2] }) {
+                    launchPlayback(section: fav.section, item: fav.item, queue: [fav.item], startOverride: nil)
                 }
             }
         }
@@ -316,9 +438,7 @@ private struct IOSRootView: View {
                !LibraryCacheStore.isFresh(savedAt: lastSync, refreshIntervalHours: appSettings.libraryRefreshHours) {
                 Task {
                     await store.connect(
-                        server: credentials.server,
-                        username: credentials.username,
-                        password: credentials.password,
+                        credentials: credentials,
                         refreshIntervalHours: appSettings.libraryRefreshHours,
                         lowDataActive: isLowDataActive
                     )
@@ -334,6 +454,7 @@ private struct IOSRootView: View {
                 SavedProvidersStore.upsert(credentials: credentials, syncToICloud: syncWithICloud)
             }
             userStore.syncFromICloud()
+            userStore.indexSpotlightItems(downloads: downloadManager.downloads)
             refreshLANShareState()
 
             if !didApplyStartTab {
@@ -347,9 +468,7 @@ private struct IOSRootView: View {
 
             if credentials.isComplete {
                 await store.connect(
-                    server: credentials.server,
-                    username: credentials.username,
-                    password: credentials.password,
+                    credentials: credentials,
                     refreshIntervalHours: appSettings.libraryRefreshHours,
                     lowDataActive: isLowDataActive
                 )
@@ -526,9 +645,7 @@ private struct IOSRootView: View {
                     guard credentials.isComplete else { return }
                     await Task {
                         await store.connect(
-                            server: credentials.server,
-                            username: credentials.username,
-                            password: credentials.password,
+                            credentials: credentials,
                             forceRefresh: true,
                             refreshIntervalHours: appSettings.libraryRefreshHours
                         )
@@ -546,6 +663,14 @@ private struct IOSRootView: View {
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showingProfilesSheet = true
+                } label: {
+                    Image(systemName: userStore.activeProfile.avatarSymbol)
+                        .foregroundStyle(userStore.activeProfile.isKids ? .orange : .primary)
+                }
+                .accessibilityLabel(t("Profiles"))
+
                 Button {
                     showingDownloadsSheet = true
                 } label: {
@@ -1157,12 +1282,18 @@ private struct IOSRootView: View {
     ) -> some View {
         let query = searchText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let allCategories = store.categories[section] ?? []
-        let visibleCategories = HiddenCategories.visibleCategories(
+        let rawVisibleCategories = HiddenCategories.visibleCategories(
             from: allCategories,
             in: section,
             hiddenKeys: userStore.hiddenCategoryKeys,
             includeHidden: showHidden.wrappedValue
         )
+        let visibleCategories = rawVisibleCategories.sorted { lhs, rhs in
+            let lPinned = userStore.isPinnedCategory(lhs.id, in: section)
+            let rPinned = userStore.isPinnedCategory(rhs.id, in: section)
+            if lPinned != rPinned { return lPinned }
+            return false
+        }
         let hiddenCount = allCategories.count - HiddenCategories.visibleCategories(
             from: allCategories,
             in: section,
@@ -1186,6 +1317,7 @@ private struct IOSRootView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 12)], spacing: 12) {
                         ForEach(visibleCategories) { cat in
                             let isHidden = userStore.isCategoryHidden(cat.id, in: section)
+                            let isPinned = userStore.isPinnedCategory(cat.id, in: section)
                             NavigationLink(value: IOSCategoryRoute(section: section, category: cat)) {
                                 IOSCategoryCard(
                                     category: cat,
@@ -1193,9 +1325,24 @@ private struct IOSRootView: View {
                                     summary: previews[cat.id],
                                     isHidden: isHidden
                                 )
+                                .overlay(alignment: .topLeading) {
+                                    if isPinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(activeTheme.accent)
+                                            .padding(6)
+                                            .background(.black.opacity(0.65), in: Circle())
+                                            .padding(6)
+                                    }
+                                }
                             }
                             .buttonStyle(.plain)
                             .contextMenu {
+                                Button {
+                                    userStore.togglePinnedCategory(cat.id, in: section)
+                                } label: {
+                                    Label(isPinned ? t("Unpin Category") : t("Pin Category to Top"), systemImage: isPinned ? "pin.slash" : "pin")
+                                }
                                 Button {
                                     userStore.toggleCategoryHidden(cat.id, in: section)
                                 } label: {
@@ -1210,9 +1357,7 @@ private struct IOSRootView: View {
                     guard credentials.isComplete else { return }
                     await Task {
                         await store.connect(
-                            server: credentials.server,
-                            username: credentials.username,
-                            password: credentials.password,
+                            credentials: credentials,
                             forceRefresh: true,
                             refreshIntervalHours: appSettings.libraryRefreshHours
                         )
@@ -1224,8 +1369,30 @@ private struct IOSRootView: View {
         .navigationTitle(section.localizedName(in: activeLanguage))
         .searchable(text: searchText, prompt: section.localizedName(in: activeLanguage))
         .toolbar {
-            if hiddenCount > 0 {
-                ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if section == .live && (credentials.isComplete || store.isDemoMode) {
+                    Button {
+                        showingTVGuide = true
+                    } label: {
+                        Image(systemName: "calendar.day.timeline.left")
+                    }
+                    .accessibilityLabel(t("TV Guide"))
+
+                    Button {
+                        showingMultiView = true
+                    } label: {
+                        Image(systemName: "rectangle.split.2x2")
+                    }
+                    .accessibilityLabel(t("Multi-View"))
+
+                    Button {
+                        showingCustomLists = true
+                    } label: {
+                        Image(systemName: "list.star")
+                    }
+                    .accessibilityLabel(t("Custom Channel Lists"))
+                }
+                if hiddenCount > 0 {
                     Button {
                         showHidden.wrappedValue.toggle()
                     } label: {
@@ -1294,36 +1461,54 @@ private struct IOSRootView: View {
     private var favouritesSheet: some View {
         NavigationStack {
             List {
-                ForEach(userStore.favourites) { fav in
-                    Button {
-                        showingFavouritesSheet = false
-                        if fav.section == .live {
-                            launchPlayback(section: .live, item: fav.item, queue: store.items[.live] ?? [fav.item], startOverride: nil)
-                        } else if fav.section == .movies {
-                            launchPlayback(section: .movies, item: fav.item, queue: [fav.item], startOverride: nil)
-                        } else {
-                            // Open Series tab or resume last watched episode if available
-                            if let saved = userStore.historyEntry(for: fav.item.id, in: .series), let ep = saved.episode {
-                                launchPlayback(section: .series, item: ep, parentSeries: fav.item, seasonNumber: saved.seasonNumber, queue: [ep], startOverride: nil)
+                ForEach(Array(userStore.favourites.enumerated()), id: \.element.id) { idx, fav in
+                    HStack(spacing: 12) {
+                        Button {
+                            showingFavouritesSheet = false
+                            if fav.section == .live {
+                                launchPlayback(section: .live, item: fav.item, queue: store.items[.live] ?? [fav.item], startOverride: nil)
+                            } else if fav.section == .movies {
+                                launchPlayback(section: .movies, item: fav.item, queue: [fav.item], startOverride: nil)
                             } else {
-                                selectedTab = .series
-                                seriesSearchText = fav.item.name
+                                if let saved = userStore.historyEntry(for: fav.item.id, in: .series), let ep = saved.episode {
+                                    launchPlayback(section: .series, item: ep, parentSeries: fav.item, seasonNumber: saved.seasonNumber, queue: [ep], startOverride: nil)
+                                } else {
+                                    selectedTab = .series
+                                    seriesSearchText = fav.item.name
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                IOSArtworkImage(url: fav.item.artwork, title: fav.item.name, aspectRatio: fav.section == .live ? 16 / 10 : 2 / 3)
+                                    .frame(width: 46)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(fav.item.name).font(.subheadline.weight(.semibold))
+                                    Text(fav.section.localizedName(in: activeLanguage))
+                                        .font(.caption)
+                                        .foregroundStyle(activeTheme.accent)
+                                }
                             }
                         }
-                    } label: {
-                        HStack(spacing: 12) {
-                            IOSArtworkImage(url: fav.item.artwork, title: fav.item.name, aspectRatio: fav.section == .live ? 16 / 10 : 2 / 3)
-                                .frame(width: 46)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(fav.item.name).font(.subheadline.weight(.semibold))
-                                Text(fav.section.localizedName(in: activeLanguage))
-                                    .font(.caption)
-                                    .foregroundStyle(activeTheme.accent)
+                        .foregroundStyle(.primary)
+                        Spacer()
+                        if idx > 0 {
+                            Button {
+                                userStore.moveFavourite(from: idx, to: idx - 1)
+                            } label: {
+                                Image(systemName: "arrow.up").font(.caption)
                             }
+                            .buttonStyle(.borderless)
+                        }
+                        if idx < userStore.favourites.count - 1 {
+                            Button {
+                                userStore.moveFavourite(from: idx, to: idx + 1)
+                            } label: {
+                                Image(systemName: "arrow.down").font(.caption)
+                            }
+                            .buttonStyle(.borderless)
                         }
                     }
-                    .foregroundStyle(.primary)
                     .swipeActions {
                         Button(role: .destructive) {
                             userStore.toggleFavourite(fav.item, in: fav.section, playbackURLProvider: resolvePlaybackURL)
@@ -1384,9 +1569,7 @@ private struct IOSRootView: View {
         refreshLANShareState()
         Task {
             await store.connect(
-                server: credentials.server,
-                username: credentials.username,
-                password: credentials.password,
+                credentials: credentials,
                 forceRefresh: true,
                 refreshIntervalHours: appSettings.libraryRefreshHours
             )
@@ -1439,12 +1622,15 @@ private struct IOSRootView: View {
     }
 
     private func requireParentalPIN(_ action: @escaping () -> Void) {
-        guard appSettings.hasParentalPIN else {
+        if appSettings.hasParentalPIN {
+            pendingUnlockedAction = action
+            pinMode = .unlock
+        } else if userStore.activeProfile.isKids {
+            // In Kids Mode without a PIN, open Profiles so an adult can switch profiles instead of bypassing restriction
+            showingProfilesSheet = true
+        } else {
             action()
-            return
         }
-        pendingUnlockedAction = action
-        pinMode = .unlock
     }
 }
 

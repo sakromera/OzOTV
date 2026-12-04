@@ -985,7 +985,108 @@ enum LibrarySearchTests {
         precondition(decodedCell.downloadOverCellular)
         precondition(!legacySettings.downloadOverCellular)
 
-        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later & downloads: all checks passed.")
+        // Extended Features: M3U + XMLTV + Catch-Up + TV Guide + Custom Lists + Zapper + Profiles + Handoff + Diagnostics
+        let sampleM3U = """
+        #EXTM3U url-tvg="https://epg.example.com/guide.xml.gz"
+        #EXTINF:-1 tvg-id="bein1.qa" tvg-logo="https://img.example.com/bein.png" group-title="Live Sports" catchup="default" catchup-days="5",beIN Sports 1 HD
+        https://live.example.com/bein1.m3u8
+        #EXTINF:-1 group-title="VOD Movies",Dune Part Two (2024)
+        https://vod.example.com/movie/dune2.mp4
+        #EXTINF:-1 group-title="Drama Series",Andor S01E01
+        https://vod.example.com/series/andor_s01e01.mkv
+        """
+        let m3uRes = M3UParser.parse(sampleM3U)
+        precondition(m3uRes.embeddedEPGURL?.absoluteString == "https://epg.example.com/guide.xml.gz")
+        precondition(m3uRes.live.count == 1 && m3uRes.live[0].epgChannelID == "bein1.qa" && m3uRes.live[0].supportsCatchUp)
+        precondition(m3uRes.movies.count == 1 && m3uRes.movies[0].name == "Dune Part Two (2024)")
+        precondition(m3uRes.series.count == 1 && m3uRes.series[0].name == "Andor S01E01")
+        let m3uCreds = ProviderCredentials(server: "https://example.com/list.m3u", username: "", password: "", sourceType: .m3u, xmltvURL: "https://epg.example.com/epg.xml")
+        precondition(m3uCreds.isM3U && m3uCreds.isComplete)
+
+        let xmltvSample = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <tv>
+          <programme start="20261204140000 +0000" stop="20261204160000 +0000" channel="bein1.qa">
+            <title>Champions League Live</title>
+            <desc>Group stage matchday</desc>
+          </programme>
+        </tv>
+        """
+        let xmltvMap = XMLTVParser.parse(data: Data(xmltvSample.utf8))
+        precondition(xmltvMap["bein1.qa"]?.first?.title == "Champions League Live")
+
+        let archiveItem: StreamItem = try decode(#"{"stream_id": 99, "name": "Sky Sports", "epg_channel_id": "sky.uk", "tv_archive": 1, "tv_archive_duration": 3}"#)
+        precondition(archiveItem.supportsCatchUp && archiveItem.tvArchiveDurationDays == 3)
+        let pastStart = Date(timeIntervalSince1970: 1_764_800_000)
+        let pastProg = EPGProgram(id: "p1", title: "Match Replay", description: "", start: pastStart, end: pastStart.addingTimeInterval(5400))
+        let xtCreds = ProviderCredentials(server: "https://tv.example.com", username: "alice", password: "secret")
+        let catchUpURL = CatchUpURLBuilder.buildURL(for: archiveItem, program: pastProg, credentials: xtCreds)
+        precondition(catchUpURL?.absoluteString.contains("/timeshift/alice/secret/90/") == true)
+        precondition(catchUpURL?.absoluteString.hasSuffix("/99.ts") == true)
+
+        let timeline = TVGuideTimeline(anchor: pastStart.addingTimeInterval(1800), hoursBack: 2, hoursAhead: 6, slotMinutes: 30)
+        precondition(timeline.slotDates.count == 16)
+        precondition(timeline.clampedFrame(for: pastProg, pointsPerMinute: 4.0) != nil)
+
+        var customLists = [CustomChannelList(id: "l1", name: "Match Day", channelIDs: [])]
+        customLists = CustomChannelListManager.adding(channelID: "c1", to: "l1", in: customLists)
+        customLists = CustomChannelListManager.adding(channelID: "c2", to: "l1", in: customLists)
+        customLists = CustomChannelListManager.movingChannel(in: "l1", from: 1, to: 0, in: customLists)
+        precondition(customLists[0].channelIDs == ["c2", "c1"])
+        var recall = LastChannelRecall()
+        recall.recordTune(to: "c1")
+        recall.recordTune(to: "c2")
+        precondition(recall.previousChannelID == "c1" && recall.currentChannelID == "c2")
+
+        precondition(UserProfile.mainDefault.storagePrefix == "")
+        precondition(UserProfile.kidsTemplate.storagePrefix == "profile.kids." && UserProfile.kidsTemplate.isKids)
+
+        let handoff = HandoffPlaybackPayload(
+            item: m1,
+            section: .movies,
+            playbackURLString: "https://tv.example.com/movie/u/p/m1.mp4",
+            positionSeconds: 420,
+            senderName: "Sakr iPhone",
+            seriesTitle: nil,
+            seasonNumber: nil,
+            episodeNumber: nil,
+            sentAt: .now
+        )
+        let encodedHandoff = NearbySyncEnvelope.encode(.handoff(handoff))!
+        if case let .handoff(decodedHandoff)? = NearbySyncEnvelope.decode(from: encodedHandoff) {
+            precondition(decodedHandoff.item.id == m1.id && decodedHandoff.positionSeconds == 420)
+        } else {
+            preconditionFailure("Expected handoff message")
+        }
+        let legacyRawCredsData = try JSONEncoder().encode(xtCreds)
+        if case let .credentials(decodedLegacy)? = NearbySyncEnvelope.decode(from: legacyRawCredsData) {
+            precondition(decodedLegacy.username == "alice")
+        } else {
+            preconditionFailure("Expected backwards-compatible raw credentials decode")
+        }
+
+        let hevcFourCC: UInt32 = 0x63766568 // "hevc" little-endian
+        let ac3FourCC: UInt32 = 0x20323561  // "a52 " little-endian (trailing space)
+        let dtsFourCC: UInt32 = 0x20737464  // "dts " little-endian (trailing space)
+        precondition(StreamDiagnosticsFormatter.fourCCName(hevcFourCC) == "HEVC (H.265)")
+        precondition(StreamDiagnosticsFormatter.fourCCName(ac3FourCC) == "AC-3")
+        precondition(StreamDiagnosticsFormatter.fourCCName(dtsFourCC) == "DTS")
+        precondition(XMLTVParser.parseDate("20261204160000 +0200") == XMLTVParser.parseDate("20261204140000 +0000"))
+        precondition(StreamDiagnosticsFormatter.formatChannels(6) == "5.1")
+        precondition(StreamDiagnosticsFormatter.formatFPS(num: 60000, den: 1001) == "59.94 fps")
+        precondition(TrackLanguageMatcher.inferLanguageCode(from: "Track 2 - Français [FR]") == "fr")
+
+        let acctInfo = XtreamAccountInfo.decode(from: Data(#"{"user_info":{"status":"Active","max_connections":"2","active_cons":"1"}}"#.utf8))
+        precondition(acctInfo?.maxConnections == 2 && acctInfo?.activeConnections == 1)
+
+        var extSettings = AppSettings.default
+        extSettings.subtitleColor = "yellow"
+        extSettings.deinterlaceMode = "on"
+        extSettings.audioBoostPercent = 150
+        let decodedExt = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(extSettings))
+        precondition(decodedExt.subtitleFreetypeColorRGB == 0xFFFF00 && decodedExt.deinterlaceMode == "on" && decodedExt.audioBoostPercent == 150)
+
+        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later, downloads, M3U/XMLTV, catch-up, TV guide, custom lists, profiles, handoff & diagnostics: all checks passed.")
     }
 
     private static func decode<T: Decodable>(_ json: String) throws -> T {

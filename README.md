@@ -12,7 +12,13 @@ Native SwiftUI media player for **Apple TV (tvOS)**, **iPhone**, and **iPad (iOS
 - **YouTube-style player HUD** on both Apple TV and iPhone/iPad with edge-to-edge scrubber, chapter tick marks, and an on-demand **Episodes / Channels** carousel below the controls (hidden by default; slides up cleanly on toggle).
 - **Responsive tvOS scrubbing:** Continuous Siri Remote trackpad pan with velocity scaling plus duration-aware accelerated D-pad scrubbing, live delta tooltip, and idle Left/Right quick-skip.
 - **Mobile touch controls (iPhone & iPad):** Picture-in-Picture (native `VLCPictureInPictureDrawable`), AirPlay audio route picker, double-tap seek with ripple, press-and-hold 2× VOD speed, left/right vertical swipe for brightness & volume, haptic feedback, and **Screen Lock**.
-- **Lean Cinema Options:** Sleep Timer, Audio Delay (`±50ms`), Subtitle Delay (`±100ms`), Subtitle Size (`Small`/`Medium`/`Large`), Aspect Ratio, and multi-track Audio & Subtitle switching.
+- **Lean Cinema Options & Broadcast Tuning:** Sleep Timer, Playback Speed (`0.5×–2×`), Audio Delay (`±50ms`), Subtitle Delay (`±100ms`), Subtitle Size/Color/Background, Aspect Ratio, multi-track Audio & Subtitle switching with auto-remembered languages, External Subtitle search (OpenSubtitles) & `.srt`/`.vtt` side-loading, Broadcast Deinterlace (`Auto`/`Off`/`Yadif 2x`), Audio Loudness Normalization & Boost (`100%–200%`), Software Decoder fallback, and live **Stream Diagnostics ("Stats for Nerds")**.
+- **Send to Apple TV (Bonjour Handoff):** Push the currently playing Live channel, Movie, or Episode (at its exact timestamp) from iPhone/iPad straight to Apple TV over local Wi-Fi for native VLCKit 4K playback.
+- **Multi-View Split Screen:** Watch 2, 3 (`1+2`), or 4 (`2×2`) live channels simultaneously on Apple TV & iPad/iPhone with tap/click audio focus switching and Xtream `max_connections` awareness.
+- **TV Guide Grid, Catch-Up TV & Program Reminders:** Full horizontal EPG timeline, Xtream/M3U Catch-Up timeshift replay for past programs, and iOS local notification reminders (`5m` before start).
+- **M3U / M3U8 Playlists & XMLTV EPG:** Connect either Xtream Codes accounts or M3U/M3U8 playlist URLs / local `.m3u` files with optional `.xml` / `.xml.gz` XMLTV EPG feeds.
+- **Custom Channel Lists, Pinned Categories & Instant Zapping:** Organize and reorder custom Live TV folders, reorder Favourites, pin categories to the top, and jump back instantly with **Last Channel Recall**.
+- **Multi-User & Kids Profiles:** Separate Watch History, Favourites, Watch Later, Custom Lists, and age limits per profile (with Parental PIN protection when exiting Kids Mode), plus optional **Trakt.tv** scrobbling and iOS **Siri App Intents + Spotlight** search.
 - **Chapter Navigation & Auto-Play Next:** Automatic chapter jump buttons & jump list when offered by the stream, plus clean end-of-episode auto-advance without intrusive credits popups.
 - **Smart Auto-Reconnect:** Quiet exponential-backoff reconnect (`1.5s → 3s → 6s`) on unexpected drops with a fallback **Retry** button.
 - **Low Data Mode (Auto-Switch):** `Off` / `Auto (Cellular / System)` / `Always On` — automatically plays lower-quality `SD`/`LOW`/`HD` sibling streams when available, caps adaptive HLS streams (`480p`), disables tvOS focus previews and automatic background refreshes, and lets you toggle **Full Quality** per stream in Player Options.
@@ -67,7 +73,7 @@ xcodebuild -project "OzOTV Project.xcodeproj" -scheme OzOTViOS -configuration Re
 Core library logic (search, watch history, continue watching, live edge tracking, EPG parsing, Up Next, localization, Top Shelf curation, disk cache, chapter navigation, scrubber math, iCloud merge, auto-reconnect policy, multi-provider store, and demo catalog) runs via a fast standalone Swift test binary:
 
 ```bash
-swiftc -parse-as-library OzOTV/Library.swift OzOTV/Localization.swift Tests/LibrarySearchTests.swift -o /tmp/ozotv-tests \
+swiftc -parse-as-library OzOTV/Library.swift OzOTV/ExtendedFeatures.swift OzOTV/Localization.swift Tests/LibrarySearchTests.swift -o /tmp/ozotv-tests -lz \
   && /tmp/ozotv-tests \
   && rm -f /tmp/ozotv-tests
 ```
