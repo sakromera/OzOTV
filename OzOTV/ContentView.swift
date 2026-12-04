@@ -1483,16 +1483,17 @@ struct ContentView: View {
 
             Spacer(minLength: 20)
 
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 Button {
                     lastFocusedHomeTarget = .search
                     showingSearchOverlay = true
                 } label: {
-                    Label(t("Search"), systemImage: "magnifyingglass")
+                    Image(systemName: "magnifyingglass")
                         .font(.system(size: 24, weight: .semibold))
                 }
-                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 13))
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
                 .focused($focusedHomeTarget, equals: .search)
+                .accessibilityLabel(t("Search"))
 
                 Button {
                     lastFocusedHomeTarget = .downloads
@@ -1502,19 +1503,22 @@ struct ContentView: View {
                 } label: {
                     let dlCount = downloadManager.downloads.count
                     let activeCount = downloadManager.activeDownloadCount
-                    HStack(spacing: 9) {
+                    HStack(spacing: 8) {
                         Image(systemName: activeCount > 0 ? "arrow.down.circle.fill" : "arrow.down.circle")
                             .foregroundStyle((dlCount > 0 || activeCount > 0) ? activeTheme.accent : .white)
-                        Text(
-                            activeCount > 0
-                                ? "\(t("Downloads")) (\(activeCount)↓)"
-                                : (dlCount > 0 ? "\(t("Downloads")) (\(dlCount))" : t("Downloads"))
-                        )
+                        if activeCount > 0 {
+                            Text("\(activeCount)↓")
+                                .font(.system(size: 20, weight: .bold).monospacedDigit())
+                        } else if dlCount > 0 {
+                            Text("\(dlCount)")
+                                .font(.system(size: 20, weight: .bold).monospacedDigit())
+                        }
                     }
                     .font(.system(size: 24, weight: .semibold))
                 }
-                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 13))
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
                 .focused($focusedHomeTarget, equals: .downloads)
+                .accessibilityLabel(t("Downloads"))
 
                 Button {
                     lastFocusedHomeTarget = .favourites
@@ -1522,15 +1526,19 @@ struct ContentView: View {
                     searchText = ""
                     showingFavourites = true
                 } label: {
-                    HStack(spacing: 9) {
+                    HStack(spacing: 8) {
                         Image(systemName: favouriteCount > 0 ? "heart.fill" : "heart")
                             .foregroundStyle(favouriteCount > 0 ? .pink : .white)
-                        Text(favouriteCount > 0 ? tf("Favourites ({1})", "\(favouriteCount)") : t("Favourites"))
+                        if favouriteCount > 0 {
+                            Text("\(favouriteCount)")
+                                .font(.system(size: 20, weight: .bold).monospacedDigit())
+                        }
                     }
                     .font(.system(size: 24, weight: .semibold))
                 }
-                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 13))
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
                 .focused($focusedHomeTarget, equals: .favourites)
+                .accessibilityLabel(t("Favourites"))
 
                 Button {
                     showingProfiles = true
@@ -1540,6 +1548,7 @@ struct ContentView: View {
                         .foregroundStyle(userStore.activeProfile.isKids ? .orange : .white)
                 }
                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
+                .accessibilityLabel(t("Profiles"))
 
                 Button {
                     lastFocusedHomeTarget = .provider
@@ -1547,17 +1556,123 @@ struct ContentView: View {
                     searchText = ""
                     showingAppSettings = true
                 } label: {
-                    Label(t("Settings"), systemImage: "gearshape.fill")
+                    Image(systemName: "gearshape.fill")
                         .font(.system(size: 24, weight: .semibold))
                 }
-                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 13))
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
                 .focused($focusedHomeTarget, equals: .provider)
+                .accessibilityLabel(t("Settings"))
             }
         }
         .padding(.horizontal, 54)
         .padding(.top, 24)
         .padding(.bottom, 10)
         .focusSection()
+    }
+
+    @ViewBuilder
+    private var tvCinemaHeroBanner: some View {
+        if let entry = userStore.continueWatching.first {
+            let heroURL = entry.item.backdrop ?? entry.item.artwork
+            let subtitle: String = {
+                if let ep = entry.episode {
+                    let s = entry.seasonNumber.map { "S\($0) · " } ?? ""
+                    return "\(s)\(ep.episodeTitle())"
+                }
+                return entry.section.localizedName(in: activeLanguage)
+            }()
+            ZStack(alignment: .bottomLeading) {
+                GeometryReader { geo in
+                    if let heroURL {
+                        AsyncImage(url: heroURL) { phase in
+                            if case .success(let img) = phase {
+                                img.resizable().scaledToFill()
+                                    .frame(width: geo.size.width, height: geo.size.height)
+                                    .clipped()
+                            } else {
+                                Color(red: 0.08, green: 0.11, blue: 0.18)
+                            }
+                        }
+                    } else {
+                        Color(red: 0.08, green: 0.11, blue: 0.18)
+                    }
+                }
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.45), .black.opacity(0.92)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                LinearGradient(
+                    colors: [.black.opacity(0.82), .black.opacity(0.25), .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Text(t("Continue Watching").uppercased())
+                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(activeTheme.accent, in: Capsule())
+                        if let rating = TopShelfEntry.formatRating(entry.item.rating) {
+                            Text("★ \(rating)")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.yellow)
+                        }
+                    }
+                    Text(entry.item.name)
+                        .font(.system(size: 42, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .lineLimit(1)
+
+                    if let prog = entry.progress, prog > 0.01 {
+                        ProgressView(value: prog)
+                            .tint(activeTheme.accent)
+                            .frame(maxWidth: 460)
+                    }
+
+                    HStack(spacing: 18) {
+                        Button {
+                            resumeHistoryEntry(entry, startFromBeginning: false)
+                        } label: {
+                            Label(t("Resume"), systemImage: "play.fill")
+                                .font(.system(size: 24, weight: .bold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 28, verticalPadding: 14))
+
+                        if entry.section == .movies || entry.section == .series {
+                            Button {
+                                if entry.section == .movies {
+                                    selectedMovie = entry.item
+                                    selectedMovieQueue = [entry.item]
+                                } else {
+                                    selectedSeries = entry.item
+                                }
+                            } label: {
+                                Label(t("Details"), systemImage: "info.circle")
+                                    .font(.system(size: 24, weight: .semibold))
+                            }
+                            .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(36)
+            }
+            .frame(height: 310)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .strokeBorder(.white.opacity(0.14), lineWidth: 1.5)
+            )
+            .focusSection()
+        }
     }
 
     private var homeScreen: some View {
@@ -1572,8 +1687,12 @@ struct ContentView: View {
         let compactHero = hasContinueWatching || !watchLaterEntries.isEmpty || downloadManager.hasAnyItems || !recs.isEmpty || showPersonalizeBanner
 
         return ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 30) {
-                HStack(spacing: 32) {
+            VStack(alignment: .leading, spacing: 26) {
+                if hasContinueWatching {
+                    tvCinemaHeroBanner
+                }
+
+                HStack(spacing: 28) {
                     ForEach(LibrarySection.allCases) { section in
                         let itemCount = store.items[section]?.count ?? 0
                         let sectionCategoryCount = store.categories[section]?.count ?? 0
@@ -1592,8 +1711,8 @@ struct ContentView: View {
                                 subtitle: itemCount > 0
                                     ? tf("{1} titles · {2} categories", itemCount.formatted(), sectionCategoryCount.formatted())
                                     : (store.isLoading ? tf("Loading {1}…", localizedSection) : tf("Browse {1}", localizedSection)),
-                                minHeight: compactHero ? 235 : 330,
-                                maxHeight: compactHero ? 255 : 360
+                                minHeight: hasContinueWatching ? 168 : (compactHero ? 235 : 330),
+                                maxHeight: hasContinueWatching ? 186 : (compactHero ? 255 : 360)
                             )
                         }
                         .buttonStyle(.card)
@@ -2455,32 +2574,6 @@ struct ContentView: View {
                     ProgressView().tint(activeTheme.accent)
                 }
 
-                if section == .live {
-                    Button {
-                        showingTVGuide = true
-                    } label: {
-                        Label(t("TV Guide"), systemImage: "calendar.day.timeline.left")
-                            .font(.system(size: 21, weight: .semibold))
-                    }
-                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 18, verticalPadding: 12))
-
-                    Button {
-                        showingMultiView = true
-                    } label: {
-                        Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
-                            .font(.system(size: 21, weight: .semibold))
-                    }
-                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 18, verticalPadding: 12))
-
-                    Button {
-                        showingCustomLists = true
-                    } label: {
-                        Label(t("Lists"), systemImage: "list.star")
-                            .font(.system(size: 21, weight: .semibold))
-                    }
-                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 18, verticalPadding: 12))
-                }
-
                 Button {
                     showingSearchOverlay = true
                 } label: {
@@ -2632,14 +2725,64 @@ struct ContentView: View {
             }
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
-                    LazyVGrid(
-                        columns: Array(
-                            repeating: GridItem(.flexible(), spacing: 28),
-                            count: 3
-                        ),
-                        alignment: .center,
-                        spacing: 26
-                    ) {
+                    VStack(alignment: .leading, spacing: 20) {
+                        if activeSection == .live {
+                            // Dedicated Live Tools + Inline Custom Channel Lists strip above categories
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 18) {
+                                    Button {
+                                        showingTVGuide = true
+                                    } label: {
+                                        Label(t("TV Guide"), systemImage: "calendar.day.timeline.left")
+                                            .font(.system(size: 23, weight: .bold))
+                                    }
+                                    .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
+
+                                    Button {
+                                        showingMultiView = true
+                                    } label: {
+                                        Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
+                                            .font(.system(size: 23, weight: .semibold))
+                                    }
+                                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
+
+                                    Button {
+                                        showingCustomLists = true
+                                    } label: {
+                                        Label(t("Custom Channel Lists"), systemImage: "list.star")
+                                            .font(.system(size: 23, weight: .semibold))
+                                    }
+                                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
+
+                                    ForEach(userStore.customChannelLists) { list in
+                                        let listChannels = CustomChannelListManager.resolveItems(for: list, allLiveItems: allItems)
+                                        Button {
+                                            if let first = listChannels.first {
+                                                select(first, in: .live, queue: listChannels)
+                                            } else {
+                                                showingCustomLists = true
+                                            }
+                                        } label: {
+                                            Label("\(list.name) (\(listChannels.count))", systemImage: "play.circle.fill")
+                                                .font(.system(size: 22, weight: .semibold))
+                                        }
+                                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 14))
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                            }
+                            .focusSection()
+                        }
+
+                        LazyVGrid(
+                            columns: Array(
+                                repeating: GridItem(.flexible(), spacing: 28),
+                                count: 3
+                            ),
+                            alignment: .center,
+                            spacing: 26
+                        ) {
                         ForEach(displayedCategories) { category in
                             let preview = previews[category.id]
                             let count = preview?.itemCount ?? 0
@@ -2687,6 +2830,7 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 14)
+                    }
                 }
                 .onChange(of: focusedCategoryID) { _, newValue in
                     if let newValue {

@@ -1086,6 +1086,12 @@ enum LibrarySearchTests {
         let decodedExt = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(extSettings))
         precondition(decodedExt.subtitleFreetypeColorRGB == 0xFFFF00 && decodedExt.deinterlaceMode == "on" && decodedExt.audioBoostPercent == 150)
 
+        // Schemeless cover_big/movie_image in get_vod_info must NOT overwrite a valid fallback artwork URL
+        let fallbackPoster = URL(string: "https://cdn.example.com/poster.jpg")!
+        let badVODInfoJSON = Data(#"{"info":{"name":"Test Movie","cover_big":"/relative_path.jpg","movie_image":"N/A"}}"#.utf8)
+        let parsedBadVOD = MediaInfoParser.decodeVODInfo(from: badVODInfoJSON, fallbackTitle: "Test Movie", fallbackArtwork: fallbackPoster)
+        precondition(parsedBadVOD?.artwork == fallbackPoster, "Schemeless cover_big must fall back to valid movie artwork")
+
         print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later, downloads, M3U/XMLTV, catch-up, TV guide, custom lists, profiles, handoff & diagnostics: all checks passed.")
     }
 

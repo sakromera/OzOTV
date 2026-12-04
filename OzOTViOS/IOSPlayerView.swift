@@ -667,39 +667,76 @@ struct IOSPlayerView: View {
                     IOSAirPlayRoutePicker()
                         .frame(width: 32, height: 32)
 
-                    if pipController != nil {
+                    if isLandscape {
+                        if pipController != nil {
+                            Button {
+                                if isPiPActive {
+                                    pipController?.stopPictureInPicture()
+                                } else {
+                                    pipController?.startPictureInPicture()
+                                }
+                            } label: {
+                                Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
+                                    .font(.body.weight(.semibold))
+                                    .frame(width: 34, height: 34)
+                            }
+                        }
+
+                        if isLive, let prevLive = userStore.previousLiveChannel(in: store.items[.live] ?? []), prevLive.id != currentItem.id {
+                            Button {
+                                switchItem(prevLive)
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward.circle")
+                                    .font(.body.weight(.semibold))
+                                    .frame(width: 34, height: 34)
+                            }
+                            .accessibilityLabel(t("Last Channel"))
+                        }
+
                         Button {
-                            if isPiPActive {
-                                pipController?.stopPictureInPicture()
-                            } else {
-                                pipController?.startPictureInPicture()
+                            showSendToTVSheet = true
+                        } label: {
+                            Image(systemName: "appletv.fill")
+                                .font(.body.weight(.semibold))
+                                .frame(width: 34, height: 34)
+                        }
+                        .accessibilityLabel(t("Send to Apple TV"))
+                    } else {
+                        Menu {
+                            Button {
+                                showSendToTVSheet = true
+                            } label: {
+                                Label(t("Send to Apple TV"), systemImage: "appletv.fill")
+                            }
+                            if pipController != nil {
+                                Button {
+                                    if isPiPActive {
+                                        pipController?.stopPictureInPicture()
+                                    } else {
+                                        pipController?.startPictureInPicture()
+                                    }
+                                } label: {
+                                    Label(isPiPActive ? t("Exit Picture in Picture") : t("Picture in Picture"), systemImage: isPiPActive ? "pip.exit" : "pip.enter")
+                                }
+                            }
+                            if isLive, let prevLive = userStore.previousLiveChannel(in: store.items[.live] ?? []), prevLive.id != currentItem.id {
+                                Button {
+                                    switchItem(prevLive)
+                                } label: {
+                                    Label(t("Last Channel"), systemImage: "arrow.uturn.backward.circle")
+                                }
+                            }
+                            Button {
+                                showDiagnosticsHUD.toggle()
+                            } label: {
+                                Label(t("Stream Diagnostics"), systemImage: "waveform.path.ecg")
                             }
                         } label: {
-                            Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
+                            Image(systemName: "ellipsis.circle")
                                 .font(.body.weight(.semibold))
                                 .frame(width: 34, height: 34)
                         }
                     }
-
-                    if isLive, let prevLive = userStore.previousLiveChannel(in: store.items[.live] ?? []), prevLive.id != currentItem.id {
-                        Button {
-                            switchItem(prevLive)
-                        } label: {
-                            Image(systemName: "arrow.uturn.backward.circle")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 34, height: 34)
-                        }
-                        .accessibilityLabel(t("Last Channel"))
-                    }
-
-                    Button {
-                        showSendToTVSheet = true
-                    } label: {
-                        Image(systemName: "appletv.fill")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 34, height: 34)
-                    }
-                    .accessibilityLabel(t("Send to Apple TV"))
 
                     Button {
                         refreshTracks()

@@ -5,36 +5,88 @@ import UniformTypeIdentifiers
 // MARK: - Shared iOS Artwork & Cards
 
 struct IOSArtworkImage: View {
-    let url: URL?
+    let urls: [URL]
     let title: String
-    var aspectRatio: CGFloat = 2 / 3
+    var aspectRatio: CGFloat? = 2 / 3
     var contentMode: ContentMode = .fill
 
-    var body: some View {
-        // Keep the image in an overlay so .fill images wider/taller than aspectRatio cannot expand parent stacks.
-        LinearGradient(
+    @State private var candidateIndex = 0
+
+    init(
+        url: URL?,
+        fallbackURLs: [URL?] = [],
+        title: String,
+        aspectRatio: CGFloat? = 2 / 3,
+        contentMode: ContentMode = .fill
+    ) {
+        var seen = Set<String>()
+        var valid: [URL] = []
+        for candidate in ([url] + fallbackURLs).compactMap({ $0 }) {
+            let scheme = candidate.scheme?.lowercased() ?? ""
+            guard scheme == "http" || scheme == "https" || scheme == "file" else { continue }
+            if scheme != "file", (candidate.host ?? "").isEmpty { continue }
+            if seen.insert(candidate.absoluteString).inserted {
+                valid.append(candidate)
+            }
+        }
+        self.urls = valid
+        self.title = title
+        self.aspectRatio = aspectRatio
+        self.contentMode = contentMode
+    }
+
+    private var activeURL: URL? {
+        guard urls.indices.contains(candidateIndex) else { return nil }
+        return urls[candidateIndex]
+    }
+
+    @ViewBuilder
+    private var backdropBase: some View {
+        let base = LinearGradient(
             colors: [Color(red: 0.11, green: 0.15, blue: 0.24), Color(red: 0.06, green: 0.09, blue: 0.14)],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
-        .aspectRatio(aspectRatio, contentMode: .fit)
+        if let aspectRatio {
+            base.aspectRatio(aspectRatio, contentMode: .fit)
+        } else {
+            base.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    var body: some View {
+        // Keep the image in an overlay so .fill images wider/taller than aspectRatio cannot expand parent stacks.
+        backdropBase
         .overlay {
-            if let url {
-                AsyncImage(url: url) { phase in
+            if let activeURL {
+                AsyncImage(url: activeURL) { phase in
                     switch phase {
                     case .success(let image):
                         image
                             .resizable()
                             .aspectRatio(contentMode: contentMode)
-                    default:
+                    case .failure:
+                        placeholder
+                            .onAppear {
+                                if candidateIndex + 1 < urls.count {
+                                    candidateIndex += 1
+                                }
+                            }
+                    case .empty:
+                        placeholder
+                    @unknown default:
                         placeholder
                     }
                 }
+                .id(activeURL)
             } else {
                 placeholder
             }
         }
         .clipped()
+        .onChange(of: urls) { _, _ in
+            candidateIndex = 0
+        }
     }
 
     private var placeholder: some View {
@@ -169,13 +221,19 @@ struct IOSMovieDetailView: View {
                 // Hero Backdrop + Poster
                 ZStack(alignment: .bottomLeading) {
                     IOSArtworkImage(
-                        url: info?.backdropURL ?? movie.backdrop ?? info?.artwork ?? movie.artwork,
+                        url: info?.backdropURL ?? movie.backdrop ?? movie.artwork,
+                        fallbackURLs: [movie.backdrop, movie.artwork, info?.artwork],
                         title: movie.name,
                         aspectRatio: 16 / 9
                     )
                     LinearGradient(colors: [.clear, Color(red: 0.04, green: 0.05, blue: 0.08)], startPoint: .center, endPoint: .bottom)
                     HStack(alignment: .bottom, spacing: 14) {
-                        IOSArtworkImage(url: info?.artwork ?? movie.artwork, title: movie.name, aspectRatio: 2 / 3)
+                        IOSArtworkImage(
+                            url: movie.artwork ?? info?.artwork,
+                            fallbackURLs: [info?.artwork, info?.backdropURL, movie.backdrop],
+                            title: movie.name,
+                            aspectRatio: 2 / 3
+                        )
                             .frame(width: 92)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .shadow(radius: 8)
@@ -436,13 +494,19 @@ struct IOSSeriesDetailView: View {
             VStack(alignment: .leading, spacing: 16) {
                 ZStack(alignment: .bottomLeading) {
                     IOSArtworkImage(
-                        url: details?.info?.backdropURL ?? mediaInfo?.backdropURL ?? series.backdrop ?? details?.info?.cover ?? series.artwork,
+                        url: details?.info?.backdropURL ?? mediaInfo?.backdropURL ?? series.backdrop ?? series.artwork,
+                        fallbackURLs: [mediaInfo?.backdropURL, series.backdrop, series.artwork, details?.info?.cover, mediaInfo?.artwork],
                         title: series.name,
                         aspectRatio: 16 / 9
                     )
                     LinearGradient(colors: [.clear, Color(red: 0.04, green: 0.05, blue: 0.08)], startPoint: .center, endPoint: .bottom)
                     HStack(alignment: .bottom, spacing: 14) {
-                        IOSArtworkImage(url: details?.info?.cover ?? mediaInfo?.artwork ?? series.artwork, title: series.name, aspectRatio: 2 / 3)
+                        IOSArtworkImage(
+                            url: series.artwork ?? details?.info?.cover ?? mediaInfo?.artwork,
+                            fallbackURLs: [details?.info?.cover, mediaInfo?.artwork, details?.info?.backdropURL],
+                            title: series.name,
+                            aspectRatio: 2 / 3
+                        )
                             .frame(width: 92)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         VStack(alignment: .leading, spacing: 6) {

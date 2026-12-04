@@ -630,6 +630,17 @@ nonisolated enum MediaInfoParser {
         return cleaned.isEmpty ? rawTitle.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
     }
 
+    private static func validHTTPURL(_ raw: String?) -> URL? {
+        guard let trimmed = nonEmpty(raw),
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
     static func decodeVODInfo(from data: Data, fallbackTitle: String, fallbackArtwork: URL?) -> MediaInfoDetails? {
         guard let envelope = try? JSONDecoder().decode(VODInfoEnvelope.self, from: data),
               let info = envelope.info else {
@@ -638,8 +649,7 @@ nonisolated enum MediaInfoParser {
         let rawYear = nonEmpty(info.releaseDate)
         let year = rawYear.map { $0.count >= 4 ? String($0.prefix(4)) : $0 }
         let artworkURL = [info.coverBig, info.movieImage]
-            .compactMap(nonEmpty)
-            .compactMap(URL.init(string:))
+            .compactMap(validHTTPURL)
             .first ?? fallbackArtwork
         return MediaInfoDetails(
             title: nonEmpty(info.name) ?? fallbackTitle,

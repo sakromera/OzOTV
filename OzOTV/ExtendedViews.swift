@@ -348,6 +348,7 @@ struct TVGuideView: View {
     @State private var loadingIDs: Set<String> = []
     @State private var selectedProgramContext: ProgramSelection?
     @State private var timeline = TVGuideTimeline(anchor: .now, hoursBack: 3, hoursAhead: 9, slotMinutes: 30)
+    @State private var scrollToNowToken = 0
 
     private struct ProgramSelection: Identifiable {
         let id = UUID()
@@ -357,13 +358,18 @@ struct TVGuideView: View {
 
     #if os(tvOS)
     private let pointsPerMinute: CGFloat = 6.5
-    private let channelColumnWidth: CGFloat = 280
+    private let channelColumnWidth: CGFloat = 300
     private let rowHeight: CGFloat = 86
     #else
     private let pointsPerMinute: CGFloat = 4.2
-    private let channelColumnWidth: CGFloat = 132
+    private let channelColumnWidth: CGFloat = 148
     private let rowHeight: CGFloat = 64
     #endif
+
+    private var nowSlotIndex: Int {
+        let now = Date()
+        return timeline.slotDates.lastIndex(where: { $0 <= now }) ?? 0
+    }
 
     private var filteredChannels: [StreamItem] {
         let allLive = store.items[.live] ?? []
@@ -405,16 +411,61 @@ struct TVGuideView: View {
                         description: Text("Try switching categories or adding favourite live channels.")
                     )
                 } else {
-                    ScrollView([.vertical, .horizontal]) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            timeRulerRow
-                            Divider()
-                            LazyVStack(alignment: .leading, spacing: 1) {
-                                ForEach(filteredChannels) { channel in
-                                    channelRow(channel)
-                                        .task(id: channel.id) {
-                                            await loadEPGIfNeeded(for: channel)
+                    ScrollView(.vertical) {
+                        HStack(alignment: .top, spacing: 0) {
+                            // Sticky left channel column (never scrolls horizontally off-screen)
+                            LazyVStack(alignment: .leading, spacing: 1, pinnedViews: [.sectionHeaders]) {
+                                Section {
+                                    ForEach(filteredChannels) { channel in
+                                        channelHeaderCell(channel)
+                                            .task(id: channel.id) {
+                                                await loadEPGIfNeeded(for: channel)
+                                            }
+                                    }
+                                } header: {
+                                    Text("Channel")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 10)
+                                        .frame(width: channelColumnWidth, height: 32, alignment: .leading)
+                                        .background(Color(red: 0.07, green: 0.09, blue: 0.14))
+                                }
+                            }
+                            .frame(width: channelColumnWidth)
+
+                            // Synchronized horizontal EPG timeline with sticky time ruler & auto-scroll to Now
+                            ScrollViewReader { hProxy in
+                                ScrollView(.horizontal) {
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        // Non-pinned anchor track guarantees ScrollViewReader.scrollTo works reliably on iOS & tvOS
+                                        HStack(spacing: 0) {
+                                            ForEach(Array(timeline.slotDates.enumerated()), id: \.offset) { idx, _ in
+                                                Color.clear
+                                                    .frame(width: CGFloat(timeline.slotMinutes) * pointsPerMinute, height: 1)
+                                                    .id("slot-\(idx)")
+                                            }
                                         }
+                                        LazyVStack(alignment: .leading, spacing: 1, pinnedViews: [.sectionHeaders]) {
+                                            Section {
+                                                ForEach(filteredChannels) { channel in
+                                                    timelineRow(channel)
+                                                }
+                                            } header: {
+                                                timeRulerTrack
+                                            }
+                                        }
+                                    }
+                                    .frame(width: totalTimelineWidth, alignment: .leading)
+                                }
+                                .onAppear {
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                        hProxy.scrollTo("slot-\(nowSlotIndex)", anchor: .leading)
+                                    }
+                                }
+                                .onChange(of: scrollToNowToken) { _, _ in
+                                    withAnimation(.easeInOut(duration: 0.25)) {
+                                        hProxy.scrollTo("slot-\(nowSlotIndex)", anchor: .leading)
+                                    }
                                 }
                             }
                         }
@@ -429,6 +480,7 @@ struct TVGuideView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         timeline = TVGuideTimeline(anchor: .now, hoursBack: 3, hoursAhead: 9, slotMinutes: 30)
+                        scrollToNowToken += 1
                     } label: {
                         Label("Now", systemImage: "clock")
                     }
@@ -485,103 +537,110 @@ struct TVGuideView: View {
         #endif
     }
 
-    private var timeRulerRow: some View {
+    private var timeRulerTrack: some View {
         let nowX = CGFloat(timeline.xOffset(for: .now, pointsPerMinute: Double(pointsPerMinute)))
-        return HStack(spacing: 0) {
-            Text("Channel")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
-                .frame(width: channelColumnWidth, alignment: .leading)
-                .padding(.horizontal, 10)
-
-            ZStack(alignment: .leading) {
-                HStack(spacing: 0) {
-                    ForEach(timeline.slotDates, id: \.self) { slot in
-                        Text(slot.formatted(date: .omitted, time: .shortened))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: CGFloat(timeline.slotMinutes) * pointsPerMinute, alignment: .leading)
-                            .padding(.leading, 4)
-                    }
+        return ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
+                ForEach(Array(timeline.slotDates.enumerated()), id: \.offset) { idx, slot in
+                    Text(slot.formatted(date: .omitted, time: .shortened))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(idx == nowSlotIndex ? .cyan : .secondary)
+                        .frame(width: CGFloat(timeline.slotMinutes) * pointsPerMinute, alignment: .leading)
+                        .padding(.leading, 4)
                 }
-                Rectangle()
-                    .fill(Color.red)
-                    .frame(width: 2, height: 24)
-                    .offset(x: nowX)
             }
-            .frame(width: totalTimelineWidth, height: 30, alignment: .leading)
+            Rectangle()
+                .fill(Color.red)
+                .frame(width: 2, height: 32)
+                .offset(x: nowX)
         }
-        .background(Color.black.opacity(0.25))
+        .frame(width: totalTimelineWidth, height: 32, alignment: .leading)
+        .background(Color(red: 0.07, green: 0.09, blue: 0.14))
     }
 
-    private func channelRow(_ channel: StreamItem) -> some View {
+    private func channelHeaderCell(_ channel: StreamItem) -> some View {
+        Button {
+            let url = store.playbackURL(
+                for: channel,
+                section: .live,
+                server: credentials.server,
+                username: credentials.username,
+                password: credentials.password
+            )
+            dismiss()
+            onPlayChannel(channel, url)
+        } label: {
+            HStack(spacing: 8) {
+                if let logo = channel.artwork {
+                    AsyncImage(url: logo) { phase in
+                        if case .success(let img) = phase {
+                            img.resizable().scaledToFit()
+                        } else {
+                            Image(systemName: "tv")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 28, height: 28)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(channel.name)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                    if channel.supportsCatchUp {
+                        Label("Catch-Up", systemImage: "clock.arrow.circlepath")
+                            .font(.caption2)
+                            .foregroundStyle(.cyan)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(width: channelColumnWidth, height: rowHeight, alignment: .leading)
+            .background(Color.white.opacity(0.06))
+        }
+        #if os(tvOS)
+        .buttonStyle(.bordered)
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .frame(width: channelColumnWidth, height: rowHeight)
+        .clipped()
+    }
+
+    private func timelineRow(_ channel: StreamItem) -> some View {
         let programs = timeline.visiblePrograms(from: epgByChannel[channel.id] ?? [])
         let nowX = CGFloat(timeline.xOffset(for: .now, pointsPerMinute: Double(pointsPerMinute)))
 
-        return HStack(spacing: 0) {
-            Button {
-                let url = store.playbackURL(
-                    for: channel,
-                    section: .live,
-                    server: credentials.server,
-                    username: credentials.username,
-                    password: credentials.password
-                )
-                dismiss()
-                onPlayChannel(channel, url)
-            } label: {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(channel.name)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(2)
-                        if channel.supportsCatchUp {
-                            Label("Catch-Up", systemImage: "clock.arrow.circlepath")
-                                .font(.caption2)
-                                .foregroundStyle(.cyan)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .frame(width: channelColumnWidth, height: rowHeight, alignment: .leading)
-                .background(Color.white.opacity(0.06))
-            }
-            #if os(tvOS)
-            .buttonStyle(.card)
-            #else
-            .buttonStyle(.plain)
-            #endif
-
-            ZStack(alignment: .leading) {
-                if programs.isEmpty {
-                    HStack(spacing: 6) {
-                        if loadingIDs.contains(channel.id) {
-                            ProgressView().controlSize(.mini)
-                            Text("Loading guide…").font(.caption2).foregroundStyle(.secondary)
-                        } else {
-                            Text("No EPG schedule available — select channel to watch live")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.leading, 12)
-                } else {
-                    ForEach(programs) { prog in
-                        if let frame = timeline.clampedFrame(for: prog, pointsPerMinute: Double(pointsPerMinute)) {
-                            programCell(channel: channel, program: prog, width: CGFloat(frame.width))
-                                .offset(x: CGFloat(frame.x))
-                        }
+        return ZStack(alignment: .leading) {
+            if programs.isEmpty {
+                HStack(spacing: 6) {
+                    if loadingIDs.contains(channel.id) {
+                        ProgressView().controlSize(.mini)
+                        Text("Loading guide…").font(.caption2).foregroundStyle(.secondary)
+                    } else {
+                        Text("No EPG schedule available — select channel to watch live")
+                            .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
-                Rectangle()
-                    .fill(Color.red.opacity(0.85))
-                    .frame(width: 2, height: rowHeight)
-                    .offset(x: nowX)
-                    .allowsHitTesting(false)
+                .padding(.leading, 12)
+            } else {
+                ForEach(programs) { prog in
+                    if let frame = timeline.clampedFrame(for: prog, pointsPerMinute: Double(pointsPerMinute)) {
+                        programCell(channel: channel, program: prog, width: CGFloat(frame.width))
+                            .offset(x: CGFloat(frame.x))
+                    }
+                }
             }
-            .frame(width: totalTimelineWidth, height: rowHeight, alignment: .leading)
-            .background(Color.white.opacity(0.03))
+            Rectangle()
+                .fill(Color.red.opacity(0.85))
+                .frame(width: 2, height: rowHeight)
+                .offset(x: nowX)
+                .allowsHitTesting(false)
         }
+        .frame(width: totalTimelineWidth, height: rowHeight, alignment: .leading)
+        .background(Color.white.opacity(0.03))
     }
 
     private func programCell(channel: StreamItem, program: EPGProgram, width: CGFloat) -> some View {
@@ -748,32 +807,66 @@ struct MultiViewScreen: View {
     @State private var activeAudioSlot: Int = 0
     @State private var pickingSlotIndex: Int?
     @State private var channelSearchText: String = ""
+    @State private var showChrome: Bool = true
+    @State private var chromeHideTask: Task<Void, Never>?
 
     private var allLive: [StreamItem] { store.items[.live] ?? [] }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
-            VStack(spacing: 8) {
-                topBar
-                if let maxConn = store.accountInfo?.maxConnections, maxConn <= 1 {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
-                        Text("Your provider reports 1 max connection — playing multiple feeds at once may buffer or disconnect.")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.9))
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.yellow.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.horizontal, 12)
+            GeometryReader { geo in
+                let isPortrait = geo.size.height > geo.size.width
+                gridBody(isPortrait: isPortrait)
+                    .padding(4)
+                    .frame(width: geo.size.width, height: geo.size.height)
+            }
+
+            #if os(tvOS)
+            if !showChrome {
+                // Keep a focusable target when chrome hides so Siri Remote swipe/click/PlayPause immediately reveals controls
+                Button {
+                    revealChrome()
+                } label: {
+                    Color.clear.frame(width: 1, height: 1)
                 }
-                gridBody
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .onPlayPauseCommand {
+                    revealChrome()
+                }
+            }
+            #endif
+
+            if showChrome {
+                VStack(spacing: 6) {
+                    topBar
+                    if let maxConn = store.accountInfo?.maxConnections, maxConn <= 1 {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                            Text("Your provider reports 1 max connection — playing multiple feeds at once may buffer or disconnect.")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.9))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.yellow.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                        .padding(.horizontal, 12)
+                    }
+                }
+                .padding(.bottom, 8)
+                .background(
+                    LinearGradient(
+                        colors: [.black.opacity(0.82), .black.opacity(0.45), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.22), value: showChrome)
         .onAppear {
             var seeded = initialChannels
             if seeded.isEmpty {
@@ -791,27 +884,63 @@ struct MultiViewScreen: View {
                 layout = .sideBySide
             }
             startActivePlayers()
+            scheduleChromeHide()
         }
         .onDisappear {
+            chromeHideTask?.cancel()
             stopAllPlayers()
         }
         #if os(tvOS)
+        .onMoveCommand { _ in
+            revealChrome()
+        }
         .onExitCommand {
-            stopAllPlayers()
-            dismiss()
+            if !showChrome {
+                revealChrome()
+            } else {
+                chromeHideTask?.cancel()
+                stopAllPlayers()
+                dismiss()
+            }
         }
         #endif
         .onChange(of: layout) { _, _ in
             startActivePlayers()
+            revealChrome()
         }
         .onChange(of: activeAudioSlot) { _, _ in
             updateAudioFocus()
+            revealChrome()
+        }
+        .onChange(of: pickingSlotIndex) { _, idx in
+            if idx != nil {
+                chromeHideTask?.cancel()
+                showChrome = true
+            } else {
+                scheduleChromeHide()
+            }
         }
         .sheet(isPresented: Binding(
             get: { pickingSlotIndex != nil },
             set: { if !$0 { pickingSlotIndex = nil } }
         )) {
             channelPickerSheet
+        }
+    }
+
+    private func revealChrome() {
+        showChrome = true
+        scheduleChromeHide()
+    }
+
+    private func scheduleChromeHide() {
+        chromeHideTask?.cancel()
+        chromeHideTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, pickingSlotIndex == nil else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showChrome = false
+            }
         }
     }
 
@@ -872,22 +1001,41 @@ struct MultiViewScreen: View {
     }
 
     @ViewBuilder
-    private var gridBody: some View {
+    private func gridBody(isPortrait: Bool) -> some View {
         switch layout {
         case .sideBySide:
-            HStack(spacing: 8) {
-                tileView(index: 0)
-                tileView(index: 1)
+            if isPortrait {
+                VStack(spacing: 8) {
+                    tileView(index: 0)
+                    tileView(index: 1)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    tileView(index: 0)
+                    tileView(index: 1)
+                }
             }
         case .mainPlusTwo:
-            HStack(spacing: 8) {
-                tileView(index: 0)
-                    .frame(maxWidth: .infinity)
+            if isPortrait {
                 VStack(spacing: 8) {
-                    tileView(index: 1)
-                    tileView(index: 2)
+                    tileView(index: 0)
+                        .frame(maxHeight: .infinity)
+                    HStack(spacing: 8) {
+                        tileView(index: 1)
+                        tileView(index: 2)
+                    }
+                    .frame(maxHeight: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+            } else {
+                HStack(spacing: 8) {
+                    tileView(index: 0)
+                        .frame(maxWidth: .infinity)
+                    VStack(spacing: 8) {
+                        tileView(index: 1)
+                        tileView(index: 2)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
             }
         case .quad:
             VStack(spacing: 8) {
@@ -908,62 +1056,75 @@ struct MultiViewScreen: View {
         let channel = slots[index]
         return ZStack(alignment: .bottomLeading) {
             MultiViewVideoCanvas(player: players[index])
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: showChrome ? 12 : 4, style: .continuous))
                 #if os(iOS)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    activeAudioSlot = index
+                    if activeAudioSlot == index {
+                        showChrome.toggle()
+                        if showChrome { scheduleChromeHide() }
+                    } else {
+                        activeAudioSlot = index
+                        revealChrome()
+                    }
                 }
                 #endif
 
-            HStack(spacing: 8) {
-                Button {
-                    activeAudioSlot = index
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: isFocused ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                            .foregroundStyle(isFocused ? .cyan : .white.opacity(0.65))
-                        Text(channel?.name ?? "Empty Slot \(index + 1)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
+            if showChrome {
+                HStack(spacing: 8) {
+                    Button {
+                        activeAudioSlot = index
+                        revealChrome()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: isFocused ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                                .foregroundStyle(isFocused ? .cyan : .white.opacity(0.65))
+                            Text(channel?.name ?? "Empty Slot \(index + 1)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                        }
+                        #if os(iOS)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(.black.opacity(0.72), in: Capsule())
+                        #endif
                     }
-                    #if os(iOS)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(.black.opacity(0.72), in: Capsule())
+                    #if os(tvOS)
+                    .buttonStyle(.bordered)
+                    #else
+                    .buttonStyle(.plain)
+                    #endif
+
+                    Spacer()
+
+                    Button {
+                        pickingSlotIndex = index
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            #if os(iOS)
+                            .padding(7)
+                            .background(.black.opacity(0.72), in: Circle())
+                            #endif
+                    }
+                    #if os(tvOS)
+                    .buttonStyle(.bordered)
+                    #else
+                    .buttonStyle(.plain)
                     #endif
                 }
-                #if os(tvOS)
-                .buttonStyle(.bordered)
-                #else
-                .buttonStyle(.plain)
-                #endif
-
-                Spacer()
-
-                Button {
-                    pickingSlotIndex = index
-                } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        #if os(iOS)
-                        .padding(7)
-                        .background(.black.opacity(0.72), in: Circle())
-                        #endif
-                }
-                #if os(tvOS)
-                .buttonStyle(.bordered)
-                #else
-                .buttonStyle(.plain)
-                #endif
+                .padding(10)
+                .transition(.opacity)
             }
-            .padding(10)
         }
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isFocused ? Color.cyan : Color.white.opacity(0.2), lineWidth: isFocused ? 2.5 : 1)
+            RoundedRectangle(cornerRadius: showChrome ? 12 : 4, style: .continuous)
+                .strokeBorder(
+                    isFocused ? Color.cyan.opacity(showChrome ? 1.0 : 0.45) : Color.white.opacity(showChrome ? 0.2 : 0.06),
+                    lineWidth: isFocused ? (showChrome ? 2.5 : 1.5) : 1
+                )
         )
     }
 
