@@ -63,6 +63,8 @@ struct ContentView: View {
     }
 
     @State private var searchText = ""
+    @State private var searchSectionFilter: LibrarySection? = nil
+    @State private var favouritesSectionFilter: LibrarySection? = nil
     @State private var sortAlphabetically = false
     @State private var showHiddenCategories = false
     @State private var lastFocusedHomeTarget: HomeFocusTarget?
@@ -1350,10 +1352,47 @@ struct ContentView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 28) {
-                        ForEach(LibrarySection.allCases) { section in
-                            let sectionResults = titles.filter { $0.section == section }
+                let effectiveSearchFilter: LibrarySection? = {
+                    guard selectedSection == nil,
+                          let filter = searchSectionFilter,
+                          titles.contains(where: { $0.section == filter }) else { return nil }
+                    return filter
+                }()
+                let activeSections: [LibrarySection] = effectiveSearchFilter.map { [$0] } ?? LibrarySection.allCases
+                VStack(alignment: .leading, spacing: 18) {
+                    if selectedSection == nil && Set(titles.map(\.section)).count > 1 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 14) {
+                                Button {
+                                    searchSectionFilter = nil
+                                } label: {
+                                    Text("\(t("All")) (\(titles.count))")
+                                        .font(.system(size: 21, weight: .bold))
+                                }
+                                .buttonStyle(OzButtonStyle(variant: effectiveSearchFilter == nil ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+
+                                ForEach(LibrarySection.allCases) { sec in
+                                    let count = titles.filter { $0.section == sec }.count
+                                    if count > 0 {
+                                        Button {
+                                            searchSectionFilter = sec
+                                        } label: {
+                                            Text("\(sec.localizedName(in: activeLanguage)) (\(count))")
+                                                .font(.system(size: 21, weight: .semibold))
+                                        }
+                                        .buttonStyle(OzButtonStyle(variant: effectiveSearchFilter == sec ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 6)
+                        }
+                        .focusSection()
+                    }
+
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 28) {
+                            ForEach(activeSections) { section in
+                                let sectionResults = titles.filter { $0.section == section }
                             if !sectionResults.isEmpty {
                                 VStack(alignment: .leading, spacing: 18) {
                                     Text(section.localizedName(in: activeLanguage))
@@ -1432,6 +1471,7 @@ struct ContentView: View {
                         }
                     }
                     .padding(14)
+                }
                 }
             }
         }
@@ -1570,10 +1610,14 @@ struct ContentView: View {
         .focusSection()
     }
 
+    private var hasTVHeroContent: Bool {
+        if appSettings.showContinueWatchingOnHome && !userStore.continueWatching.isEmpty { return true }
+        return store.items[.movies]?.contains(where: { $0.backdrop != nil || $0.artwork != nil }) == true
+    }
+
     @ViewBuilder
     private var tvCinemaHeroBanner: some View {
-        if let entry = userStore.continueWatching.first {
-            let heroURL = entry.item.backdrop ?? entry.item.artwork
+        if appSettings.showContinueWatchingOnHome, let entry = userStore.continueWatching.first {
             let subtitle: String = {
                 if let ep = entry.episode {
                     let s = entry.seasonNumber.map { "S\($0) · " } ?? ""
@@ -1583,19 +1627,11 @@ struct ContentView: View {
             }()
             ZStack(alignment: .bottomLeading) {
                 GeometryReader { geo in
-                    if let heroURL {
-                        AsyncImage(url: heroURL) { phase in
-                            if case .success(let img) = phase {
-                                img.resizable().scaledToFill()
-                                    .frame(width: geo.size.width, height: geo.size.height)
-                                    .clipped()
-                            } else {
-                                Color(red: 0.08, green: 0.11, blue: 0.18)
-                            }
-                        }
-                    } else {
+                    OzResilientImage(urls: [entry.item.backdrop, entry.item.artwork], contentMode: .fill) {
                         Color(red: 0.08, green: 0.11, blue: 0.18)
                     }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
                 }
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.45), .black.opacity(0.92)],
@@ -1646,6 +1682,14 @@ struct ContentView: View {
                         }
                         .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 28, verticalPadding: 14))
 
+                        Button {
+                            resumeHistoryEntry(entry, startFromBeginning: true)
+                        } label: {
+                            Label(t("Start Over"), systemImage: "arrow.counterclockwise")
+                                .font(.system(size: 23, weight: .semibold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 14))
+
                         if entry.section == .movies || entry.section == .series {
                             Button {
                                 if entry.section == .movies {
@@ -1672,23 +1716,98 @@ struct ContentView: View {
                     .strokeBorder(.white.opacity(0.14), lineWidth: 1.5)
             )
             .focusSection()
+        } else if let featured = store.items[.movies]?.first(where: { $0.backdrop != nil || $0.artwork != nil }) {
+            ZStack(alignment: .bottomLeading) {
+                GeometryReader { geo in
+                    OzResilientImage(urls: [featured.backdrop, featured.artwork], contentMode: .fill) {
+                        Color(red: 0.08, green: 0.11, blue: 0.18)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                }
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.42), .black.opacity(0.92)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                LinearGradient(
+                    colors: [.black.opacity(0.80), .black.opacity(0.22), .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Text(t("Featured").uppercased())
+                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(activeTheme.accent, in: Capsule())
+                        if let rating = TopShelfEntry.formatRating(featured.rating) {
+                            Text("★ \(rating)")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.yellow)
+                        }
+                        ForEach(TopShelfEntry.inferQualityTags(from: featured.name).prefix(2), id: \.self) { tag in
+                            Text(tag)
+                                .font(.system(size: 15, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.white.opacity(0.18), in: Capsule())
+                        }
+                    }
+                    Text(featured.name)
+                        .font(.system(size: 42, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    HStack(spacing: 18) {
+                        Button {
+                            select(featured, in: .movies, queue: Array((store.items[.movies] ?? [featured]).prefix(20)))
+                        } label: {
+                            Label(t("Play"), systemImage: "play.fill")
+                                .font(.system(size: 24, weight: .bold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 28, verticalPadding: 14))
+
+                        Button {
+                            selectedMovie = featured
+                            selectedMovieQueue = Array((store.items[.movies] ?? [featured]).prefix(20))
+                        } label: {
+                            Label(t("Details"), systemImage: "info.circle")
+                                .font(.system(size: 24, weight: .semibold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(36)
+            }
+            .frame(height: 300)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .strokeBorder(.white.opacity(0.14), lineWidth: 1.5)
+            )
+            .focusSection()
         }
     }
 
     private var homeScreen: some View {
         let continueEntries = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
         let hasContinueWatching = !continueEntries.isEmpty
+        let remainingContinueEntries = hasContinueWatching ? Array(continueEntries.dropFirst()) : []
         let watchLaterEntries = userStore.watchLater
         let recs = userStore.recommendations
         let showPersonalizeBanner = !userStore.tasteProfile.hasCompletedOnboarding
             && !userStore.tasteProfile.dismissedOnboardingBanner
             && !userStore.tasteProfile.hasAnyPreferences
             && !store.items.values.allSatisfy(\.isEmpty)
-        let compactHero = hasContinueWatching || !watchLaterEntries.isEmpty || downloadManager.hasAnyItems || !recs.isEmpty || showPersonalizeBanner
+        let compactHero = hasTVHeroContent || !watchLaterEntries.isEmpty || downloadManager.hasAnyItems || !recs.isEmpty || showPersonalizeBanner
 
         return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 26) {
-                if hasContinueWatching {
+                if hasTVHeroContent {
                     tvCinemaHeroBanner
                 }
 
@@ -1711,8 +1830,8 @@ struct ContentView: View {
                                 subtitle: itemCount > 0
                                     ? tf("{1} titles · {2} categories", itemCount.formatted(), sectionCategoryCount.formatted())
                                     : (store.isLoading ? tf("Loading {1}…", localizedSection) : tf("Browse {1}", localizedSection)),
-                                minHeight: hasContinueWatching ? 168 : (compactHero ? 235 : 330),
-                                maxHeight: hasContinueWatching ? 186 : (compactHero ? 255 : 360)
+                                minHeight: hasTVHeroContent ? 168 : (compactHero ? 235 : 330),
+                                maxHeight: hasTVHeroContent ? 186 : (compactHero ? 255 : 360)
                             )
                         }
                         .buttonStyle(.card)
@@ -1764,13 +1883,13 @@ struct ContentView: View {
                     .focusSection()
                 }
 
-                if hasContinueWatching {
+                if !remainingContinueEntries.isEmpty {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(alignment: .firstTextBaseline) {
                             Text(t("Continue Watching"))
                                 .font(.system(size: 32, weight: .bold, design: .rounded))
                             Spacer()
-                            Text(tf(continueEntries.count == 1 ? "{1} title" : "{1} titles", continueEntries.count.formatted()))
+                            Text(tf(remainingContinueEntries.count == 1 ? "{1} title" : "{1} titles", remainingContinueEntries.count.formatted()))
                                 .font(.system(size: 22, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.68))
                         }
@@ -1778,7 +1897,7 @@ struct ContentView: View {
                         ScrollViewReader { proxy in
                             ScrollView(.horizontal) {
                                 HStack(spacing: 24) {
-                                    ForEach(continueEntries.prefix(12)) { entry in
+                                    ForEach(remainingContinueEntries.prefix(12)) { entry in
                                         historyEntryButton(entry, posterHeight: 285)
                                             .frame(width: 215)
                                             .focused($focusedHomeTarget, equals: .continueWatching(entry.id))
@@ -2263,10 +2382,45 @@ struct ContentView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                let effectiveFavFilter: LibrarySection? = {
+                    guard let filter = favouritesSectionFilter,
+                          favouriteEntries.contains(where: { $0.section == filter }) else { return nil }
+                    return filter
+                }()
+                let favSections: [LibrarySection] = effectiveFavFilter.map { [$0] } ?? LibrarySection.allCases
+                if Set(favouriteEntries.map(\.section)).count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            Button {
+                                favouritesSectionFilter = nil
+                            } label: {
+                                Text("\(t("All")) (\(favouriteEntries.count))")
+                                    .font(.system(size: 21, weight: .bold))
+                            }
+                            .buttonStyle(OzButtonStyle(variant: effectiveFavFilter == nil ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+
+                            ForEach(LibrarySection.allCases) { sec in
+                                let count = favouriteEntries.filter { $0.section == sec }.count
+                                if count > 0 {
+                                    Button {
+                                        favouritesSectionFilter = sec
+                                    } label: {
+                                        Text("\(sec.localizedName(in: activeLanguage)) (\(count))")
+                                            .font(.system(size: 21, weight: .semibold))
+                                    }
+                                    .buttonStyle(OzButtonStyle(variant: effectiveFavFilter == sec ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                    }
+                    .focusSection()
+                }
+
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
                         LazyVStack(alignment: .leading, spacing: 28) {
-                            ForEach(LibrarySection.allCases) { section in
+                            ForEach(favSections) { section in
                                 let sectionFavs = favouriteEntries.filter { $0.section == section }
                                 if !sectionFavs.isEmpty {
                                     VStack(alignment: .leading, spacing: 18) {
@@ -4047,6 +4201,31 @@ private struct SeriesDetailsView: View {
     var body: some View {
         ZStack {
             Color(red: 0.035, green: 0.045, blue: 0.075).ignoresSafeArea()
+            GeometryReader { geo in
+                OzResilientImage(
+                    urls: [details?.info?.backdropURL, mediaInfo?.backdropURL, series.backdrop, series.artwork, details?.info?.cover],
+                    contentMode: .fill
+                ) {
+                    Color.clear
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .blur(radius: 18)
+                .opacity(0.32)
+            }
+            .ignoresSafeArea()
+            .overlay(
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.45),
+                        Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.88),
+                        Color(red: 0.035, green: 0.045, blue: 0.075)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+            )
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 28) {
@@ -4063,15 +4242,21 @@ private struct SeriesDetailsView: View {
                     .focusSection()
 
                     HStack(alignment: .top, spacing: 36) {
-                        AsyncImage(url: details?.info?.cover ?? mediaInfo?.artwork ?? series.artwork) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
+                        OzResilientImage(
+                            urls: [series.artwork, details?.info?.cover, mediaInfo?.artwork],
+                            contentMode: .fill
+                        ) {
                             RoundedRectangle(cornerRadius: 18)
                                 .fill(.white.opacity(0.08))
                                 .overlay(Image(systemName: "tv").font(.system(size: 60)).foregroundStyle(.white.opacity(0.5)))
                         }
                         .frame(width: 230, height: 325)
                         .clipShape(RoundedRectangle(cornerRadius: 18))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18)
+                                .stroke(.white.opacity(0.16), lineWidth: 1.5)
+                        )
+                        .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
 
                         VStack(alignment: .leading, spacing: 16) {
                             Text(details?.info?.name ?? mediaInfo?.title ?? series.name)
@@ -4640,6 +4825,31 @@ private struct MovieDetailsView: View {
     var body: some View {
         ZStack {
             Color(red: 0.035, green: 0.045, blue: 0.075).ignoresSafeArea()
+            GeometryReader { geo in
+                OzResilientImage(
+                    urls: [info?.backdropURL, movie.backdrop, movie.artwork, info?.artwork],
+                    contentMode: .fill
+                ) {
+                    Color.clear
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .blur(radius: 18)
+                .opacity(0.35)
+            }
+            .ignoresSafeArea()
+            .overlay(
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.42),
+                        Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.86),
+                        Color(red: 0.035, green: 0.045, blue: 0.075)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+            )
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
                     HStack {
@@ -4655,9 +4865,10 @@ private struct MovieDetailsView: View {
                     .focusSection()
 
                     HStack(alignment: .top, spacing: 40) {
-                        AsyncImage(url: info?.artwork ?? movie.artwork) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
+                        OzResilientImage(
+                            urls: [movie.artwork, info?.artwork, info?.backdropURL, movie.backdrop],
+                            contentMode: .fill
+                        ) {
                             RoundedRectangle(cornerRadius: 20, style: .continuous)
                                 .fill(.white.opacity(0.08))
                                 .overlay(
@@ -4670,8 +4881,9 @@ private struct MovieDetailsView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .stroke(.white.opacity(0.14), lineWidth: 1.5)
+                                .stroke(.white.opacity(0.16), lineWidth: 1.5)
                         )
+                        .shadow(color: .black.opacity(0.45), radius: 20, y: 8)
 
                         VStack(alignment: .leading, spacing: 18) {
                             Text(info?.title ?? movie.name)

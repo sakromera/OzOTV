@@ -621,7 +621,13 @@ struct IOSSeriesDetailView: View {
                 }
 
                 if isLoading {
-                    ProgressView().frame(maxWidth: .infinity).padding()
+                    VStack(spacing: 10) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            OzShimmerCard(cornerRadius: 12)
+                                .frame(height: 84)
+                        }
+                    }
+                    .padding(.horizontal)
                 } else if let errorMessage {
                     Text(errorMessage).foregroundStyle(.orange).padding(.horizontal)
                 } else if !seasons.isEmpty {
@@ -646,9 +652,10 @@ struct IOSSeriesDetailView: View {
                         .padding(.horizontal)
                     }
 
-                    LazyVStack(spacing: 10) {
-                        ForEach(episodesInSeason) { ep in
+                    LazyVStack(spacing: 12) {
+                        ForEach(Array(episodesInSeason.enumerated()), id: \.element.id) { epIdx, ep in
                             let isCurrentSaved = savedEntry?.episode?.id == ep.id
+                            let isCompleted = isCurrentSaved && (savedEntry?.isCompleted == true)
                             let epDownloaded = downloadManager.downloadedItem(section: .series, itemID: ep.id)
                             let epJob = downloadManager.activeJob(section: .series, itemID: ep.id)
                             HStack(spacing: 10) {
@@ -656,11 +663,54 @@ struct IOSSeriesDetailView: View {
                                     attemptPlay(ep, season: selectedSeason, queue: details?.allEpisodes ?? episodesInSeason, override: nil)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        IOSArtworkImage(url: ep.artwork ?? series.artwork, title: ep.name, aspectRatio: 16 / 9)
-                                            .frame(width: 112)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        ZStack(alignment: .bottomLeading) {
+                                            IOSArtworkImage(
+                                                url: ep.artwork ?? series.backdrop ?? series.artwork,
+                                                fallbackURLs: [series.backdrop, series.artwork],
+                                                title: ep.name,
+                                                aspectRatio: 16 / 9
+                                            )
+                                            .frame(width: 132)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                            LinearGradient(
+                                                colors: [.clear, .black.opacity(0.65)],
+                                                startPoint: .center,
+                                                endPoint: .bottom
+                                            )
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                HStack {
+                                                    Text("E\(ep.episodeNumber ?? (epIdx + 1))")
+                                                        .font(.system(size: 10, weight: .heavy))
+                                                        .foregroundStyle(.white)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(.black.opacity(0.75), in: Capsule())
+                                                    Spacer()
+                                                    if isCompleted {
+                                                        Image(systemName: "checkmark.circle.fill")
+                                                            .font(.caption)
+                                                            .foregroundStyle(.green)
+                                                    } else if epDownloaded != nil {
+                                                        Image(systemName: "arrow.down.circle.fill")
+                                                            .font(.caption)
+                                                            .foregroundStyle(.green)
+                                                    }
+                                                }
+                                                if isCurrentSaved, let prog = savedEntry?.progress, prog > 0.02, !isCompleted {
+                                                    ProgressView(value: prog)
+                                                        .tint(theme.accent)
+                                                }
+                                            }
+                                            .padding(6)
+                                        }
+                                        .frame(width: 132, height: 74)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
                                         VStack(alignment: .leading, spacing: 4) {
-                                            Text(ep.name)
+                                            Text(ep.episodeTitle(fallbackNumber: epIdx + 1))
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(2)
@@ -679,10 +729,10 @@ struct IOSSeriesDetailView: View {
                                                 Text(msg)
                                                     .font(.caption2.weight(.semibold))
                                                     .foregroundStyle(epJob.state == .paused ? .orange : theme.accent)
-                                            }
-                                            if isCurrentSaved, let prog = savedEntry?.progress, prog > 0.02 {
-                                                ProgressView(value: prog)
-                                                    .tint(theme.accent)
+                                            } else if isCurrentSaved, let secs = savedEntry?.resumeSeconds, secs >= 10, !isCompleted {
+                                                Text("\(t("Resume")) · \(PlaybackClock.format(secs))")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(theme.accent)
                                             }
                                         }
                                         Spacer()

@@ -96,6 +96,8 @@ private struct IOSRootView: View {
     @State private var pendingUnlockedAction: (() -> Void)?
 
     @State private var homeSearchText = ""
+    @State private var searchSectionFilter: LibrarySection? = nil
+    @State private var favouritesSectionFilter: LibrarySection? = nil
     @State private var liveSearchText = ""
     @State private var moviesSearchText = ""
     @State private var seriesSearchText = ""
@@ -616,7 +618,7 @@ private struct IOSRootView: View {
                             .padding(.horizontal)
                         }
 
-                        if appSettings.showContinueWatchingOnHome, !userStore.continueWatching.isEmpty {
+                        if appSettings.showContinueWatchingOnHome, userStore.continueWatching.count > 1 {
                             continueWatchingShelf
                         }
 
@@ -1002,7 +1004,7 @@ private struct IOSRootView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
-                    ForEach(userStore.continueWatching.prefix(12)) { entry in
+                    ForEach(Array(userStore.continueWatching.dropFirst().prefix(12))) { entry in
                         Button {
                             playHistoryEntry(entry, startFromBeginning: false)
                         } label: {
@@ -1010,6 +1012,7 @@ private struct IOSRootView: View {
                                 ZStack(alignment: .bottomLeading) {
                                     IOSArtworkImage(
                                         url: entry.item.backdrop ?? entry.item.artwork,
+                                        fallbackURLs: [entry.item.artwork],
                                         title: entry.item.name,
                                         aspectRatio: 16 / 9
                                     )
@@ -1581,9 +1584,15 @@ private struct IOSRootView: View {
                 let hits = LibrarySearchScope.section(section).results(matching: query, items: store.items)
                 searchResultsList(hits)
             } else if visibleCategories.isEmpty && store.isLoading {
-                ProgressView()
-                    .tint(activeTheme.accent)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 12)], spacing: 12) {
+                        ForEach(0..<8, id: \.self) { _ in
+                            OzShimmerCard(cornerRadius: 14)
+                                .frame(height: 112)
+                        }
+                    }
+                    .padding()
+                }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -1717,35 +1726,81 @@ private struct IOSRootView: View {
     // MARK: - Search Results & Favourites Sheet
 
     private func searchResultsList(_ results: [LibrarySearchResult]) -> some View {
-        List(results.prefix(150)) { result in
-            switch result.section {
-            case .live:
-                Button {
-                    launchPlayback(section: .live, item: result.item, queue: store.items[.live] ?? [result.item], startOverride: nil)
-                } label: {
-                    searchRow(result)
-                }
-                .foregroundStyle(.primary)
-            case .movies:
-                if appSettings.showMovieDetailsScreen {
-                    NavigationLink(value: IOSMovieRoute(movie: result.item, queue: [result.item])) {
-                        searchRow(result)
+        let hasMultipleSections = Set(results.map(\.section)).count > 1
+        let effectiveFilter: LibrarySection? = {
+            guard hasMultipleSections,
+                  let filter = searchSectionFilter,
+                  results.contains(where: { $0.section == filter }) else { return nil }
+            return filter
+        }()
+        let filtered: [LibrarySearchResult] = {
+            guard let filter = effectiveFilter else { return results }
+            return results.filter { $0.section == filter }
+        }()
+
+        return VStack(spacing: 0) {
+            if hasMultipleSections {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        sectionFilterChip(title: "\(t("All")) (\(results.count))", isSelected: effectiveFilter == nil) {
+                            searchSectionFilter = nil
+                        }
+                        ForEach(LibrarySection.allCases) { sec in
+                            let count = results.filter { $0.section == sec }.count
+                            if count > 0 {
+                                sectionFilterChip(title: "\(sec.localizedName(in: activeLanguage)) (\(count))", isSelected: effectiveFilter == sec) {
+                                    searchSectionFilter = sec
+                                }
+                            }
+                        }
                     }
-                } else {
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                }
+            }
+
+            List(filtered.prefix(150)) { result in
+                switch result.section {
+                case .live:
                     Button {
-                        launchPlayback(section: .movies, item: result.item, queue: [result.item], startOverride: nil)
+                        launchPlayback(section: .live, item: result.item, queue: store.items[.live] ?? [result.item], startOverride: nil)
                     } label: {
                         searchRow(result)
                     }
                     .foregroundStyle(.primary)
-                }
-            case .series:
-                NavigationLink(value: IOSSeriesRoute(series: result.item)) {
-                    searchRow(result)
+                case .movies:
+                    if appSettings.showMovieDetailsScreen {
+                        NavigationLink(value: IOSMovieRoute(movie: result.item, queue: [result.item])) {
+                            searchRow(result)
+                        }
+                    } else {
+                        Button {
+                            launchPlayback(section: .movies, item: result.item, queue: [result.item], startOverride: nil)
+                        } label: {
+                            searchRow(result)
+                        }
+                        .foregroundStyle(.primary)
+                    }
+                case .series:
+                    NavigationLink(value: IOSSeriesRoute(series: result.item)) {
+                        searchRow(result)
+                    }
                 }
             }
+            .listStyle(.plain)
         }
-        .listStyle(.plain)
+    }
+
+    private func sectionFilterChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? .black : .white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(isSelected ? activeTheme.accent : Color.white.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func searchRow(_ result: LibrarySearchResult) -> some View {
@@ -1770,61 +1825,94 @@ private struct IOSRootView: View {
     }
 
     private var favouritesSheet: some View {
-        NavigationStack {
-            List {
-                ForEach(Array(userStore.favourites.enumerated()), id: \.element.id) { idx, fav in
-                    HStack(spacing: 12) {
-                        Button {
-                            showingFavouritesSheet = false
-                            if fav.section == .live {
-                                launchPlayback(section: .live, item: fav.item, queue: store.items[.live] ?? [fav.item], startOverride: nil)
-                            } else if fav.section == .movies {
-                                launchPlayback(section: .movies, item: fav.item, queue: [fav.item], startOverride: nil)
-                            } else {
-                                if let saved = userStore.historyEntry(for: fav.item.id, in: .series), let ep = saved.episode {
-                                    launchPlayback(section: .series, item: ep, parentSeries: fav.item, seasonNumber: saved.seasonNumber, queue: [ep], startOverride: nil)
-                                } else {
-                                    selectedTab = .series
-                                    seriesSearchText = fav.item.name
-                                }
+        let allFavs = userStore.favourites
+        let effectiveFilter: LibrarySection? = {
+            guard let filter = favouritesSectionFilter,
+                  allFavs.contains(where: { $0.section == filter }) else { return nil }
+            return filter
+        }()
+        let filteredFavs: [FavouriteEntry] = {
+            guard let filter = effectiveFilter else { return allFavs }
+            return allFavs.filter { $0.section == filter }
+        }()
+        return NavigationStack {
+            VStack(spacing: 0) {
+                if Set(allFavs.map(\.section)).count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            sectionFilterChip(title: "\(t("All")) (\(allFavs.count))", isSelected: effectiveFilter == nil) {
+                                favouritesSectionFilter = nil
                             }
-                        } label: {
-                            HStack(spacing: 12) {
-                                IOSArtworkImage(url: fav.item.artwork, title: fav.item.name, aspectRatio: fav.section == .live ? 16 / 10 : 2 / 3)
-                                    .frame(width: 46)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(fav.item.name).font(.subheadline.weight(.semibold))
-                                    Text(fav.section.localizedName(in: activeLanguage))
-                                        .font(.caption)
-                                        .foregroundStyle(activeTheme.accent)
+                            ForEach(LibrarySection.allCases) { sec in
+                                let count = allFavs.filter { $0.section == sec }.count
+                                if count > 0 {
+                                    sectionFilterChip(title: "\(sec.localizedName(in: activeLanguage)) (\(count))", isSelected: effectiveFilter == sec) {
+                                        favouritesSectionFilter = sec
+                                    }
                                 }
                             }
                         }
-                        .foregroundStyle(.primary)
-                        Spacer()
-                        if idx > 0 {
-                            Button {
-                                userStore.moveFavourite(from: idx, to: idx - 1)
-                            } label: {
-                                Image(systemName: "arrow.up").font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                        if idx < userStore.favourites.count - 1 {
-                            Button {
-                                userStore.moveFavourite(from: idx, to: idx + 1)
-                            } label: {
-                                Image(systemName: "arrow.down").font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                        }
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
                     }
-                    .swipeActions {
-                        Button(role: .destructive) {
-                            userStore.toggleFavourite(fav.item, in: fav.section, playbackURLProvider: resolvePlaybackURL)
-                        } label: {
-                            Label(t("Remove"), systemImage: "heart.slash")
+                }
+                List {
+                    ForEach(Array(filteredFavs.enumerated()), id: \.element.id) { idx, fav in
+                        HStack(spacing: 12) {
+                            Button {
+                                showingFavouritesSheet = false
+                                if fav.section == .live {
+                                    launchPlayback(section: .live, item: fav.item, queue: store.items[.live] ?? [fav.item], startOverride: nil)
+                                } else if fav.section == .movies {
+                                    launchPlayback(section: .movies, item: fav.item, queue: [fav.item], startOverride: nil)
+                                } else {
+                                    if let saved = userStore.historyEntry(for: fav.item.id, in: .series), let ep = saved.episode {
+                                        launchPlayback(section: .series, item: ep, parentSeries: fav.item, seasonNumber: saved.seasonNumber, queue: [ep], startOverride: nil)
+                                    } else {
+                                        selectedTab = .series
+                                        seriesSearchText = fav.item.name
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    IOSArtworkImage(url: fav.item.artwork, title: fav.item.name, aspectRatio: fav.section == .live ? 16 / 10 : 2 / 3)
+                                        .frame(width: 46)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(fav.item.name).font(.subheadline.weight(.semibold))
+                                        Text(fav.section.localizedName(in: activeLanguage))
+                                            .font(.caption)
+                                            .foregroundStyle(activeTheme.accent)
+                                    }
+                                }
+                            }
+                            .foregroundStyle(.primary)
+                            Spacer()
+                            if effectiveFilter == nil {
+                                if idx > 0 {
+                                    Button {
+                                        userStore.moveFavourite(from: idx, to: idx - 1)
+                                    } label: {
+                                        Image(systemName: "arrow.up").font(.caption)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                                if idx < allFavs.count - 1 {
+                                    Button {
+                                        userStore.moveFavourite(from: idx, to: idx + 1)
+                                    } label: {
+                                        Image(systemName: "arrow.down").font(.caption)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                userStore.toggleFavourite(fav.item, in: fav.section, playbackURLProvider: resolvePlaybackURL)
+                            } label: {
+                                Label(t("Remove"), systemImage: "heart.slash")
+                            }
                         }
                     }
                 }
@@ -1965,6 +2053,7 @@ private struct IOSCategoryItemsView: View {
 
     @State private var sortAlphabetically: Bool
     @State private var filterText = ""
+    @State private var epgByChannelID: [String: EPGNowNext] = [:]
 
     init(
         section: LibrarySection,
@@ -2007,6 +2096,7 @@ private struct IOSCategoryItemsView: View {
             if section == .live {
                 List(displayedItems) { channel in
                     let isFav = userStore.isFavourite(channel, in: .live)
+                    let nowNext = epgByChannelID[channel.id]
                     Button {
                         onPlayLive(channel, displayedItems)
                     } label: {
@@ -2014,10 +2104,36 @@ private struct IOSCategoryItemsView: View {
                             IOSArtworkImage(url: channel.artwork, title: channel.name, aspectRatio: 16 / 10, contentMode: .fit)
                                 .frame(width: 64)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            Text(channel.name)
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.white)
-                                .lineLimit(2)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(channel.name)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    if channel.supportsCatchUp {
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(theme.accent)
+                                    }
+                                }
+                                if let current = nowNext?.current {
+                                    Text(current.title)
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(0.72))
+                                        .lineLimit(1)
+                                    if let progress = current.progress(at: .now) {
+                                        GeometryReader { bar in
+                                            ZStack(alignment: .leading) {
+                                                Capsule().fill(.white.opacity(0.16))
+                                                Capsule()
+                                                    .fill(theme.accent)
+                                                    .frame(width: max(6, bar.size.width * progress))
+                                            }
+                                        }
+                                        .frame(height: 3.5)
+                                    }
+                                }
+                            }
                             Spacer()
                             if isFav {
                                 Image(systemName: "heart.fill").foregroundStyle(.pink).font(.caption)
@@ -2027,6 +2143,16 @@ private struct IOSCategoryItemsView: View {
                                 .foregroundStyle(theme.accent)
                         }
                         .padding(.vertical, 3)
+                    }
+                    .task(id: channel.id) {
+                        guard epgByChannelID[channel.id] == nil else { return }
+                        let programs = await store.fetchShortEPG(
+                            streamID: channel.streamID ?? channel.id,
+                            server: credentials.server,
+                            username: credentials.username,
+                            password: credentials.password
+                        )
+                        epgByChannelID[channel.id] = EPGNowNext.resolve(from: programs)
                     }
                     .listRowBackground(Color(red: 0.06, green: 0.08, blue: 0.13))
                     .swipeActions {

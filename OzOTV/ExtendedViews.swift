@@ -1580,3 +1580,87 @@ struct TraktSettingsSheet: View {
         }
     }
 }
+
+// MARK: - Resilient Multi-URL Image & Shimmer Skeletons (Shared tvOS & iOS)
+
+struct OzResilientImage<Placeholder: View>: View {
+    let urls: [URL]
+    var contentMode: ContentMode = .fill
+    @ViewBuilder let placeholder: () -> Placeholder
+
+    @State private var candidateIndex = 0
+
+    init(
+        urls: [URL?],
+        contentMode: ContentMode = .fill,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) {
+        var seen = Set<String>()
+        var valid: [URL] = []
+        for candidate in urls.compactMap({ $0 }) {
+            let scheme = candidate.scheme?.lowercased() ?? ""
+            guard scheme == "http" || scheme == "https" || scheme == "file" else { continue }
+            if scheme != "file", (candidate.host ?? "").isEmpty { continue }
+            if seen.insert(candidate.absoluteString).inserted {
+                valid.append(candidate)
+            }
+        }
+        self.urls = valid
+        self.contentMode = contentMode
+        self.placeholder = placeholder
+    }
+
+    private var activeURL: URL? {
+        guard urls.indices.contains(candidateIndex) else { return nil }
+        return urls[candidateIndex]
+    }
+
+    var body: some View {
+        ZStack {
+            if let activeURL {
+                AsyncImage(url: activeURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .aspectRatio(contentMode: contentMode)
+                    case .failure:
+                        placeholder()
+                            .onAppear {
+                                if candidateIndex + 1 < urls.count {
+                                    candidateIndex += 1
+                                }
+                            }
+                    case .empty:
+                        placeholder()
+                    @unknown default:
+                        placeholder()
+                    }
+                }
+                .id(activeURL)
+            } else {
+                placeholder()
+            }
+        }
+        .onChange(of: urls) { _, _ in
+            candidateIndex = 0
+        }
+    }
+}
+
+struct OzShimmerCard: View {
+    var cornerRadius: CGFloat = 14
+    @State private var pulse = false
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(Color.white.opacity(pulse ? 0.13 : 0.05))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(.white.opacity(0.08), lineWidth: 1)
+            )
+            .animation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true), value: pulse)
+            .onAppear { pulse = true }
+    }
+}
+
