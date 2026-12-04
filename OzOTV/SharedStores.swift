@@ -1732,6 +1732,7 @@ final class UserLibraryStore {
         }
     }
 
+    private weak var cachedStore: IPTVStore?
     private var cachedLibraryItems: [LibrarySection: [StreamItem]] = [:]
     private var cachedCategories: [LibrarySection: [ProviderCategory]] = [:]
     private var cachedSettings: AppSettings = AppSettingsStore.load()
@@ -1748,6 +1749,7 @@ final class UserLibraryStore {
         return
         #else
         if let store {
+            cachedStore = store
             cachedLibraryItems = store.items
             cachedCategories = store.categories
         }
@@ -1757,6 +1759,7 @@ final class UserLibraryStore {
         if let credentials {
             cachedCredentials = credentials
         }
+        let resolvedStore = store ?? cachedStore
         let activeSettings = cachedSettings
         let activeCredentials = cachedCredentials
         let resolvedLang = (AppLanguage(rawValue: activeSettings.appLanguage) ?? .system).resolved()
@@ -1770,7 +1773,7 @@ final class UserLibraryStore {
         let snapshotCategories = cachedCategories
         let snapshotHidden = hiddenCategoryKeys
         let snapshotTaste = tasteProfile
-        let snapshotMediaInfo = store?.mediaInfoCache ?? [:]
+        let snapshotMediaInfo = resolvedStore?.mediaInfoCache ?? [:]
         let style = activeSettings.topShelfStyle
         let topShelfContent = activeSettings.topShelfContent
 
@@ -1821,7 +1824,7 @@ final class UserLibraryStore {
             guard !Task.isCancelled, self != nil else { return }
             TVTopShelfContentProvider.topShelfContentDidChange()
 
-            guard let store, let credentials, credentials.isComplete, !curated.targets.isEmpty else { return }
+            guard let resolvedStore, (activeCredentials.isComplete || resolvedStore.isDemoMode), !curated.targets.isEmpty else { return }
             var enriched = curated.entries
             let targets = curated.targets
             let backupMovies = curated.backupMovies
@@ -1832,13 +1835,13 @@ final class UserLibraryStore {
                 guard let idx = enriched.firstIndex(where: { $0.id == target.entryID }) else { continue }
                 switch target.section {
                 case .movies, .series:
-                    let info = await store.fetchMediaInfo(
+                    let info = await resolvedStore.fetchMediaInfo(
                         item: target.item,
                         section: target.section,
                         seriesDetails: nil,
-                        server: credentials.server,
-                        username: credentials.username,
-                        password: credentials.password
+                        server: activeCredentials.server,
+                        username: activeCredentials.username,
+                        password: activeCredentials.password
                     )
                     guard !Task.isCancelled else { return }
                     let before = enriched[idx]
@@ -1846,11 +1849,11 @@ final class UserLibraryStore {
                     if enriched[idx] != before { changed = true }
                 case .live:
                     if let streamID = target.item.streamID {
-                        let programs = await store.fetchShortEPG(
+                        let programs = await resolvedStore.fetchShortEPG(
                             streamID: streamID,
-                            server: credentials.server,
-                            username: credentials.username,
-                            password: credentials.password
+                            server: activeCredentials.server,
+                            username: activeCredentials.username,
+                            password: activeCredentials.password
                         )
                         guard !Task.isCancelled else { return }
                         let nowNext = EPGNowNext.resolve(from: programs)
@@ -1870,7 +1873,7 @@ final class UserLibraryStore {
                         }
                     }
                     // Also pick up iptv-org enriched logo if live artwork was updated after initial sync
-                    if let updatedLive = store.items[.live]?.first(where: { $0.id == target.item.id }),
+                    if let updatedLive = resolvedStore.items[.live]?.first(where: { $0.id == target.item.id }),
                        let updatedArt = updatedLive.artwork,
                        enriched[idx].artworkURL != updatedArt {
                         enriched[idx].artworkURL = updatedArt
@@ -1891,13 +1894,13 @@ final class UserLibraryStore {
                     var slotCursor = 0
                     for backup in backupMovies where slotCursor < slotsNeedingBackdrop.count {
                         guard !Task.isCancelled else { return }
-                        let info = await store.fetchMediaInfo(
+                        let info = await resolvedStore.fetchMediaInfo(
                             item: backup.item,
                             section: .movies,
                             seriesDetails: nil,
-                            server: credentials.server,
-                            username: credentials.username,
-                            password: credentials.password
+                            server: activeCredentials.server,
+                            username: activeCredentials.username,
+                            password: activeCredentials.password
                         )
                         guard !Task.isCancelled else { return }
                         if let bd = info.backdropURL, bd.scheme?.lowercased() == "https" {

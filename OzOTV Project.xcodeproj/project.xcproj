@@ -35,7 +35,6 @@
         }, {
           "target": "OzOTVTopShelf",
           "inclusions": [
-            "ExtendedFeatures.swift",
             "Library.swift",
             "Localization.swift",
           ],

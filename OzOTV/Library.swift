@@ -1194,7 +1194,28 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
     var resumeSeconds: Double = 0
 
     func makeURL() -> URL? {
-        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        // Strip non-playback metadata so deep-link URLs and Keychain Top Shelf snapshots stay compact
+        func slim(_ src: StreamItem) -> StreamItem {
+            StreamItem(
+                id: src.id,
+                name: src.name,
+                streamID: src.streamID,
+                categoryID: src.categoryID,
+                containerExtension: src.containerExtension,
+                episodeNumber: src.episodeNumber,
+                directSource: src.directSource,
+                artwork: src.artwork
+            )
+        }
+        let compact = TopShelfPlayPayload(
+            action: action,
+            section: section,
+            item: slim(item),
+            episode: episode.map(slim),
+            seasonNumber: seasonNumber,
+            resumeSeconds: resumeSeconds
+        )
+        guard let data = try? JSONEncoder().encode(compact) else { return nil }
         let base64 = data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
@@ -1322,10 +1343,13 @@ nonisolated struct TopShelfEntry: Identifiable, Codable, Hashable, Sendable {
     }
 
     mutating func applyMediaInfo(_ info: MediaInfoDetails) {
-        if let backdrop = info.backdropURL {
+        if let backdrop = info.backdropURL,
+           (backdropURL == nil || backdrop.scheme?.lowercased() == "https") {
             backdropURL = backdrop
         }
-        if artworkURL == nil, let art = info.artwork {
+        // Upgrade nil or cleartext http:// provider artwork to HTTPS (HeadBoard ATS requires HTTPS)
+        if let art = info.artwork,
+           (artworkURL == nil || (artworkURL?.scheme?.lowercased() != "https" && art.scheme?.lowercased() == "https")) {
             artworkURL = art
         }
         if let plot = MediaInfoParser.nonEmpty(info.plot) {
@@ -1926,24 +1950,37 @@ nonisolated enum SharedTopShelfStore {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account
+            kSecAttrAccount: account,
+            kSecAttrSynchronizable: kCFBooleanFalse!
         ]
         if write(snapshot, query: query) == errSecSuccess {
             return
         }
-        if snapshot.items.contains(where: { $0.snapshotJPEG != nil }) {
-            var slim = snapshot
-            slim.items = slim.items.map { item in
-                var copy = item
-                copy.snapshotJPEG = nil
-                return copy
-            }
+        var slim = snapshot
+        slim.items = slim.items.map { item in
+            var copy = item
+            copy.snapshotJPEG = nil
+            return copy
+        }
+        if write(slim, query: query) == errSecSuccess {
+            return
+        }
+        // Fallback: trim item count if Keychain value size limit was exceeded
+        if slim.items.count > 6 {
+            slim.items = Array(slim.items.prefix(6))
             _ = write(slim, query: query)
         }
     }
 
     private static func write(_ snapshot: TopShelfSnapshot, query: [CFString: Any]) -> OSStatus {
         guard let data = try? JSONEncoder().encode(snapshot) else { return errSecParam }
+        let updateStatus = SecItemUpdate(
+            query as CFDictionary,
+            [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock] as CFDictionary
+        )
+        if updateStatus == errSecSuccess {
+            return errSecSuccess
+        }
         SecItemDelete(query as CFDictionary)
         var attributes = query
         attributes[kSecValueData] = data
@@ -1956,6 +1993,7 @@ nonisolated enum SharedTopShelfStore {
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
             kSecAttrAccount: account,
+            kSecAttrSynchronizable: kCFBooleanFalse!,
             kSecReturnData: true,
             kSecMatchLimit: kSecMatchLimitOne
         ]

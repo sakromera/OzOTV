@@ -123,12 +123,18 @@ final class ContentProvider: TVTopShelfContentProvider {
     }
 
     private static func headBoardSafeImageURL(_ url: URL?) -> URL? {
-        guard let url, let scheme = url.scheme?.lowercased() else { return nil }
+        guard let url, let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
         if scheme == "https" { return url }
         if scheme == "http" {
-            // HeadBoard enforces ATS (HTTPS); upgrade known HTTPS-capable image CDNs (TMDB, IMDb, Imgur)
-            if let host = url.host?.lowercased(),
-               host.contains("tmdb.org") || host.contains("media-amazon.com") || host.contains("imdb.com") || host.contains("imgur.com") {
+            // HeadBoard enforces ATS (HTTPS); upgrade known HTTPS-capable image CDNs
+            if host.contains("tmdb.org")
+                || host.contains("media-amazon.com")
+                || host.contains("imdb.com")
+                || host.contains("imgur.com")
+                || host.contains("wikimedia.org")
+                || host.contains("wikipedia.org") {
                 var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
                 comps?.scheme = "https"
                 return comps?.url

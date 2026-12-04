@@ -1646,7 +1646,7 @@ struct ContentView: View {
 
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
-                        Text(t("Continue Watching").uppercased())
+                        Text(t("Resume").uppercased())
                             .font(.system(size: 16, weight: .heavy, design: .rounded))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 12)
@@ -1807,10 +1807,6 @@ struct ContentView: View {
 
         return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 26) {
-                if hasTVHeroContent {
-                    tvCinemaHeroBanner
-                }
-
                 HStack(spacing: 28) {
                     ForEach(LibrarySection.allCases) { section in
                         let itemCount = store.items[section]?.count ?? 0
@@ -1830,8 +1826,8 @@ struct ContentView: View {
                                 subtitle: itemCount > 0
                                     ? tf("{1} titles · {2} categories", itemCount.formatted(), sectionCategoryCount.formatted())
                                     : (store.isLoading ? tf("Loading {1}…", localizedSection) : tf("Browse {1}", localizedSection)),
-                                minHeight: hasTVHeroContent ? 168 : (compactHero ? 235 : 330),
-                                maxHeight: hasTVHeroContent ? 186 : (compactHero ? 255 : 360)
+                                minHeight: hasTVHeroContent ? 158 : (compactHero ? 235 : 330),
+                                maxHeight: hasTVHeroContent ? 174 : (compactHero ? 255 : 360)
                             )
                         }
                         .buttonStyle(.card)
@@ -1840,6 +1836,47 @@ struct ContentView: View {
                     }
                 }
                 .focusSection()
+
+                if hasContinueWatching {
+                    // Single unified Continue Watching section: Hero Resume card + remaining items directly below
+                    VStack(alignment: .leading, spacing: 18) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(t("Continue Watching"))
+                                .font(.system(size: 32, weight: .bold, design: .rounded))
+                            Spacer()
+                            Text(tf(continueEntries.count == 1 ? "{1} title" : "{1} titles", continueEntries.count.formatted()))
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+
+                        tvCinemaHeroBanner
+
+                        if !remainingContinueEntries.isEmpty {
+                            ScrollViewReader { proxy in
+                                ScrollView(.horizontal) {
+                                    HStack(spacing: 24) {
+                                        ForEach(remainingContinueEntries.prefix(12)) { entry in
+                                            historyEntryButton(entry, posterHeight: 285)
+                                                .frame(width: 215)
+                                                .focused($focusedHomeTarget, equals: .continueWatching(entry.id))
+                                                .id(entry.id)
+                                        }
+                                    }
+                                    .padding(.vertical, 10)
+                                    .padding(.horizontal, 6)
+                                }
+                                .onAppear {
+                                    if case let .continueWatching(entryID) = lastFocusedHomeTarget {
+                                        proxy.scrollTo(entryID, anchor: .center)
+                                    }
+                                }
+                            }
+                            .focusSection()
+                        }
+                    }
+                } else if hasTVHeroContent {
+                    tvCinemaHeroBanner
+                }
 
                 if showPersonalizeBanner {
                     HStack(spacing: 24) {
@@ -1880,40 +1917,6 @@ struct ContentView: View {
                                     .stroke(activeTheme.accent.opacity(0.35), lineWidth: 1.4)
                             )
                     )
-                    .focusSection()
-                }
-
-                if !remainingContinueEntries.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(t("Continue Watching"))
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
-                            Spacer()
-                            Text(tf(remainingContinueEntries.count == 1 ? "{1} title" : "{1} titles", remainingContinueEntries.count.formatted()))
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.68))
-                        }
-
-                        ScrollViewReader { proxy in
-                            ScrollView(.horizontal) {
-                                HStack(spacing: 24) {
-                                    ForEach(remainingContinueEntries.prefix(12)) { entry in
-                                        historyEntryButton(entry, posterHeight: 285)
-                                            .frame(width: 215)
-                                            .focused($focusedHomeTarget, equals: .continueWatching(entry.id))
-                                            .id(entry.id)
-                                    }
-                                }
-                                .padding(.vertical, 10)
-                                .padding(.horizontal, 6)
-                            }
-                            .onAppear {
-                                if case let .continueWatching(entryID) = lastFocusedHomeTarget {
-                                    proxy.scrollTo(entryID, anchor: .center)
-                                }
-                            }
-                        }
-                    }
                     .focusSection()
                 }
 

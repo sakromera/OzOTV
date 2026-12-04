@@ -1092,6 +1092,35 @@ enum LibrarySearchTests {
         let parsedBadVOD = MediaInfoParser.decodeVODInfo(from: badVODInfoJSON, fallbackTitle: "Test Movie", fallbackArtwork: fallbackPoster)
         precondition(parsedBadVOD?.artwork == fallbackPoster, "Schemeless cover_big must fall back to valid movie artwork")
 
+        // TopShelfEntry.applyMediaInfo must upgrade cleartext http:// provider artwork to HTTPS (required by tvOS HeadBoard ATS)
+        var tsEntry = TopShelfEntry(
+            id: "Movies-ts1",
+            title: "Test",
+            contextTitle: "TEST",
+            summary: nil,
+            artworkURL: URL(string: "http://provider.example.com:8080/poster.jpg"),
+            previewVideoURL: nil,
+            playURL: URL(string: "ozotv://open")!,
+            displayURL: nil,
+            snapshotJPEG: nil
+        )
+        let httpsInfo = MediaInfoDetails(
+            title: "Test",
+            plot: "Plot",
+            cast: nil,
+            director: nil,
+            genre: nil,
+            releaseYear: "2025",
+            rating: "8.0",
+            duration: nil,
+            artwork: URL(string: "https://m.media-amazon.com/images/poster.jpg"),
+            backdropURL: URL(string: "https://image.tmdb.org/t/p/original/bg.jpg"),
+            sources: ["IMDb"]
+        )
+        tsEntry.applyMediaInfo(httpsInfo)
+        precondition(tsEntry.artworkURL?.scheme == "https", "Top Shelf must upgrade http:// provider poster to https:// when enriched")
+        precondition(tsEntry.backdropURL?.scheme == "https")
+
         print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later, downloads, M3U/XMLTV, catch-up, TV guide, custom lists, profiles, handoff & diagnostics: all checks passed.")
     }
 

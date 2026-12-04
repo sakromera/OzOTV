@@ -594,10 +594,7 @@ private struct IOSRootView: View {
                             .background(activeTheme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
                             .padding(.horizontal)
                         }
-                        // Cinema Hero Banner (Continue Watching #1 or top featured Movie)
-                        iosCinemaHeroBanner
-
-                        // Quick Library Overview Cards
+                        // Quick Library Overview Cards at top
                         HStack(spacing: 10) {
                             sectionQuickTile(.live, icon: "dot.radiowaves.left.and.right", tab: .live)
                             sectionQuickTile(.movies, icon: "film.fill", tab: .movies)
@@ -618,8 +615,19 @@ private struct IOSRootView: View {
                             .padding(.horizontal)
                         }
 
-                        if appSettings.showContinueWatchingOnHome, userStore.continueWatching.count > 1 {
-                            continueWatchingShelf
+                        // Single unified Continue Watching section (Hero + remaining rail together), or Featured Hero when empty
+                        if appSettings.showContinueWatchingOnHome, !userStore.continueWatching.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text(t("Continue Watching"))
+                                    .font(.title3.bold())
+                                    .padding(.horizontal)
+                                iosCinemaHeroBanner
+                                if userStore.continueWatching.count > 1 {
+                                    continueWatchingShelf
+                                }
+                            }
+                        } else {
+                            iosCinemaHeroBanner
                         }
 
                         if !userStore.watchLater.isEmpty {
@@ -816,7 +824,7 @@ private struct IOSRootView: View {
                     )
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
-                            Text(t("Continue Watching").uppercased())
+                            Text(t("Resume").uppercased())
                                 .font(.caption2.weight(.heavy))
                                 .foregroundStyle(.black)
                                 .padding(.horizontal, 8)
@@ -997,14 +1005,9 @@ private struct IOSRootView: View {
     }
 
     private var continueWatchingShelf: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(t("Continue Watching"))
-                .font(.title3.bold())
-                .padding(.horizontal)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
-                    ForEach(Array(userStore.continueWatching.dropFirst().prefix(12))) { entry in
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(Array(userStore.continueWatching.dropFirst().prefix(12))) { entry in
                         Button {
                             playHistoryEntry(entry, startFromBeginning: false)
                         } label: {
@@ -1060,7 +1063,6 @@ private struct IOSRootView: View {
                 }
                 .padding(.horizontal)
             }
-        }
     }
 
     private var favouritesShelf: some View {
