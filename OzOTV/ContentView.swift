@@ -55,10 +55,10 @@ struct ContentView: View {
         case watchLater(String)
         case downloadItem(String)
         case recommendation(String)
-        case liveSport(String)
         case search
         case downloads
         case favourites
+        case profile
         case provider
     }
 
@@ -1581,6 +1581,7 @@ struct ContentView: View {
                 .accessibilityLabel(t("Favourites"))
 
                 Button {
+                    lastFocusedHomeTarget = .profile
                     showingProfiles = true
                 } label: {
                     Label(userStore.activeProfile.name, systemImage: userStore.activeProfile.avatarSymbol)
@@ -1588,6 +1589,7 @@ struct ContentView: View {
                         .foregroundStyle(userStore.activeProfile.isKids ? .orange : .white)
                 }
                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
+                .focused($focusedHomeTarget, equals: .profile)
                 .accessibilityLabel(t("Profiles"))
 
                 Button {
@@ -1608,206 +1610,32 @@ struct ContentView: View {
         .padding(.top, 24)
         .padding(.bottom, 10)
         .focusSection()
-    }
-
-    private var hasTVHeroContent: Bool {
-        if appSettings.showContinueWatchingOnHome && !userStore.continueWatching.isEmpty { return true }
-        return store.items[.movies]?.contains(where: { $0.backdrop != nil || $0.artwork != nil }) == true
-    }
-
-    @ViewBuilder
-    private var tvCinemaHeroBanner: some View {
-        if appSettings.showContinueWatchingOnHome, let entry = userStore.continueWatching.first {
-            let subtitle: String = {
-                if let ep = entry.episode {
-                    let s = entry.seasonNumber.map { "S\($0) · " } ?? ""
-                    return "\(s)\(ep.episodeTitle())"
-                }
-                return entry.section.localizedName(in: activeLanguage)
-            }()
-            ZStack(alignment: .bottomLeading) {
-                GeometryReader { geo in
-                    OzResilientImage(urls: [entry.item.backdrop, entry.item.artwork], contentMode: .fill) {
-                        Color(red: 0.08, green: 0.11, blue: 0.18)
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .clipped()
-                }
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.45), .black.opacity(0.92)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                LinearGradient(
-                    colors: [.black.opacity(0.82), .black.opacity(0.25), .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) {
-                        Text(t("Resume").uppercased())
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(activeTheme.accent, in: Capsule())
-                        if let rating = TopShelfEntry.formatRating(entry.item.rating) {
-                            Text("★ \(rating)")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(.yellow)
-                        }
-                    }
-                    Text(entry.item.name)
-                        .font(.system(size: 42, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.82))
-                        .lineLimit(1)
-
-                    if let prog = entry.progress, prog > 0.01 {
-                        ProgressView(value: prog)
-                            .tint(activeTheme.accent)
-                            .frame(maxWidth: 460)
-                    }
-
-                    HStack(spacing: 18) {
-                        Button {
-                            resumeHistoryEntry(entry, startFromBeginning: false)
-                        } label: {
-                            Label(t("Resume"), systemImage: "play.fill")
-                                .font(.system(size: 24, weight: .bold))
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 28, verticalPadding: 14))
-
-                        Button {
-                            resumeHistoryEntry(entry, startFromBeginning: true)
-                        } label: {
-                            Label(t("Start Over"), systemImage: "arrow.counterclockwise")
-                                .font(.system(size: 23, weight: .semibold))
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 14))
-
-                        if entry.section == .movies || entry.section == .series {
-                            Button {
-                                if entry.section == .movies {
-                                    selectedMovie = entry.item
-                                    selectedMovieQueue = [entry.item]
-                                } else {
-                                    selectedSeries = entry.item
-                                }
-                            } label: {
-                                Label(t("Details"), systemImage: "info.circle")
-                                    .font(.system(size: 24, weight: .semibold))
-                            }
-                            .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-                .padding(36)
+        .onMoveCommand { direction in
+            guard direction == .down else { return }
+            switch focusedHomeTarget {
+            case .provider, .profile:
+                focusedHomeTarget = .section(.series)
+            case .favourites, .downloads:
+                focusedHomeTarget = .section(.movies)
+            default:
+                focusedHomeTarget = .section(.live)
             }
-            .frame(height: 310)
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .strokeBorder(.white.opacity(0.14), lineWidth: 1.5)
-            )
-            .focusSection()
-        } else if let featured = store.items[.movies]?.first(where: { $0.backdrop != nil || $0.artwork != nil }) {
-            ZStack(alignment: .bottomLeading) {
-                GeometryReader { geo in
-                    OzResilientImage(urls: [featured.backdrop, featured.artwork], contentMode: .fill) {
-                        Color(red: 0.08, green: 0.11, blue: 0.18)
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .clipped()
-                }
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.42), .black.opacity(0.92)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                LinearGradient(
-                    colors: [.black.opacity(0.80), .black.opacity(0.22), .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) {
-                        Text(t("Featured").uppercased())
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(activeTheme.accent, in: Capsule())
-                        if let rating = TopShelfEntry.formatRating(featured.rating) {
-                            Text("★ \(rating)")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(.yellow)
-                        }
-                        ForEach(TopShelfEntry.inferQualityTags(from: featured.name).prefix(2), id: \.self) { tag in
-                            Text(tag)
-                                .font(.system(size: 15, weight: .heavy))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.white.opacity(0.18), in: Capsule())
-                        }
-                    }
-                    Text(featured.name)
-                        .font(.system(size: 42, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    HStack(spacing: 18) {
-                        Button {
-                            select(featured, in: .movies, queue: Array((store.items[.movies] ?? [featured]).prefix(20)))
-                        } label: {
-                            Label(t("Play"), systemImage: "play.fill")
-                                .font(.system(size: 24, weight: .bold))
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 28, verticalPadding: 14))
-
-                        Button {
-                            selectedMovie = featured
-                            selectedMovieQueue = Array((store.items[.movies] ?? [featured]).prefix(20))
-                        } label: {
-                            Label(t("Details"), systemImage: "info.circle")
-                                .font(.system(size: 24, weight: .semibold))
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
-                    }
-                    .padding(.top, 4)
-                }
-                .padding(36)
-            }
-            .frame(height: 300)
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .strokeBorder(.white.opacity(0.14), lineWidth: 1.5)
-            )
-            .focusSection()
         }
     }
 
     private var homeScreen: some View {
         let continueEntries = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
         let hasContinueWatching = !continueEntries.isEmpty
-        let remainingContinueEntries = hasContinueWatching ? Array(continueEntries.dropFirst()) : []
         let watchLaterEntries = userStore.watchLater
-        let recs = userStore.recommendations
         let showPersonalizeBanner = !userStore.tasteProfile.hasCompletedOnboarding
             && !userStore.tasteProfile.dismissedOnboardingBanner
             && !userStore.tasteProfile.hasAnyPreferences
             && !store.items.values.allSatisfy(\.isEmpty)
-        let compactHero = hasTVHeroContent || !watchLaterEntries.isEmpty || downloadManager.hasAnyItems || !recs.isEmpty || showPersonalizeBanner
+        let compactHero = hasContinueWatching || !watchLaterEntries.isEmpty || downloadManager.hasAnyItems || showPersonalizeBanner
 
         return ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 26) {
-                HStack(spacing: 28) {
+            VStack(alignment: .leading, spacing: 28) {
+                HStack(spacing: 32) {
                     ForEach(LibrarySection.allCases) { section in
                         let itemCount = store.items[section]?.count ?? 0
                         let sectionCategoryCount = store.categories[section]?.count ?? 0
@@ -1826,8 +1654,8 @@ struct ContentView: View {
                                 subtitle: itemCount > 0
                                     ? tf("{1} titles · {2} categories", itemCount.formatted(), sectionCategoryCount.formatted())
                                     : (store.isLoading ? tf("Loading {1}…", localizedSection) : tf("Browse {1}", localizedSection)),
-                                minHeight: hasTVHeroContent ? 158 : (compactHero ? 235 : 330),
-                                maxHeight: hasTVHeroContent ? 174 : (compactHero ? 255 : 360)
+                                minHeight: compactHero ? 225 : 330,
+                                maxHeight: compactHero ? 245 : 360
                             )
                         }
                         .buttonStyle(.card)
@@ -1838,8 +1666,7 @@ struct ContentView: View {
                 .focusSection()
 
                 if hasContinueWatching {
-                    // Single unified Continue Watching section: Hero Resume card + remaining items directly below
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 14) {
                         HStack(alignment: .firstTextBaseline) {
                             Text(t("Continue Watching"))
                                 .font(.system(size: 32, weight: .bold, design: .rounded))
@@ -1849,33 +1676,27 @@ struct ContentView: View {
                                 .foregroundStyle(.white.opacity(0.68))
                         }
 
-                        tvCinemaHeroBanner
-
-                        if !remainingContinueEntries.isEmpty {
-                            ScrollViewReader { proxy in
-                                ScrollView(.horizontal) {
-                                    HStack(spacing: 24) {
-                                        ForEach(remainingContinueEntries.prefix(12)) { entry in
-                                            historyEntryButton(entry, posterHeight: 285)
-                                                .frame(width: 215)
-                                                .focused($focusedHomeTarget, equals: .continueWatching(entry.id))
-                                                .id(entry.id)
-                                        }
+                        ScrollViewReader { proxy in
+                            ScrollView(.horizontal) {
+                                HStack(spacing: 24) {
+                                    ForEach(continueEntries.prefix(12)) { entry in
+                                        historyEntryButton(entry, posterHeight: 285)
+                                            .frame(width: 215)
+                                            .focused($focusedHomeTarget, equals: .continueWatching(entry.id))
+                                            .id(entry.id)
                                     }
-                                    .padding(.vertical, 10)
-                                    .padding(.horizontal, 6)
                                 }
-                                .onAppear {
-                                    if case let .continueWatching(entryID) = lastFocusedHomeTarget {
-                                        proxy.scrollTo(entryID, anchor: .center)
-                                    }
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 6)
+                            }
+                            .onAppear {
+                                if case let .continueWatching(entryID) = lastFocusedHomeTarget {
+                                    proxy.scrollTo(entryID, anchor: .center)
                                 }
                             }
-                            .focusSection()
                         }
                     }
-                } else if hasTVHeroContent {
-                    tvCinemaHeroBanner
+                    .focusSection()
                 }
 
                 if showPersonalizeBanner {
@@ -2111,70 +1932,12 @@ struct ContentView: View {
                     }
                     .focusSection()
                 }
-
-                if !recs.liveSports.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Label(t("Live Sports"), systemImage: "sportscourt.fill")
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
-                            Spacer()
-                            Text(tf("{1} titles", recs.liveSports.count.formatted()))
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.68))
-                        }
-
-                        ScrollView(.horizontal) {
-                            HStack(spacing: 22) {
-                                ForEach(recs.liveSports) { channel in
-                                    let favourited = userStore.isFavourite(channel, in: .live)
-                                    Button {
-                                        lastFocusedHomeTarget = .liveSport(channel.id)
-                                        select(channel, in: .live, queue: recs.liveSports)
-                                    } label: {
-                                        StreamCard(
-                                            item: channel,
-                                            section: .live,
-                                            isFavourite: favourited,
-                                            progress: nil,
-                                            posterHeight: 165
-                                        )
-                                        .frame(width: 270)
-                                    }
-                                    .buttonStyle(.card)
-                                    .focused($focusedHomeTarget, equals: .liveSport(channel.id))
-                                    .contextMenu {
-                                        Button {
-                                            toggleFavourite(channel, in: .live)
-                                        } label: {
-                                            Label(
-                                                favourited ? t("Remove from Favourites") : t("Add to Favourites"),
-                                                systemImage: favourited ? "heart.slash" : "heart"
-                                            )
-                                        }
-                                        Button {
-                                            markAlreadyWatched(channel, in: .live)
-                                        } label: {
-                                            Label(t("Already Watched"), systemImage: "checkmark.circle")
-                                        }
-                                        Button(role: .destructive) {
-                                            dismissRecommendation(channel, in: .live)
-                                        } label: {
-                                            Label(t("Not Interested"), systemImage: "hand.thumbsdown")
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 10)
-                            .padding(.horizontal, 6)
-                        }
-                    }
-                    .focusSection()
-                }
             }
             .padding(.horizontal, 54)
             .padding(.top, 18)
             .padding(.bottom, 42)
         }
+        .focusSection()
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: focusedHomeTarget) { _, newValue in
             if let newValue {
@@ -3534,6 +3297,7 @@ private struct LibrarySectionCard: View {
     }
 
     var body: some View {
+        let isCompact = minHeight < 200
         ZStack(alignment: .bottomLeading) {
             RoundedRectangle(cornerRadius: 22)
                 .fill(
@@ -3544,24 +3308,25 @@ private struct LibrarySectionCard: View {
                     )
                 )
             Image(systemName: section.icon)
-                .font(.system(size: 88, weight: .medium))
+                .font(.system(size: isCompact ? 50 : 88, weight: .medium))
                 .foregroundStyle(tileAccent)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.bottom, 64)
-            VStack(alignment: .leading, spacing: 10) {
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isCompact ? .topTrailing : .center)
+                .padding(isCompact ? 22 : 0)
+                .padding(.bottom, isCompact ? 0 : 64)
+            VStack(alignment: .leading, spacing: isCompact ? 6 : 10) {
                 Text(section.localizedName(in: lang).uppercased())
-                    .font(.system(size: 38, weight: .heavy, design: .rounded))
+                    .font(.system(size: isCompact ? 30 : 38, weight: .heavy, design: .rounded))
                     .tracking(lang.isRTL ? 0 : 1.8)
                     .foregroundStyle(.white)
                 if !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 24, weight: .medium))
+                        .font(.system(size: isCompact ? 20 : 24, weight: .medium))
                         .foregroundStyle(.white.opacity(0.80))
                         .lineLimit(2)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(28)
+            .padding(isCompact ? 22 : 28)
         }
         .frame(maxWidth: .infinity, minHeight: minHeight, maxHeight: maxHeight)
         .overlay(

@@ -615,19 +615,8 @@ private struct IOSRootView: View {
                             .padding(.horizontal)
                         }
 
-                        // Single unified Continue Watching section (Hero + remaining rail together), or Featured Hero when empty
                         if appSettings.showContinueWatchingOnHome, !userStore.continueWatching.isEmpty {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(t("Continue Watching"))
-                                    .font(.title3.bold())
-                                    .padding(.horizontal)
-                                iosCinemaHeroBanner
-                                if userStore.continueWatching.count > 1 {
-                                    continueWatchingShelf
-                                }
-                            }
-                        } else {
-                            iosCinemaHeroBanner
+                            continueWatchingShelf
                         }
 
                         if !userStore.watchLater.isEmpty {
@@ -682,48 +671,6 @@ private struct IOSRootView: View {
                                     .stroke(activeTheme.accent.opacity(0.32), lineWidth: 1)
                             )
                             .padding(.horizontal)
-                        }
-
-                        let recs = userStore.recommendations
-                        if !recs.liveSports.isEmpty {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Label(t("Live Sports"), systemImage: "sportscourt.fill")
-                                    .font(.title3.bold())
-                                    .padding(.horizontal)
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(alignment: .top, spacing: 12) {
-                                        ForEach(recs.liveSports) { ch in
-                                            let isFav = userStore.isFavourite(ch, in: .live)
-                                            posterNavItem(ch, section: .live, queue: recs.liveSports)
-                                                .frame(width: 144)
-                                                .contextMenu {
-                                                    Button {
-                                                        userStore.toggleFavourite(ch, in: .live, playbackURLProvider: { target, sec in
-                                                            store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                                                        })
-                                                    } label: {
-                                                        Label(isFav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: isFav ? "heart.slash" : "heart")
-                                                    }
-                                                    Button {
-                                                        userStore.markAlreadyWatched(ch, in: .live, playbackURLProvider: { target, sec in
-                                                            store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                                                        })
-                                                        userStore.refreshRecommendations(store: store, settings: appSettings)
-                                                    } label: {
-                                                        Label(t("Already Watched"), systemImage: "checkmark.circle")
-                                                    }
-                                                    Button(role: .destructive) {
-                                                        userStore.dismissRecommendation(ch, in: .live)
-                                                        userStore.refreshRecommendations(store: store, settings: appSettings)
-                                                    } label: {
-                                                        Label(t("Not Interested"), systemImage: "hand.thumbsdown")
-                                                    }
-                                                }
-                                        }
-                                    }
-                                    .padding(.horizontal)
-                                }
-                            }
                         }
 
                         if !userStore.favourites.isEmpty {
@@ -802,148 +749,6 @@ private struct IOSRootView: View {
         }
     }
 
-    @ViewBuilder
-    private var iosCinemaHeroBanner: some View {
-        if appSettings.showContinueWatchingOnHome, let entry = userStore.continueWatching.first {
-            let subtitle: String = {
-                if let ep = entry.episode {
-                    let s = entry.seasonNumber.map { "S\($0) · " } ?? ""
-                    return "\(s)\(ep.episodeTitle())"
-                }
-                return entry.section.localizedName(in: activeLanguage)
-            }()
-            Button {
-                playHistoryEntry(entry, startFromBeginning: false)
-            } label: {
-                ZStack(alignment: .bottomLeading) {
-                    heroBackdropImage(urls: [entry.item.backdrop, entry.item.artwork], height: useIPadSidebar ? 280 : 204)
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.45), .black.opacity(0.90)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text(t("Resume").uppercased())
-                                .font(.caption2.weight(.heavy))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(activeTheme.accent, in: Capsule())
-                            if let ratingStr = TopShelfEntry.formatRating(entry.item.rating) {
-                                Text("★ \(ratingStr)")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.yellow)
-                            }
-                        }
-                        Text(entry.item.name)
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        HStack(spacing: 10) {
-                            Text(subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.8))
-                                .lineLimit(1)
-                            Spacer()
-                            Label(t("Resume"), systemImage: "play.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(.white, in: Capsule())
-                        }
-                        if let prog = entry.progress, prog > 0.01 {
-                            ProgressView(value: prog)
-                                .tint(activeTheme.accent)
-                        }
-                    }
-                    .padding(14)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal)
-        } else if let featured = store.items[.movies]?.first(where: { $0.backdrop != nil || $0.artwork != nil }) {
-            Button {
-                launchPlayback(section: .movies, item: featured, queue: Array((store.items[.movies] ?? [featured]).prefix(20)), startOverride: nil)
-            } label: {
-                ZStack(alignment: .bottomLeading) {
-                    heroBackdropImage(urls: [featured.backdrop, featured.artwork], height: useIPadSidebar ? 280 : 204)
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.42), .black.opacity(0.90)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text(t("Featured").uppercased())
-                                .font(.caption2.weight(.heavy))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(activeTheme.accent, in: Capsule())
-                            if let ratingStr = TopShelfEntry.formatRating(featured.rating) {
-                                Text("★ \(ratingStr)")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.yellow)
-                            }
-                            ForEach(TopShelfEntry.inferQualityTags(from: featured.name).prefix(2), id: \.self) { tag in
-                                Text(tag)
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.white.opacity(0.18), in: Capsule())
-                            }
-                        }
-                        HStack {
-                            Text(featured.name)
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            Spacer()
-                            Label(t("Play"), systemImage: "play.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(.white, in: Capsule())
-                        }
-                    }
-                    .padding(14)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal)
-        }
-    }
-
-    private func heroBackdropImage(urls: [URL?], height: CGFloat) -> some View {
-        let primary = urls.compactMap { $0 }.first
-        let fallbacks = Array(urls.compactMap { $0 }.dropFirst())
-        return LinearGradient(
-            colors: [Color(red: 0.11, green: 0.15, blue: 0.24), Color(red: 0.06, green: 0.09, blue: 0.14)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-        .frame(maxWidth: .infinity)
-        .frame(height: height)
-        .overlay {
-            IOSArtworkImage(url: primary, fallbackURLs: fallbacks, title: "", aspectRatio: nil, contentMode: .fill)
-        }
-        .clipped()
-    }
-
     private var emptyProviderPrompt: some View {
         VStack(spacing: 16) {
             Image(systemName: "play.tv.fill")
@@ -1005,9 +810,14 @@ private struct IOSRootView: View {
     }
 
     private var continueWatchingShelf: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(alignment: .top, spacing: 12) {
-                ForEach(Array(userStore.continueWatching.dropFirst().prefix(12))) { entry in
+        VStack(alignment: .leading, spacing: 10) {
+            Text(t("Continue Watching"))
+                .font(.title3.bold())
+                .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(userStore.continueWatching.prefix(12)) { entry in
                         Button {
                             playHistoryEntry(entry, startFromBeginning: false)
                         } label: {
@@ -1063,6 +873,7 @@ private struct IOSRootView: View {
                 }
                 .padding(.horizontal)
             }
+        }
     }
 
     private var favouritesShelf: some View {
