@@ -65,7 +65,7 @@ struct ContentView: View {
     @State private var searchText = ""
     @State private var searchSectionFilter: LibrarySection? = nil
     @State private var favouritesSectionFilter: LibrarySection? = nil
-    @State private var sortAlphabetically = false
+    @State private var categorySortOrder: CategorySortOrder = .provider
     @State private var showHiddenCategories = false
     @State private var lastFocusedHomeTarget: HomeFocusTarget?
     @State private var lastFocusedCategoryBySection: [LibrarySection: String] = [:]
@@ -440,7 +440,7 @@ struct ContentView: View {
                 selectedMovieQueue = []
             } else if selectedCategoryID != nil {
                 selectedCategoryID = nil
-                sortAlphabetically = false
+                categorySortOrder = .provider
             } else if showingFavourites {
                 showingFavourites = false
             } else if showingDownloads {
@@ -1528,8 +1528,15 @@ struct ContentView: View {
                     lastFocusedHomeTarget = .search
                     showingSearchOverlay = true
                 } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 24, weight: .semibold))
+                    HStack(spacing: 9) {
+                        Image(systemName: "magnifyingglass")
+                        if focusedHomeTarget == .search {
+                            Text(t("Search"))
+                                .font(.system(size: 21, weight: .semibold))
+                                .fixedSize()
+                        }
+                    }
+                    .font(.system(size: 24, weight: .semibold))
                 }
                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
                 .focused($focusedHomeTarget, equals: .search)
@@ -1546,6 +1553,11 @@ struct ContentView: View {
                     HStack(spacing: 8) {
                         Image(systemName: activeCount > 0 ? "arrow.down.circle.fill" : "arrow.down.circle")
                             .foregroundStyle((dlCount > 0 || activeCount > 0) ? activeTheme.accent : .white)
+                        if focusedHomeTarget == .downloads {
+                            Text(t("Downloads"))
+                                .font(.system(size: 21, weight: .semibold))
+                                .fixedSize()
+                        }
                         if activeCount > 0 {
                             Text("\(activeCount)↓")
                                 .font(.system(size: 20, weight: .bold).monospacedDigit())
@@ -1569,6 +1581,11 @@ struct ContentView: View {
                     HStack(spacing: 8) {
                         Image(systemName: favouriteCount > 0 ? "heart.fill" : "heart")
                             .foregroundStyle(favouriteCount > 0 ? .pink : .white)
+                        if focusedHomeTarget == .favourites {
+                            Text(t("Favourites"))
+                                .font(.system(size: 21, weight: .semibold))
+                                .fixedSize()
+                        }
                         if favouriteCount > 0 {
                             Text("\(favouriteCount)")
                                 .font(.system(size: 20, weight: .bold).monospacedDigit())
@@ -1598,13 +1615,21 @@ struct ContentView: View {
                     searchText = ""
                     showingAppSettings = true
                 } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 24, weight: .semibold))
+                    HStack(spacing: 9) {
+                        Image(systemName: "gearshape.fill")
+                        if focusedHomeTarget == .provider {
+                            Text(t("Settings"))
+                                .font(.system(size: 21, weight: .semibold))
+                                .fixedSize()
+                        }
+                    }
+                    .font(.system(size: 24, weight: .semibold))
                 }
                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 13))
                 .focused($focusedHomeTarget, equals: .provider)
                 .accessibilityLabel(t("Settings"))
             }
+            .animation(.easeInOut(duration: 0.16), value: focusedHomeTarget)
         }
         .padding(.horizontal, 54)
         .padding(.top, 24)
@@ -2402,45 +2427,125 @@ struct ContentView: View {
                         }
 
                         if !downloadManager.downloads.isEmpty {
-                            VStack(alignment: .leading, spacing: 18) {
-                                Text(t("Downloaded"))
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                                LazyVGrid(columns: columns(for: .movies), spacing: 22) {
-                                    ForEach(downloadManager.downloads) { entry in
-                                        Button {
-                                            playDownloadedItem(entry)
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 8) {
-                                                StreamCard(
-                                                    item: StreamItem(
-                                                        id: entry.item.id,
-                                                        name: entry.displayTitle,
-                                                        artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork
-                                                    ),
-                                                    section: entry.section,
-                                                    isFavourite: false,
-                                                    progress: userStore.historyEntry(for: (entry.parentSeries ?? entry.item).id, in: entry.section)?.progress
-                                                )
-                                                Text("\(t("Offline")) · \(entry.formattedSize)")
-                                                    .font(.system(size: 18, weight: .bold, design: .rounded))
-                                                    .foregroundStyle(.green)
-                                                    .padding(.horizontal, 8)
-                                                    .padding(.bottom, 4)
-                                            }
-                                            .frame(maxWidth: .infinity)
-                                        }
-                                        .buttonStyle(.card)
-                                        .contextMenu {
-                                            Button(role: .destructive) {
-                                                downloadManager.deleteDownload(id: entry.id)
+                            let grouped = DownloadGroupHelper.group(downloadManager.downloads)
+
+                            if !grouped.movies.isEmpty {
+                                VStack(alignment: .leading, spacing: 18) {
+                                    HStack {
+                                        Text(t("Movies"))
+                                            .font(.system(size: 30, weight: .bold, design: .rounded))
+                                        Spacer()
+                                        Text("\(grouped.movies.count)")
+                                            .font(.system(size: 22, weight: .semibold))
+                                            .foregroundStyle(.white.opacity(0.65))
+                                    }
+                                    LazyVGrid(columns: columns(for: .movies), spacing: 22) {
+                                        ForEach(grouped.movies) { entry in
+                                            Button {
+                                                playDownloadedItem(entry)
                                             } label: {
-                                                Label(t("Delete Download"), systemImage: "trash")
+                                                VStack(alignment: .leading, spacing: 6) {
+                                                    StreamCard(
+                                                        item: StreamItem(
+                                                            id: entry.item.id,
+                                                            name: entry.displayTitle,
+                                                            artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork
+                                                        ),
+                                                        section: .movies,
+                                                        isFavourite: false,
+                                                        progress: userStore.historyEntry(for: entry.item.id, in: .movies)?.progress,
+                                                        isDownloaded: true
+                                                    )
+                                                    Text("\(t("Offline")) · \(entry.formattedSize)")
+                                                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                                                        .foregroundStyle(.green)
+                                                        .padding(.horizontal, 6)
+                                                }
+                                                .frame(maxWidth: .infinity)
+                                            }
+                                            .buttonStyle(.card)
+                                            .contextMenu {
+                                                Button(role: .destructive) {
+                                                    downloadManager.deleteDownload(id: entry.id)
+                                                } label: {
+                                                    Label(t("Delete Download"), systemImage: "trash")
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                .focusSection()
                             }
-                            .focusSection()
+
+                            ForEach(grouped.seriesGroups) { seriesGroup in
+                                VStack(alignment: .leading, spacing: 16) {
+                                    HStack(spacing: 16) {
+                                        Text(seriesGroup.title)
+                                            .font(.system(size: 30, weight: .bold, design: .rounded))
+                                            .lineLimit(1)
+                                        Text("\(seriesGroup.episodes.count) \(t("Episodes")) · \(seriesGroup.formattedSize)")
+                                            .font(.system(size: 20, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(activeTheme.accent)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 6)
+                                            .background(activeTheme.accent.opacity(0.14), in: Capsule())
+                                        Spacer()
+                                        Button {
+                                            for ep in seriesGroup.episodes {
+                                                downloadManager.deleteDownload(id: ep.id)
+                                            }
+                                        } label: {
+                                            Label(t("Remove Series"), systemImage: "trash")
+                                                .font(.system(size: 20, weight: .semibold))
+                                                .foregroundStyle(.orange)
+                                        }
+                                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 10))
+                                    }
+
+                                    ScrollView(.horizontal) {
+                                        HStack(spacing: 22) {
+                                            ForEach(seriesGroup.episodes) { entry in
+                                                let savedSeries = userStore.historyEntry(for: (entry.parentSeries ?? entry.item).id, in: .series)
+                                                let epProgress = (savedSeries?.episode?.id == entry.item.id) ? savedSeries?.progress : nil
+                                                Button {
+                                                    playDownloadedItem(entry)
+                                                } label: {
+                                                    VStack(alignment: .leading, spacing: 6) {
+                                                        StreamCard(
+                                                            item: StreamItem(
+                                                                id: entry.item.id,
+                                                                name: entry.seasonNumber.map { "S\($0) · \(entry.item.episodeTitle())" } ?? entry.item.episodeTitle(),
+                                                                artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? seriesGroup.artwork
+                                                            ),
+                                                            section: .series,
+                                                            isFavourite: false,
+                                                            progress: epProgress,
+                                                            isDownloaded: true,
+                                                            posterHeight: 260
+                                                        )
+                                                        .frame(width: 215)
+                                                        Text("\(t("Offline")) · \(entry.formattedSize)")
+                                                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                                                            .foregroundStyle(.green)
+                                                            .padding(.horizontal, 6)
+                                                    }
+                                                }
+                                                .buttonStyle(.card)
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        downloadManager.deleteDownload(id: entry.id)
+                                                    } label: {
+                                                        Label(t("Delete Download"), systemImage: "trash")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 8)
+                                        .padding(.horizontal, 6)
+                                    }
+                                }
+                                .focusSection()
+                            }
                         }
                     }
                     .padding(12)
@@ -2550,7 +2655,7 @@ struct ContentView: View {
                 HStack(spacing: 18) {
                     Button {
                         selectedCategoryID = nil
-                        sortAlphabetically = false
+                        categorySortOrder = .provider
                     } label: {
                         Label(t("Categories"), systemImage: "chevron.left")
                             .font(.system(size: 26, weight: .semibold))
@@ -2568,13 +2673,12 @@ struct ContentView: View {
 
                     if section != .live {
                         Button {
-                            sortAlphabetically.toggle()
+                            categorySortOrder = categorySortOrder.next()
                         } label: {
-                            Image(systemName: sortAlphabetically ? "arrow.up" : "list.bullet")
-                                .font(.system(size: 25, weight: .semibold))
+                            Label(t(categorySortOrder.rawValue), systemImage: categorySortOrder.icon)
+                                .font(.system(size: 21, weight: .semibold))
                         }
-                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 22, horizontalPadding: 22, verticalPadding: 14))
-                        .accessibilityLabel(sortAlphabetically ? "Use provider order" : "Sort A to Z")
+                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 20, verticalPadding: 12))
                     }
 
                     Spacer()
@@ -2712,7 +2816,7 @@ struct ContentView: View {
                                 lastFocusedCategoryBySection[activeSection] = category.id
                                 selectedCategoryID = category.id
                                 searchText = ""
-                                sortAlphabetically = activeSection != .live && appSettings.defaultSortAlphabetically
+                                categorySortOrder = (activeSection != .live && appSettings.defaultSortAlphabetically) ? .alphabetical : .provider
                             } label: {
                                 CategoryMosaicCard(
                                     title: isPinned ? "📌 \(category.name)" : category.name,
@@ -2769,9 +2873,10 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let categoryItems = allItems.filter { $0.categoryID == selectedCategoryID }
-            let visibleItems = sortAlphabetically && activeSection != .live
-                ? categoryItems.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                : categoryItems
+            let visibleItems = activeSection == .live ? categoryItems : categorySortOrder.sort(categoryItems)
+            let alphaIndex = (activeSection != .live && categorySortOrder == .alphabetical && visibleItems.count > 24)
+                ? CategorySortOrder.alphabetIndex(for: visibleItems)
+                : []
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     Text(activeSection == .live ? t("CHANNELS") : t("TITLES"))
@@ -2829,12 +2934,32 @@ struct ContentView: View {
                 } else {
                     let categoryFocusKey = "\(activeSection.id):\(selectedCategoryID ?? "")"
                     ScrollViewReader { proxy in
-                        ScrollView(.vertical) {
-                            LazyVGrid(
-                                columns: columns(for: activeSection),
-                                alignment: .center,
-                                spacing: 20
-                            ) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            if !alphaIndex.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(alphaIndex, id: \.letter) { entry in
+                                            Button(entry.letter) {
+                                                withAnimation(.easeInOut(duration: 0.2)) {
+                                                    proxy.scrollTo(entry.firstItemID, anchor: .top)
+                                                }
+                                                focusedTitleItemID = entry.firstItemID
+                                            }
+                                            .font(.system(size: 19, weight: .bold, design: .rounded))
+                                            .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 10, horizontalPadding: 14, verticalPadding: 8))
+                                        }
+                                    }
+                                    .padding(.horizontal, 4)
+                                }
+                                .focusSection()
+                            }
+
+                            ScrollView(.vertical) {
+                                LazyVGrid(
+                                    columns: columns(for: activeSection),
+                                    alignment: .center,
+                                    spacing: 20
+                                ) {
                                 ForEach(visibleItems) { item in
                                     let favourited = userStore.isFavourite(item, in: activeSection)
                                     Button {
@@ -2896,6 +3021,7 @@ struct ContentView: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 14)
+                        }
                         }
                         .onChange(of: focusedTitleItemID) { _, newValue in
                             if let newValue {
@@ -3339,6 +3465,7 @@ private struct LibrarySectionCard: View {
 }
 
 private struct StreamCard: View {
+    @Environment(\.ozTheme) private var theme
     let item: StreamItem
     let section: LibrarySection
     var isFavourite = false
@@ -3369,103 +3496,117 @@ private struct StreamCard: View {
                 }
             }
         } else {
-            ZStack(alignment: .bottomLeading) {
-                GeometryReader { geometry in
-                    AsyncImage(url: item.artwork) { image in
-                        image.resizable()
-                            .scaledToFill()
-                            .frame(width: geometry.size.width, height: geometry.size.height)
-                            .clipped()
-                    } placeholder: {
-                        LinearGradient(
-                            colors: [.indigo.opacity(0.7), .cyan.opacity(0.2)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        .overlay {
-                            Image(systemName: section.icon)
-                                .font(.system(size: 48, weight: .light))
-                                .foregroundStyle(.white.opacity(0.75))
+            let ratingText = TopShelfEntry.formatRating(item.rating)
+            let qualityTag = TopShelfEntry.inferQualityTags(from: item.name).first
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack(alignment: .bottomLeading) {
+                    GeometryReader { geometry in
+                        OzResilientImage(urls: [item.artwork, item.backdrop], contentMode: .fill) {
+                            LinearGradient(
+                                colors: [.indigo.opacity(0.55), .cyan.opacity(0.18)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            .overlay {
+                                Image(systemName: section.icon)
+                                    .font(.system(size: 48, weight: .light))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
                         }
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .clipped()
                     }
-                }
-
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.68), .black.opacity(0.95)],
-                    startPoint: .center,
-                    endPoint: .bottom
-                )
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(item.name)
-                        .font(.system(size: 25, weight: .bold))
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(3)
-                        .minimumScaleFactor(0.80)
-                        .frame(maxWidth: .infinity, alignment: .leading)
 
                     if let downloadProgress {
                         GeometryReader { bar in
                             ZStack(alignment: .leading) {
-                                Capsule().fill(.white.opacity(0.28))
+                                Capsule().fill(.black.opacity(0.55))
                                 Capsule()
-                                    .fill(Color.cyan)
+                                    .fill(theme.accent)
                                     .frame(width: max(8, bar.size.width * min(max(downloadProgress, 0), 1)))
                             }
                         }
                         .frame(height: 6)
-                    } else if let progress {
+                        .padding(12)
+                    } else if let progress, progress > 0.02, progress < 0.96 {
                         GeometryReader { bar in
                             ZStack(alignment: .leading) {
-                                Capsule().fill(.white.opacity(0.28))
+                                Capsule().fill(.black.opacity(0.55))
                                 Capsule()
-                                    .fill(Color(red: 0.96, green: 0.22, blue: 0.20))
+                                    .fill(theme.accent)
                                     .frame(width: max(8, bar.size.width * min(max(progress, 0), 1)))
                             }
                         }
                         .frame(height: 6)
+                        .padding(12)
                     }
                 }
-                .padding(16)
-            }
-            .overlay(alignment: .topLeading) {
-                if let downloadProgress {
-                    HStack(spacing: 6) {
-                        ZStack {
-                            Circle().stroke(.white.opacity(0.25), lineWidth: 2.5)
-                            Circle()
-                                .trim(from: 0, to: max(0.05, downloadProgress))
-                                .stroke(Color.cyan, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
+                .overlay(alignment: .topLeading) {
+                    if let downloadProgress {
+                        HStack(spacing: 6) {
+                            ZStack {
+                                Circle().stroke(.white.opacity(0.25), lineWidth: 2.5)
+                                Circle()
+                                    .trim(from: 0, to: max(0.05, downloadProgress))
+                                    .stroke(theme.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                            }
+                            .frame(width: 18, height: 18)
+                            Text("\(Int(downloadProgress * 100))%")
+                                .font(.system(size: 16, weight: .heavy, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
                         }
-                        .frame(width: 18, height: 18)
-                        Text("\(Int(downloadProgress * 100))%")
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.76), in: Capsule())
+                        .padding(10)
+                    } else if isDownloaded {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(.green)
+                            .padding(8)
+                            .background(.black.opacity(0.74), in: Circle())
+                            .padding(10)
+                    } else if let qualityTag {
+                        Text(qualityTag)
+                            .font(.system(size: 14, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(theme.accent, in: Capsule())
+                            .padding(10)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.76), in: Capsule())
-                    .padding(12)
-                } else if isDownloaded {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(.green)
-                        .padding(8)
-                        .background(.black.opacity(0.72), in: Circle())
-                        .padding(12)
                 }
-            }
-            .overlay(alignment: .topTrailing) {
-                if isFavourite {
-                    favouriteBadge
-                        .padding(12)
+                .overlay(alignment: .topTrailing) {
+                    HStack(spacing: 6) {
+                        if let ratingText {
+                            Text("★ \(ratingText)")
+                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                .foregroundStyle(.yellow)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.76), in: Capsule())
+                        }
+                        if isFavourite {
+                            favouriteBadge
+                        }
+                    }
+                    .padding(10)
                 }
+                .frame(maxWidth: .infinity)
+                .frame(height: posterHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                Text(item.name)
+                    .font(.system(size: 21, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .topLeading)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 6)
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: posterHeight)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
         }
     }
 

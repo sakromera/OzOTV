@@ -1608,49 +1608,45 @@ struct IOSDownloadsSheet: View {
                         }
 
                         if !downloadManager.downloads.isEmpty {
-                            Section {
-                                ForEach(downloadManager.downloads) { entry in
-                                    Button {
-                                        dismiss()
-                                        onPlay(entry)
-                                    } label: {
-                                        HStack(spacing: 12) {
-                                            IOSArtworkImage(
-                                                url: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork,
-                                                title: entry.displayTitle,
-                                                aspectRatio: 2 / 3
-                                            )
-                                            .frame(width: 48)
-                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            let grouped = DownloadGroupHelper.group(downloadManager.downloads)
 
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(entry.displayTitle)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(2)
-                                                Text("\(t("Offline")) · \(entry.formattedSize)")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.green)
-                                            }
-                                            Spacer()
-                                            Image(systemName: "play.circle.fill")
-                                                .font(.title2)
-                                                .foregroundStyle(theme.accent)
-                                        }
-                                    }
-                                    .swipeActions {
-                                        Button(role: .destructive) {
-                                            downloadManager.deleteDownload(id: entry.id)
-                                        } label: {
-                                            Label(t("Delete Download"), systemImage: "trash")
-                                        }
+                            Section {
+                                HStack {
+                                    Label(t("Offline Storage"), systemImage: "internaldrive")
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Text("\(downloadManager.downloads.count) · \(downloadManager.formattedTotalStorage)")
+                                        .font(.subheadline.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(theme.accent)
+                                }
+                            }
+
+                            if !grouped.movies.isEmpty {
+                                Section(t("Movies")) {
+                                    ForEach(grouped.movies) { entry in
+                                        downloadRow(entry, fallbackArtwork: entry.item.artwork, subtitleOverride: nil)
                                     }
                                 }
-                            } header: {
-                                HStack {
-                                    Text(t("Downloaded"))
-                                    Spacer()
-                                    Text(downloadManager.formattedTotalStorage)
+                            }
+
+                            ForEach(grouped.seriesGroups) { seriesGroup in
+                                Section {
+                                    ForEach(seriesGroup.episodes) { entry in
+                                        let epLabel = entry.seasonNumber.map { "S\($0) · \(entry.item.episodeTitle())" } ?? entry.item.episodeTitle()
+                                        downloadRow(entry, fallbackArtwork: seriesGroup.artwork, subtitleOverride: epLabel)
+                                    }
+                                } header: {
+                                    HStack {
+                                        Text("\(seriesGroup.title) (\(seriesGroup.episodes.count) · \(seriesGroup.formattedSize))")
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Button(t("Remove Series"), role: .destructive) {
+                                            for ep in seriesGroup.episodes {
+                                                downloadManager.deleteDownload(id: ep.id)
+                                            }
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                    }
                                 }
                             }
                         }
@@ -1670,6 +1666,45 @@ struct IOSDownloadsSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(t("Done")) { dismiss() }
                 }
+            }
+        }
+    }
+
+    private func downloadRow(_ entry: DownloadedMediaItem, fallbackArtwork: URL?, subtitleOverride: String?) -> some View {
+        Button {
+            dismiss()
+            onPlay(entry)
+        } label: {
+            HStack(spacing: 12) {
+                IOSArtworkImage(
+                    url: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? fallbackArtwork,
+                    fallbackURLs: [entry.item.artwork, fallbackArtwork],
+                    title: subtitleOverride ?? entry.displayTitle,
+                    aspectRatio: 2 / 3
+                )
+                .frame(width: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(subtitleOverride ?? entry.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text("\(t("Offline")) · \(entry.formattedSize)")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+                Spacer()
+                Image(systemName: "play.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(theme.accent)
+            }
+        }
+        .swipeActions {
+            Button(role: .destructive) {
+                downloadManager.deleteDownload(id: entry.id)
+            } label: {
+                Label(t("Delete Download"), systemImage: "trash")
             }
         }
     }

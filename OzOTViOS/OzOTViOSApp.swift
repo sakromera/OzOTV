@@ -1864,7 +1864,7 @@ private struct IOSCategoryItemsView: View {
     let onPlayLive: (StreamItem, [StreamItem]) -> Void
     let onPlayMovieDirect: (StreamItem, [StreamItem]) -> Void
 
-    @State private var sortAlphabetically: Bool
+    @State private var sortOrder: CategorySortOrder
     @State private var filterText = ""
     @State private var epgByChannelID: [String: EPGNowNext] = [:]
 
@@ -1892,7 +1892,7 @@ private struct IOSCategoryItemsView: View {
         self.credentials = credentials
         self.onPlayLive = onPlayLive
         self.onPlayMovieDirect = onPlayMovieDirect
-        _sortAlphabetically = State(initialValue: section != .live && defaultSortAlphabetically)
+        _sortOrder = State(initialValue: (section != .live && defaultSortAlphabetically) ? .alphabetical : .provider)
     }
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
@@ -1900,8 +1900,8 @@ private struct IOSCategoryItemsView: View {
     private var displayedItems: [StreamItem] {
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = query.isEmpty ? allItems : allItems.filter { $0.name.localizedStandardContains(query) }
-        guard sortAlphabetically else { return filtered }
-        return filtered.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        guard section != .live else { return filtered }
+        return sortOrder.sort(filtered)
     }
 
     var body: some View {
@@ -1981,67 +1981,96 @@ private struct IOSCategoryItemsView: View {
                 }
                 .listStyle(.plain)
             } else {
-                ScrollView {
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 112), spacing: 10)],
-                        spacing: 14
-                    ) {
-                        ForEach(displayedItems) { item in
-                            let isFav = userStore.isFavourite(item, in: section)
-                            Group {
-                                if section == .movies {
-                                    if showMovieDetailsScreen {
-                                        NavigationLink(value: IOSMovieRoute(movie: item, queue: displayedItems)) {
-                                            gridPoster(item, isFav: isFav)
+                let items = displayedItems
+                let alphaIndex = (sortOrder == .alphabetical && items.count > 24)
+                    ? CategorySortOrder.alphabetIndex(for: items)
+                    : []
+                ScrollViewReader { proxy in
+                    VStack(spacing: 0) {
+                        if !alphaIndex.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(alphaIndex, id: \.letter) { entry in
+                                        Button(entry.letter) {
+                                            withAnimation(.easeInOut(duration: 0.2)) {
+                                                proxy.scrollTo(entry.firstItemID, anchor: .top)
+                                            }
                                         }
-                                        .buttonStyle(.plain)
-                                    } else {
-                                        Button { onPlayMovieDirect(item, displayedItems) } label: {
-                                            gridPoster(item, isFav: isFav)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                } else {
-                                    NavigationLink(value: IOSSeriesRoute(series: item)) {
-                                        gridPoster(item, isFav: isFav)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .contextMenu {
-                                Button {
-                                    userStore.toggleFavourite(item, in: section, playbackURLProvider: { target, sec in
-                                        store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                                    })
-                                } label: {
-                                    Label(isFav ? t("Unfavourite") : t("Favourite"), systemImage: isFav ? "heart.slash" : "heart")
-                                }
-                                if section == .movies || section == .series {
-                                    let isWL = userStore.isWatchLater(item, in: section)
-                                    Button {
-                                        userStore.toggleWatchLater(item, in: section, playbackURLProvider: { target, sec in
-                                            store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                                        })
-                                    } label: {
-                                        Label(isWL ? t("Remove from Watch Later") : t("Watch Later"), systemImage: isWL ? "bookmark.slash" : "bookmark")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 28, height: 26)
+                                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                     }
                                 }
-                                Button {
-                                    userStore.markAlreadyWatched(item, in: section, playbackURLProvider: { target, sec in
-                                        store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                                    })
-                                } label: {
-                                    Label(t("Already Watched"), systemImage: "checkmark.circle")
-                                }
-                                Button(role: .destructive) {
-                                    userStore.dismissRecommendation(item, in: section)
-                                } label: {
-                                    Label(t("Not Interested"), systemImage: "hand.thumbsdown")
-                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
                             }
                         }
+
+                        ScrollView {
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 112), spacing: 10)],
+                                spacing: 14
+                            ) {
+                                ForEach(items) { item in
+                                    let isFav = userStore.isFavourite(item, in: section)
+                                    Group {
+                                        if section == .movies {
+                                            if showMovieDetailsScreen {
+                                                NavigationLink(value: IOSMovieRoute(movie: item, queue: items)) {
+                                                    gridPoster(item, isFav: isFav)
+                                                }
+                                                .buttonStyle(.plain)
+                                            } else {
+                                                Button { onPlayMovieDirect(item, items) } label: {
+                                                    gridPoster(item, isFav: isFav)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        } else {
+                                            NavigationLink(value: IOSSeriesRoute(series: item)) {
+                                                gridPoster(item, isFav: isFav)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .id(item.id)
+                                    .contextMenu {
+                                        Button {
+                                            userStore.toggleFavourite(item, in: section, playbackURLProvider: { target, sec in
+                                                store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                                            })
+                                        } label: {
+                                            Label(isFav ? t("Unfavourite") : t("Favourite"), systemImage: isFav ? "heart.slash" : "heart")
+                                        }
+                                        if section == .movies || section == .series {
+                                            let isWL = userStore.isWatchLater(item, in: section)
+                                            Button {
+                                                userStore.toggleWatchLater(item, in: section, playbackURLProvider: { target, sec in
+                                                    store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                                                })
+                                            } label: {
+                                                Label(isWL ? t("Remove from Watch Later") : t("Watch Later"), systemImage: isWL ? "bookmark.slash" : "bookmark")
+                                            }
+                                        }
+                                        Button {
+                                            userStore.markAlreadyWatched(item, in: section, playbackURLProvider: { target, sec in
+                                                store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                                            })
+                                        } label: {
+                                            Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                        }
+                                        Button(role: .destructive) {
+                                            userStore.dismissRecommendation(item, in: section)
+                                        } label: {
+                                            Label(t("Not Interested"), systemImage: "hand.thumbsdown")
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(12)
+                        }
                     }
-                    .padding(12)
                 }
             }
         }
@@ -2052,11 +2081,21 @@ private struct IOSCategoryItemsView: View {
         .toolbar {
             if section != .live {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        sortAlphabetically.toggle()
+                    Menu {
+                        ForEach(CategorySortOrder.allCases) { option in
+                            Button {
+                                sortOrder = option
+                            } label: {
+                                Label(
+                                    t(option.rawValue),
+                                    systemImage: sortOrder == option ? "checkmark" : option.icon
+                                )
+                            }
+                        }
                     } label: {
-                        Image(systemName: sortAlphabetically ? "textformat.abc" : "list.bullet")
+                        Image(systemName: sortOrder.icon)
                     }
+                    .accessibilityLabel(t(sortOrder.rawValue))
                 }
             }
         }

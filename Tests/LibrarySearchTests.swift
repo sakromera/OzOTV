@@ -1121,6 +1121,26 @@ enum LibrarySearchTests {
         precondition(tsEntry.artworkURL?.scheme == "https", "Top Shelf must upgrade http:// provider poster to https:// when enriched")
         precondition(tsEntry.backdropURL?.scheme == "https")
 
+        // CategorySortOrder & A–Z quick-jump index
+        let sA = StreamItem(id: "s1", name: "2001 Space Odyssey", rating: 8.3, addedTimestamp: 100)
+        let sB = StreamItem(id: "s2", name: "Arrival", rating: 7.9, addedTimestamp: 500)
+        let sC = StreamItem(id: "s3", name: "Batman", rating: 9.0, addedTimestamp: 300)
+        precondition(CategorySortOrder.recentlyAdded.sort([sA, sB, sC]).map(\.id) == ["s2", "s3", "s1"])
+        precondition(CategorySortOrder.topRated.sort([sA, sB, sC]).map(\.id) == ["s3", "s1", "s2"])
+        let alphaSorted = CategorySortOrder.alphabetical.sort([sC, sA, sB])
+        precondition(alphaSorted.map(\.id) == ["s1", "s2", "s3"])
+        let alphaIdx = CategorySortOrder.alphabetIndex(for: alphaSorted)
+        precondition(alphaIdx.map(\.letter) == ["#", "A", "B"] && alphaIdx[1].firstItemID == "s2")
+
+        // DownloadGroupHelper groups series episodes sorted by season/episode alongside standalone movies
+        let parentShow = StreamItem(id: "show1", name: "Andor")
+        let ep2 = DownloadedMediaItem(id: "Series-e2", section: .series, item: StreamItem(id: "e2", name: "Ep 2", episodeNumber: 2), parentSeries: parentShow, seasonNumber: "1", fileName: "e2.mp4", artworkFileName: nil, fileSizeBytes: 500_000_000, downloadedAt: .now)
+        let ep1 = DownloadedMediaItem(id: "Series-e1", section: .series, item: StreamItem(id: "e1", name: "Ep 1", episodeNumber: 1), parentSeries: parentShow, seasonNumber: "1", fileName: "e1.mp4", artworkFileName: nil, fileSizeBytes: 400_000_000, downloadedAt: .now)
+        let groupedDL = DownloadGroupHelper.group([dlItem, ep2, ep1])
+        precondition(groupedDL.movies.count == 1 && groupedDL.seriesGroups.count == 1)
+        precondition(groupedDL.seriesGroups[0].episodes.map(\.item.id) == ["e1", "e2"])
+        precondition(groupedDL.seriesGroups[0].totalBytes == 900_000_000)
+
         print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later, downloads, M3U/XMLTV, catch-up, TV guide, custom lists, profiles, handoff & diagnostics: all checks passed.")
     }
 

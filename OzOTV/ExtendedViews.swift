@@ -357,13 +357,21 @@ struct TVGuideView: View {
     }
 
     #if os(tvOS)
-    private let pointsPerMinute: CGFloat = 6.5
-    private let channelColumnWidth: CGFloat = 300
-    private let rowHeight: CGFloat = 86
+    private let pointsPerMinute: CGFloat = 8.0
+    private let channelColumnWidth: CGFloat = 340
+    private let rowHeight: CGFloat = 104
+    private let rulerHeight: CGFloat = 42
+    private let logoSize: CGFloat = 44
+    private var titleFont: Font { .system(size: 21, weight: .semibold, design: .rounded) }
+    private var detailFont: Font { .system(size: 16, weight: .medium, design: .rounded) }
     #else
     private let pointsPerMinute: CGFloat = 4.2
     private let channelColumnWidth: CGFloat = 148
     private let rowHeight: CGFloat = 64
+    private let rulerHeight: CGFloat = 32
+    private let logoSize: CGFloat = 28
+    private var titleFont: Font { .caption.weight(.semibold) }
+    private var detailFont: Font { .caption2 }
     #endif
 
     private var nowSlotIndex: Int {
@@ -424,10 +432,10 @@ struct TVGuideView: View {
                                     }
                                 } header: {
                                     Text("Channel")
-                                        .font(.caption.weight(.bold))
+                                        .font(detailFont.weight(.bold))
                                         .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 10)
-                                        .frame(width: channelColumnWidth, height: 32, alignment: .leading)
+                                        .padding(.horizontal, 12)
+                                        .frame(width: channelColumnWidth, height: rulerHeight, alignment: .leading)
                                         .background(Color(red: 0.07, green: 0.09, blue: 0.14))
                                 }
                             }
@@ -543,18 +551,18 @@ struct TVGuideView: View {
             HStack(spacing: 0) {
                 ForEach(Array(timeline.slotDates.enumerated()), id: \.offset) { idx, slot in
                     Text(slot.formatted(date: .omitted, time: .shortened))
-                        .font(.caption2.weight(.semibold))
+                        .font(detailFont.weight(.semibold))
                         .foregroundStyle(idx == nowSlotIndex ? .cyan : .secondary)
                         .frame(width: CGFloat(timeline.slotMinutes) * pointsPerMinute, alignment: .leading)
-                        .padding(.leading, 4)
+                        .padding(.leading, 6)
                 }
             }
             Rectangle()
                 .fill(Color.red)
-                .frame(width: 2, height: 32)
+                .frame(width: 2, height: rulerHeight)
                 .offset(x: nowX)
         }
-        .frame(width: totalTimelineWidth, height: 32, alignment: .leading)
+        .frame(width: totalTimelineWidth, height: rulerHeight, alignment: .leading)
         .background(Color(red: 0.07, green: 0.09, blue: 0.14))
     }
 
@@ -570,33 +578,33 @@ struct TVGuideView: View {
             dismiss()
             onPlayChannel(channel, url)
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 if let logo = channel.artwork {
                     AsyncImage(url: logo) { phase in
                         if case .success(let img) = phase {
                             img.resizable().scaledToFit()
                         } else {
                             Image(systemName: "tv")
-                                .font(.caption)
+                                .font(detailFont)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .frame(width: 28, height: 28)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .frame(width: logoSize, height: logoSize)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(channel.name)
-                        .font(.caption.weight(.semibold))
+                        .font(titleFont)
                         .lineLimit(2)
                     if channel.supportsCatchUp {
                         Label("Catch-Up", systemImage: "clock.arrow.circlepath")
-                            .font(.caption2)
+                            .font(detailFont)
                             .foregroundStyle(.cyan)
                     }
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .frame(width: channelColumnWidth, height: rowHeight, alignment: .leading)
             .background(Color.white.opacity(0.06))
         }
@@ -653,26 +661,26 @@ struct TVGuideView: View {
         return Button {
             selectedProgramContext = ProgramSelection(channel: channel, program: program)
         } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
                     if isAiring {
-                        Circle().fill(.red).frame(width: 6, height: 6)
+                        Circle().fill(.red).frame(width: 8, height: 8)
                     } else if canCatchUp && isPast {
-                        Image(systemName: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.cyan)
+                        Image(systemName: "clock.arrow.circlepath").font(detailFont).foregroundStyle(.cyan)
                     } else if hasRem {
-                        Image(systemName: "bell.fill").font(.caption2).foregroundStyle(.yellow)
+                        Image(systemName: "bell.fill").font(detailFont).foregroundStyle(.yellow)
                     }
                     Text(program.title)
-                        .font(.caption.weight(isAiring ? .bold : .medium))
+                        .font(titleFont)
                         .lineLimit(1)
                 }
                 Text("\(program.start.formatted(date: .omitted, time: .shortened)) – \(program.end.formatted(date: .omitted, time: .shortened))")
-                    .font(.caption2)
+                    .font(detailFont)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .frame(width: max(width - 2, 26), height: rowHeight - 6, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1379,6 +1387,104 @@ struct UserProfilesSheet: View {
 
     var body: some View {
         NavigationStack {
+            Group {
+            #if os(tvOS)
+            ScrollView {
+                VStack(spacing: 36) {
+                    Text("Who's Watching?")
+                        .font(.system(size: 46, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.top, 24)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 36) {
+                            ForEach(userLibrary.profiles) { profile in
+                            let isActive = profile.id == userLibrary.activeProfile.id
+                            VStack(spacing: 14) {
+                                Button {
+                                    attemptSwitch(to: profile)
+                                } label: {
+                                    VStack(spacing: 16) {
+                                        ZStack {
+                                            Circle()
+                                                .fill(
+                                                    LinearGradient(
+                                                        colors: profile.isKids
+                                                            ? [Color.orange.opacity(0.85), Color.yellow.opacity(0.45)]
+                                                            : [Color.cyan.opacity(0.85), Color.blue.opacity(0.45)],
+                                                        startPoint: .topLeading,
+                                                        endPoint: .bottomTrailing
+                                                    )
+                                                )
+                                                .frame(width: 150, height: 150)
+                                            Image(systemName: profile.avatarSymbol)
+                                                .font(.system(size: 64, weight: .semibold))
+                                                .foregroundStyle(.white)
+                                        }
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(isActive ? Color.white : Color.clear, lineWidth: 5)
+                                        )
+
+                                        Text(profile.name)
+                                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                                            .foregroundStyle(.white)
+                                        Text(profile.isKids ? "Kids · \(profile.maxRating)" : (isActive ? "Active" : "Full Access"))
+                                            .font(.system(size: 18, weight: .medium))
+                                            .foregroundStyle(isActive ? .cyan : .secondary)
+                                    }
+                                    .padding(22)
+                                }
+                                .buttonStyle(.card)
+
+                                if profile.id != UserProfile.defaultID {
+                                    Button(role: .destructive) {
+                                        userLibrary.deleteProfile(profile)
+                                    } label: {
+                                        Label("Remove", systemImage: "trash")
+                                            .font(.system(size: 18, weight: .semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            }
+                        }
+                        .padding(.horizontal, 40)
+                        .padding(.vertical, 10)
+                    }
+
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text("Add Profile")
+                            .font(.system(size: 28, weight: .bold, design: .rounded))
+                        HStack(spacing: 20) {
+                            TextField("Profile Name (e.g., Kids, Sarah)", text: $newProfileName)
+                                .frame(maxWidth: 460)
+                            Toggle("Kids Mode (PG)", isOn: $newProfileIsKids)
+                                .frame(maxWidth: 300)
+                            Button {
+                                let created = userLibrary.addProfile(name: newProfileName, isKids: newProfileIsKids)
+                                newProfileName = ""
+                                newProfileIsKids = false
+                                attemptSwitch(to: created)
+                            } label: {
+                                Label("Create Profile", systemImage: "person.badge.plus")
+                                    .font(.system(size: 22, weight: .bold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(28)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .padding(.horizontal, 60)
+                }
+                .padding(.bottom, 40)
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            #else
             List {
                 Section("Who's Watching?") {
                     ForEach(userLibrary.profiles) { profile in
@@ -1432,6 +1538,8 @@ struct UserProfilesSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            #endif
             }
             .sheet(item: $pinChallengeTarget) { target in
                 NavigationStack {

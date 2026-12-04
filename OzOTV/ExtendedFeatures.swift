@@ -1100,3 +1100,136 @@ nonisolated enum TraktScrobbler {
         _ = try? await URLSession.shared.data(for: req)
     }
 }
+
+// MARK: - Category Sort Modes & Fast A–Z Index
+
+nonisolated enum CategorySortOrder: String, CaseIterable, Identifiable, Sendable {
+    case provider = "Provider Order"
+    case recentlyAdded = "Recently Added"
+    case topRated = "Top Rated"
+    case alphabetical = "A–Z"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .provider: return "list.bullet"
+        case .recentlyAdded: return "clock.arrow.circlepath"
+        case .topRated: return "star.fill"
+        case .alphabetical: return "textformat.abc"
+        }
+    }
+
+    func next() -> CategorySortOrder {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .provider }
+        return all[(idx + 1) % all.count]
+    }
+
+    func sort(_ items: [StreamItem]) -> [StreamItem] {
+        switch self {
+        case .provider:
+            return items
+        case .recentlyAdded:
+            return items.sorted { lhs, rhs in
+                let lt = lhs.addedTimestamp ?? 0
+                let rt = rhs.addedTimestamp ?? 0
+                if lt != rt { return lt > rt }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        case .topRated:
+            return items.sorted { lhs, rhs in
+                let lr = lhs.rating ?? 0
+                let rr = rhs.rating ?? 0
+                if lr != rr { return lr > rr }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        case .alphabetical:
+            return items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    static func alphabetIndex(for sortedItems: [StreamItem]) -> [(letter: String, firstItemID: String)] {
+        var seen: Set<String> = []
+        var result: [(letter: String, firstItemID: String)] = []
+        for item in sortedItems {
+            let trimmed = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key: String
+            if let first = trimmed.first {
+                let upper = String(first).uppercased()
+                if upper.range(of: "^[A-Z]$", options: .regularExpression) != nil {
+                    key = upper
+                } else {
+                    key = "#"
+                }
+            } else {
+                key = "#"
+            }
+            if seen.insert(key).inserted {
+                result.append((key, item.id))
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - Series-Grouped Offline Downloads Helper
+
+nonisolated struct DownloadedSeriesGroup: Identifiable, Sendable {
+    var id: String
+    var title: String
+    var artwork: URL?
+    var episodes: [DownloadedMediaItem]
+
+    var totalBytes: Int64 {
+        episodes.reduce(0) { $0 + $1.fileSizeBytes }
+    }
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+}
+
+nonisolated struct GroupedDownloads: Sendable {
+    var movies: [DownloadedMediaItem]
+    var seriesGroups: [DownloadedSeriesGroup]
+}
+
+nonisolated enum DownloadGroupHelper {
+    static func group(_ downloads: [DownloadedMediaItem]) -> GroupedDownloads {
+        let movies = downloads.filter { $0.section == .movies }
+        let seriesItems = downloads.filter { $0.section == .series }
+
+        var buckets: [String: (title: String, artwork: URL?, episodes: [DownloadedMediaItem])] = [:]
+        var order: [String] = []
+        for ep in seriesItems {
+            let key = ep.parentSeries?.id ?? "series-\(ep.item.id)"
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = (
+                    title: ep.parentSeries?.name ?? ep.item.name,
+                    artwork: ep.parentSeries?.artwork ?? ep.item.artwork,
+                    episodes: [ep]
+                )
+            } else {
+                buckets[key]?.episodes.append(ep)
+            }
+        }
+
+        let groups: [DownloadedSeriesGroup] = order.compactMap { key in
+            guard let bucket = buckets[key] else { return nil }
+            let sortedEps = bucket.episodes.sorted { lhs, rhs in
+                let ls = Int(lhs.seasonNumber ?? "") ?? 0
+                let rs = Int(rhs.seasonNumber ?? "") ?? 0
+                if ls != rs { return ls < rs }
+                let le = lhs.item.episodeNumber ?? 0
+                let re = rhs.item.episodeNumber ?? 0
+                if le != re { return le < re }
+                return lhs.displayTitle.localizedStandardCompare(rhs.displayTitle) == .orderedAscending
+            }
+            return DownloadedSeriesGroup(id: key, title: bucket.title, artwork: bucket.artwork, episodes: sortedEps)
+        }
+        return GroupedDownloads(movies: movies, seriesGroups: groups)
+    }
+}
+
