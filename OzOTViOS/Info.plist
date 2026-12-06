@@ -12,6 +12,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_ozotv-sync._tcp</string>
+		<string>_ozotv-remote._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>OzOTV uses your local Wi-Fi network to discover and sync provider settings with your Apple TV.</string>

@@ -9,15 +9,20 @@ struct IOSArtworkImage: View {
     let title: String
     var aspectRatio: CGFloat? = 2 / 3
     var contentMode: ContentMode = .fill
+    var allowIMDbRescue: Bool? = nil
+    var showsTitleInFallback: Bool = false
 
-    @State private var candidateIndex = 0
+    @State private var loadedImage: UIImage?
+    @State private var didFinishLoading = false
 
     init(
         url: URL?,
         fallbackURLs: [URL?] = [],
         title: String,
         aspectRatio: CGFloat? = 2 / 3,
-        contentMode: ContentMode = .fill
+        contentMode: ContentMode = .fill,
+        allowIMDbRescue: Bool? = nil,
+        showsTitleInFallback: Bool = false
     ) {
         var seen = Set<String>()
         var valid: [URL] = []
@@ -33,11 +38,18 @@ struct IOSArtworkImage: View {
         self.title = title
         self.aspectRatio = aspectRatio
         self.contentMode = contentMode
+        self.allowIMDbRescue = allowIMDbRescue
+        self.showsTitleInFallback = showsTitleInFallback
     }
 
-    private var activeURL: URL? {
-        guard urls.indices.contains(candidateIndex) else { return nil }
-        return urls[candidateIndex]
+    private var effectiveAllowRescue: Bool {
+        if let explicit = allowIMDbRescue { return explicit }
+        // Default: rescue Movie & Series posters/backdrops from IMDb, but skip Live TV channel logos (.fit)
+        return contentMode == .fill
+    }
+
+    private var taskKey: String {
+        "\(urls.map(\.absoluteString).joined(separator: "|"))::\(effectiveAllowRescue ? title : "")"
     }
 
     @ViewBuilder
@@ -55,51 +67,62 @@ struct IOSArtworkImage: View {
     }
 
     var body: some View {
+        let displayImage = loadedImage ?? OzArtworkCache.shared.cachedImage(
+            urls: urls,
+            fallbackTitle: title,
+            allowIMDbRescue: effectiveAllowRescue
+        )
         // Keep the image in an overlay so .fill images wider/taller than aspectRatio cannot expand parent stacks.
         backdropBase
-        .overlay {
-            if let activeURL {
-                AsyncImage(url: activeURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: contentMode)
-                    case .failure:
-                        placeholder
-                            .onAppear {
-                                if candidateIndex + 1 < urls.count {
-                                    candidateIndex += 1
-                                }
-                            }
-                    case .empty:
-                        placeholder
-                    @unknown default:
-                        placeholder
-                    }
+            .overlay {
+                if let displayImage {
+                    Image(uiImage: displayImage)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                        .transition(.opacity)
+                } else if !didFinishLoading {
+                    OzShimmerCard(cornerRadius: 0)
+                } else {
+                    placeholder
                 }
-                .id(activeURL)
-            } else {
-                placeholder
             }
-        }
-        .clipped()
-        .onChange(of: urls) { _, _ in
-            candidateIndex = 0
-        }
+            .clipped()
+            .task(id: taskKey) {
+                if let hit = OzArtworkCache.shared.cachedImage(
+                    urls: urls,
+                    fallbackTitle: title,
+                    allowIMDbRescue: effectiveAllowRescue
+                ) {
+                    loadedImage = hit
+                    didFinishLoading = true
+                    return
+                }
+                didFinishLoading = false
+                let result = await OzArtworkCache.shared.loadImage(
+                    urls: urls,
+                    fallbackTitle: title,
+                    allowIMDbRescue: effectiveAllowRescue
+                )
+                if !result.wasCancelled {
+                    loadedImage = result.image
+                    didFinishLoading = true
+                }
+            }
     }
 
     private var placeholder: some View {
         VStack(spacing: 6) {
-            Image(systemName: "film")
-                .font(.title3)
-                .foregroundStyle(.white.opacity(0.35))
-            Text(title)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.55))
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-                .padding(.horizontal, 6)
+            Image(systemName: contentMode == .fit ? "dot.radiowaves.left.and.right" : "film.stack")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.32))
+            if showsTitleInFallback {
+                Text(TopShelfEntry.cleanDisplayTitle(title))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.horizontal, 6)
+            }
         }
     }
 }
@@ -125,15 +148,13 @@ struct IOSCategoryCard: View {
             if let urls = summary?.artworkURLs, !urls.isEmpty {
                 HStack(spacing: 2) {
                     ForEach(Array(urls.prefix(3).enumerated()), id: \.offset) { _, artURL in
-                        AsyncImage(url: artURL) { phase in
-                            if case .success(let img) = phase {
-                                img.resizable()
-                                    .aspectRatio(contentMode: section == .live ? .fit : .fill)
-                                    .padding(section == .live ? 8 : 0)
-                            } else {
-                                Color.white.opacity(0.04)
-                            }
+                        OzResilientImage(
+                            urls: [artURL],
+                            contentMode: section == .live ? .fit : .fill
+                        ) {
+                            Color.white.opacity(0.04)
                         }
+                        .padding(section == .live ? 8 : 0)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                     }
@@ -510,7 +531,14 @@ struct IOSSeriesDetailView: View {
                             .frame(width: 92)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(details?.info?.name ?? mediaInfo?.title ?? series.name)
+                            Text(
+                                mediaInfo?.title
+                                    ?? MediaInfoParser.preferredDisplayTitle(
+                                        providerName: details?.info?.name,
+                                        originalName: details?.info?.originalName,
+                                        catalogTitle: series.name
+                                    )
+                            )
                                 .font(.title3.bold())
                                 .foregroundStyle(.white)
                             HStack(spacing: 8) {
@@ -584,7 +612,7 @@ struct IOSSeriesDetailView: View {
                 }
                 .padding(.horizontal)
 
-                if let plot = details?.info?.plot ?? mediaInfo?.plot, !plot.isEmpty {
+                if let plot = mediaInfo?.plot ?? details?.info?.plot, !plot.isEmpty {
                     Text(plot)
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.84))
@@ -824,6 +852,7 @@ struct IOSSeriesDetailView: View {
                 )
                 loadedDetails = loaded
                 details = loaded
+                userStore.acknowledgeSeriesEpisodes(seriesID: series.id, latestCount: loaded.allEpisodes.count)
                 if let savedSeason = savedEntry?.seasonNumber, loaded.seasons.contains(savedSeason) {
                     selectedSeason = savedSeason
                 } else {
@@ -864,6 +893,7 @@ struct IOSProviderSheet: View {
     @State private var username: String
     @State private var password: String
     @State private var xmltvURL: String
+    @State private var epgOffsetMinutes: Int
     @State private var syncWithICloud: Bool
     @State private var savedProviders: [SavedProviderProfile] = []
     @State private var importStatus: String?
@@ -888,6 +918,7 @@ struct IOSProviderSheet: View {
         _username = State(initialValue: initialCredentials.username)
         _password = State(initialValue: initialCredentials.password)
         _xmltvURL = State(initialValue: initialCredentials.xmltvURL)
+        _epgOffsetMinutes = State(initialValue: initialCredentials.epgOffsetMinutes)
         _syncWithICloud = State(initialValue: initialSync)
     }
 
@@ -906,6 +937,7 @@ struct IOSProviderSheet: View {
                                 username = profile.credentials.username
                                 password = profile.credentials.password
                                 xmltvURL = profile.credentials.xmltvURL
+                                epgOffsetMinutes = profile.credentials.epgOffsetMinutes
                                 onSave(profile.credentials, syncWithICloud)
                                 dismiss()
                             } label: {
@@ -950,9 +982,12 @@ struct IOSProviderSheet: View {
                                         importStatus = lanSync.statusMessage
                                         return
                                     }
+                                    sourceType = imported.isM3U ? .m3u : .xtream
                                     server = imported.server
                                     username = imported.username
                                     password = imported.password
+                                    xmltvURL = imported.xmltvURL
+                                    epgOffsetMinutes = imported.epgOffsetMinutes
                                     onSave(imported, syncWithICloud)
                                     dismiss()
                                 }
@@ -986,6 +1021,11 @@ struct IOSProviderSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
+                        Picker("EPG Time Shift", selection: $epgOffsetMinutes) {
+                            ForEach(EPGOffsetFormatter.standardMinuteOptions, id: \.self) { mins in
+                                Text(EPGOffsetFormatter.label(forMinutes: mins)).tag(mins)
+                            }
+                        }
                     }
                 } else {
                     Section(t("M3U / M3U8 Playlist")) {
@@ -997,6 +1037,11 @@ struct IOSProviderSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
+                        Picker("EPG Time Shift", selection: $epgOffsetMinutes) {
+                            ForEach(EPGOffsetFormatter.standardMinuteOptions, id: \.self) { mins in
+                                Text(EPGOffsetFormatter.label(forMinutes: mins)).tag(mins)
+                            }
+                        }
                         Button {
                             showM3UFileImporter = true
                         } label: {
@@ -1043,7 +1088,8 @@ struct IOSProviderSheet: View {
                             username: sourceType == .m3u ? "" : username,
                             password: sourceType == .m3u ? "" : password,
                             sourceType: sourceType,
-                            xmltvURL: xmltvURL
+                            xmltvURL: xmltvURL,
+                            epgOffsetMinutes: epgOffsetMinutes
                         ).normalized
                         onSave(creds, syncWithICloud)
                         dismiss()
@@ -1170,7 +1216,9 @@ struct IOSSettingsView: View {
     @Environment(\.ozTheme) private var theme
 
     @Binding var settings: AppSettings
+    let store: IPTVStore
     let credentials: ProviderCredentials
+    let preferredLanguages: [String]
     let isRefreshingLibrary: Bool
     let lastLibrarySyncDate: Date?
     let hiddenCategoriesCount: Int
@@ -1180,6 +1228,7 @@ struct IOSSettingsView: View {
     let tasteSummary: String
     let dismissedRecsCount: Int
     let onEditProvider: () -> Void
+    var onUpdateGlobalEPGOffset: (Int) -> Void = { _ in }
     let onManageProfiles: () -> Void
     let onConfigureTaste: () -> Void
     let onResetDismissedRecs: () -> Void
@@ -1193,6 +1242,7 @@ struct IOSSettingsView: View {
 
     @State private var showAdvanced = false
     @State private var showTraktSheet = false
+    @State private var showEPGPacksSheet = false
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
@@ -1238,6 +1288,41 @@ struct IOSSettingsView: View {
                     }
                 }
                 .disabled(isRefreshingLibrary || !credentials.isComplete)
+
+                let realLiveTotal = store.realLiveChannelCount > 0 ? store.realLiveChannelCount : (store.items[.live]?.count ?? 0)
+                let epgMatched = store.linkedEPGChannelByStreamID.count
+                Button {
+                    showEPGPacksSheet = true
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Smart EPG & Regional Packs")
+                                .foregroundStyle(.primary)
+                            Text(store.activeEPGPackNames.isEmpty
+                                 ? "Auto-matched regional XMLTV & iCloud sync"
+                                 : store.activeEPGPackNames.prefix(3).joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text(store.isLoadingXMLTV ? "Syncing…" : "\(epgMatched)/\(realLiveTotal)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(theme.accent)
+                    }
+                }
+
+                Picker(
+                    "Global EPG Time Shift",
+                    selection: Binding(
+                        get: { credentials.epgOffsetMinutes },
+                        set: { onUpdateGlobalEPGOffset($0) }
+                    )
+                ) {
+                    ForEach(EPGOffsetFormatter.standardMinuteOptions, id: \.self) { mins in
+                        Text(EPGOffsetFormatter.label(forMinutes: mins)).tag(mins)
+                    }
+                }
 
                 if credentials.isComplete {
                     Button(t("Sign Out"), role: .destructive, action: onSignOutProvider)
@@ -1344,6 +1429,8 @@ struct IOSSettingsView: View {
                     }
                 }
                 .foregroundStyle(.primary)
+
+                Toggle(t("Ask Who's Watching on Launch"), isOn: $settings.showProfilePickerOnLaunch)
 
                 Button(action: onConfigurePIN) {
                     HStack {
@@ -1505,6 +1592,15 @@ struct IOSSettingsView: View {
         .navigationTitle(t("Settings"))
         .sheet(isPresented: $showTraktSheet) {
             TraktSettingsSheet()
+        }
+        .sheet(isPresented: $showEPGPacksSheet) {
+            EPGRegionalPacksSheet(
+                store: store,
+                credentials: credentials,
+                preferredLanguages: preferredLanguages
+            )
+            .environment(\.appLanguage, lang)
+            .environment(\.ozTheme, theme)
         }
     }
 }
@@ -1710,30 +1806,39 @@ struct IOSDownloadsSheet: View {
     }
 }
 
-// MARK: - 3-Step Taste & Recommendations Wizard (iPhone & iPad)
+// MARK: - Per-Profile Taste Studio Wizard (iPhone & iPad)
 
 struct IOSTasteOnboardingSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appLanguage) private var lang
     @Environment(\.ozTheme) private var theme
 
+    let profileName: String
+    let isKidsProfile: Bool
     let libraryItems: [LibrarySection: [StreamItem]]
     let categories: [LibrarySection: [ProviderCategory]]
     let hiddenCategoryKeys: Set<String>
-    let onSave: (TasteProfile) -> Void
+    let onSave: (TasteProfile, [(section: LibrarySection, item: StreamItem)]) -> Void
 
     @State private var step = 1
     @State private var draft: TasteProfile
+    @State private var studioBuckets: [RecommendationEngine.ProviderStudioBucket] = []
     @State private var seedCandidates: [RecommendationItem] = []
 
+    private var totalSteps: Int { isKidsProfile ? 2 : 5 }
+
     init(
+        profileName: String = "Main",
+        isKidsProfile: Bool = false,
         initialProfile: TasteProfile,
         defaultLanguageCode: String,
         libraryItems: [LibrarySection: [StreamItem]],
         categories: [LibrarySection: [ProviderCategory]],
         hiddenCategoryKeys: Set<String>,
-        onSave: @escaping (TasteProfile) -> Void
+        onSave: @escaping (TasteProfile, [(section: LibrarySection, item: StreamItem)]) -> Void
     ) {
+        self.profileName = profileName
+        self.isKidsProfile = isKidsProfile
         self.libraryItems = libraryItems
         self.categories = categories
         self.hiddenCategoryKeys = hiddenCategoryKeys
@@ -1763,15 +1868,49 @@ struct IOSTasteOnboardingSheet: View {
         }
     }
 
-    private func toggleSeed(_ rec: RecommendationItem) {
-        let entryID = rec.id
-        if let idx = draft.seedItemIDs.firstIndex(of: entryID) {
-            draft.seedItemIDs.remove(at: idx)
+    private func cycleGenre(_ id: String) {
+        if draft.genres.contains(id) {
+            draft.genres.removeAll { $0 == id }
+            if !draft.excludedGenres.contains(id) { draft.excludedGenres.append(id) }
+        } else if draft.excludedGenres.contains(id) {
+            draft.excludedGenres.removeAll { $0 == id }
         } else {
-            draft.seedItemIDs.append(entryID)
+            draft.genres.append(id)
+        }
+    }
+
+    private func cycleStudio(_ key: String) {
+        if draft.boostedCategoryKeys.contains(key) {
+            draft.boostedCategoryKeys.removeAll { $0 == key }
+            if !draft.excludedCategoryKeys.contains(key) { draft.excludedCategoryKeys.append(key) }
+        } else if draft.excludedCategoryKeys.contains(key) {
+            draft.excludedCategoryKeys.removeAll { $0 == key }
+        } else {
+            draft.boostedCategoryKeys.append(key)
+        }
+    }
+
+    private func cycleCalibration(_ rec: RecommendationItem) {
+        let entryID = rec.id
+        if draft.lovedItemIDs.contains(entryID) {
+            draft.lovedItemIDs.removeAll { $0 == entryID }
+            draft.seedItemIDs.removeAll { $0 == entryID }
+            if !draft.dislikedItemIDs.contains(entryID) { draft.dislikedItemIDs.append(entryID) }
+            if !draft.dismissedItemIDs.contains(entryID) { draft.dismissedItemIDs.append(entryID) }
+            if let cid = rec.item.categoryID {
+                draft.downvotedCategoryKeys["\(rec.section.id)-\(cid)", default: 0] += 1
+            }
+        } else if draft.dislikedItemIDs.contains(entryID) {
+            draft.dislikedItemIDs.removeAll { $0 == entryID }
+            draft.dismissedItemIDs.removeAll { $0 == entryID }
+        } else {
+            draft.lovedItemIDs.append(entryID)
+            if !draft.seedItemIDs.contains(entryID) { draft.seedItemIDs.append(entryID) }
+            draft.dislikedItemIDs.removeAll { $0 == entryID }
+            draft.dismissedItemIDs.removeAll { $0 == entryID }
         }
         var catKeys: [String] = []
-        for selectedID in draft.seedItemIDs {
+        for selectedID in draft.lovedItemIDs {
             if let match = seedCandidates.first(where: { $0.id == selectedID }),
                let catID = match.item.categoryID {
                 let key = "\(match.section.id)-\(catID)"
@@ -1785,7 +1924,10 @@ struct IOSTasteOnboardingSheet: View {
         var finalProfile = draft
         finalProfile.hasCompletedOnboarding = true
         finalProfile.dismissedOnboardingBanner = true
-        onSave(finalProfile)
+        let lovedItems: [(section: LibrarySection, item: StreamItem)] = seedCandidates
+            .filter { finalProfile.lovedItemIDs.contains($0.id) }
+            .map { ($0.section, $0.item) }
+        onSave(finalProfile, lovedItems)
         dismiss()
     }
 
@@ -1793,9 +1935,9 @@ struct IOSTasteOnboardingSheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    ForEach(1...4, id: \.self) { idx in
+                    ForEach(1...totalSteps, id: \.self) { idx in
                         Capsule()
-                            .fill(idx <= step ? theme.accent : Color.white.opacity(0.16))
+                            .fill(idx <= step ? (isKidsProfile ? Color.orange : theme.accent) : Color.white.opacity(0.16))
                             .frame(height: 4)
                     }
                 }
@@ -1804,15 +1946,35 @@ struct IOSTasteOnboardingSheet: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
-                        Text(L10n.format("Step {1} of 4", "\(step)", language: lang))
+                        HStack {
+                            Text("\(step) / \(totalSteps)")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(isKidsProfile ? .orange : theme.accent)
+                            Spacer()
+                            Label(
+                                isKidsProfile ? "\(t("Kids")) · \(profileName)" : profileName,
+                                systemImage: isKidsProfile ? "figure.and.child.holdinghands" : "person.crop.circle.fill"
+                            )
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(theme.accent)
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(isKidsProfile ? Color.orange : theme.accent, in: Capsule())
+                        }
 
-                        switch step {
-                        case 1: stepLanguages
-                        case 2: stepGenres
-                        case 3: stepFormatAndSports
-                        default: stepPickTitles
+                        if isKidsProfile {
+                            switch step {
+                            case 1: stepKidsAgeAndLanguage
+                            default: stepKidsWorlds
+                            }
+                        } else {
+                            switch step {
+                            case 1: stepLanguagesAndFormat
+                            case 2: stepGenresThreeState
+                            case 3: stepQualityEraMood
+                            case 4: stepProviderStudiosAndSports
+                            default: stepCalibrateTitles
+                            }
                         }
                     }
                     .padding()
@@ -1828,9 +1990,28 @@ struct IOSTasteOnboardingSheet: View {
                         .buttonStyle(.bordered)
                     }
                     Spacer()
-                    if step < 4 {
+                    if step < totalSteps {
                         Button(t("Next")) {
-                            if step == 3 {
+                            if !isKidsProfile && step == 3 {
+                                let langs = draft.contentLanguages
+                                let items = libraryItems
+                                let cats = categories
+                                let hidden = hiddenCategoryKeys
+                                Task {
+                                    let studios = await Task.detached(priority: .userInitiated) {
+                                        RecommendationEngine.discoverProviderStudios(
+                                            categories: cats,
+                                            items: items,
+                                            hiddenCategoryKeys: hidden,
+                                            preferredLanguages: langs,
+                                            kidsMode: false,
+                                            limit: 12
+                                        )
+                                    }.value
+                                    studioBuckets = studios
+                                    withAnimation { step = 4 }
+                                }
+                            } else if !isKidsProfile && step == 4 {
                                 let draftCopy = draft
                                 let items = libraryItems
                                 let cats = categories
@@ -1846,7 +2027,7 @@ struct IOSTasteOnboardingSheet: View {
                                         )
                                     }.value
                                     seedCandidates = picks
-                                    withAnimation { step = 4 }
+                                    withAnimation { step = 5 }
                                 }
                             } else {
                                 withAnimation { step += 1 }
@@ -1881,8 +2062,8 @@ struct IOSTasteOnboardingSheet: View {
         }
     }
 
-    private var stepLanguages: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var stepLanguagesAndFormat: some View {
+        VStack(alignment: .leading, spacing: 18) {
             Text(t("Content Languages")).font(.title3.bold())
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
                 ForEach(RecommendationEngine.languageOptions) { opt in
@@ -1904,28 +2085,59 @@ struct IOSTasteOnboardingSheet: View {
                     .buttonStyle(.plain)
                 }
             }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(t("Movies vs. TV Series")).font(.headline)
+                Picker(t("Movies vs. TV Series"), selection: $draft.contentMix) {
+                    Text(t("Balanced")).tag("balanced")
+                    Text(t("Mostly Movies")).tag("movies")
+                    Text(t("Mostly Series")).tag("series")
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(t("Audio & Subtitles Style")).font(.headline)
+                Picker(t("Audio & Subtitles Style"), selection: $draft.dubSubPreference) {
+                    Text(t("No Preference")).tag("any")
+                    Text(t("Subtitled")).tag("subtitled")
+                    Text(t("Dubbed")).tag("dubbed")
+                }
+                .pickerStyle(.segmented)
+            }
         }
     }
 
-    private var stepGenres: some View {
+    private var stepGenresThreeState: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(t("Favorite Genres")).font(.title3.bold())
+            Text(t("Love It or Never Show")).font(.title3.bold())
+            Text(t("Tap once to Love ❤️ · Tap again to Never Show 🚫 · Tap a third time to reset"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
                 ForEach(RecommendationEngine.genreOptions) { opt in
-                    let selected = draft.genres.contains(opt.id)
+                    let isLoved = draft.genres.contains(opt.id)
+                    let isBlocked = draft.excludedGenres.contains(opt.id)
                     Button {
-                        toggleValue(opt.id, in: &draft.genres)
+                        cycleGenre(opt.id)
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: selected ? "checkmark.circle.fill" : opt.icon)
+                            Image(systemName: isLoved ? "heart.fill" : (isBlocked ? "nosign" : opt.icon))
                             Text(t(opt.titleKey)).lineLimit(1)
                         }
                         .font(.footnote.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .padding(.horizontal, 10)
-                        .background(selected ? theme.accent : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .foregroundStyle(selected ? .black : .primary)
+                        .background(
+                            isLoved ? theme.accent : (isBlocked ? Color.red.opacity(0.24) : Color.white.opacity(0.08)),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(isBlocked ? Color.red.opacity(0.75) : .clear, lineWidth: 1.5)
+                        )
+                        .foregroundStyle(isLoved ? .black : (isBlocked ? .red : .primary))
                     }
                     .buttonStyle(.plain)
                 }
@@ -1933,8 +2145,96 @@ struct IOSTasteOnboardingSheet: View {
         }
     }
 
-    private var stepFormatAndSports: some View {
-        VStack(alignment: .leading, spacing: 20) {
+    private var stepQualityEraMood: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(t("Minimum IMDb Rating")).font(.headline)
+                Picker(t("Minimum IMDb Rating"), selection: $draft.minRating) {
+                    Text(t("Anything")).tag(0.0)
+                    Text(t("★ 6.5+ Solid")).tag(6.5)
+                    Text(t("★ 7.5+ Acclaimed")).tag(7.5)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(t("Release Era")).font(.headline)
+                Picker(t("Release Era"), selection: Binding(
+                    get: { draft.preferredEra },
+                    set: {
+                        draft.preferredEra = $0
+                        draft.recency = ($0 == "recent") ? "new" : "all"
+                    }
+                )) {
+                    Text(t("All Eras")).tag("all")
+                    Text(t("2021+ Latest")).tag("recent")
+                    Text(t("2010s+")).tag("modern")
+                    Text(t("Classics")).tag("classics")
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(t("Mood & Vibe")).font(.headline)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 10) {
+                    ForEach(RecommendationEngine.moodOptions) { opt in
+                        let selected = draft.moods.contains(opt.id)
+                        Button {
+                            toggleValue(opt.id, in: &draft.moods)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: selected ? "checkmark.circle.fill" : opt.icon)
+                                Text(t(opt.titleKey)).lineLimit(1)
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .padding(.horizontal, 10)
+                            .background(selected ? theme.accent : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(selected ? .black : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var stepProviderStudiosAndSports: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if !studioBuckets.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(t("Your Provider's Top Studios & Categories")).font(.headline)
+                    Text(t("Tap once to Boost ⭐ · Tap again to Mute 🚫"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                        ForEach(studioBuckets.prefix(12)) { bucket in
+                            let isBoosted = draft.boostedCategoryKeys.contains(bucket.key)
+                            let isMuted = draft.excludedCategoryKeys.contains(bucket.key)
+                            Button {
+                                cycleStudio(bucket.key)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: isBoosted ? "star.fill" : (isMuted ? "nosign" : bucket.section.icon))
+                                    Text(bucket.category.name).lineLimit(1)
+                                }
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 10)
+                                .background(
+                                    isBoosted ? theme.accent : (isMuted ? Color.red.opacity(0.24) : Color.white.opacity(0.08)),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .foregroundStyle(isBoosted ? .black : (isMuted ? .red : .primary))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 Text(t("Sports Interests")).font(.headline)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
@@ -1958,75 +2258,54 @@ struct IOSTasteOnboardingSheet: View {
                     }
                 }
             }
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text(t("Movies vs. TV Series")).font(.headline)
-                Picker(t("Movies vs. TV Series"), selection: $draft.contentMix) {
-                    Text(t("Balanced")).tag("balanced")
-                    Text(t("Mostly Movies")).tag("movies")
-                    Text(t("Mostly Series")).tag("series")
-                }
-                .pickerStyle(.segmented)
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text(t("Release Era")).font(.headline)
-                Picker(t("Release Era"), selection: $draft.recency) {
-                    Text(t("All Eras")).tag("all")
-                    Text(t("New Releases")).tag("new")
-                }
-                .pickerStyle(.segmented)
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text(t("Audio & Subtitles Style")).font(.headline)
-                Picker(t("Audio & Subtitles Style"), selection: $draft.dubSubPreference) {
-                    Text(t("No Preference")).tag("any")
-                    Text(t("Subtitled")).tag("subtitled")
-                    Text(t("Dubbed")).tag("dubbed")
-                }
-                .pickerStyle(.segmented)
-            }
         }
     }
 
-    private var stepPickTitles: some View {
+    private var stepCalibrateTitles: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(t("Pick Titles You Like")).font(.title3.bold())
-                    Text(t("Select 3 or more titles to teach OzOTV your exact taste"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if !draft.seedItemIDs.isEmpty {
-                    Text(L10n.format("{1} selected", "\(draft.seedItemIDs.count)", language: lang))
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(theme.accent)
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t("Calibrate Your Taste")).font(.title3.bold())
+                Text(t("Tap once to Love ❤️ · Tap again for Not for Me 👎"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 10)], spacing: 12) {
                 ForEach(seedCandidates.prefix(12)) { rec in
-                    let isSelected = draft.seedItemIDs.contains(rec.id)
+                    let isLoved = draft.lovedItemIDs.contains(rec.id)
+                    let isDisliked = draft.dislikedItemIDs.contains(rec.id)
                     Button {
-                        toggleSeed(rec)
+                        cycleCalibration(rec)
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             ZStack(alignment: .topTrailing) {
-                                IOSArtworkImage(url: rec.item.artwork, title: rec.item.name, aspectRatio: 2 / 3)
+                                IOSArtworkImage(
+                                    url: rec.item.artwork,
+                                    fallbackURLs: [rec.item.backdrop],
+                                    title: rec.item.name,
+                                    aspectRatio: 2 / 3
+                                )
                                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(.white, theme.accent)
+                                    .opacity(isDisliked ? 0.45 : 1.0)
+                                if isLoved {
+                                    Image(systemName: "heart.fill")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.white)
+                                        .padding(6)
+                                        .background(Color.pink, in: Circle())
+                                        .padding(6)
+                                } else if isDisliked {
+                                    Image(systemName: "hand.thumbsdown.fill")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.white)
+                                        .padding(6)
+                                        .background(Color.red, in: Circle())
                                         .padding(6)
                                 }
                             }
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(isSelected ? theme.accent : .clear, lineWidth: 2.5)
+                                    .stroke(isLoved ? Color.pink : (isDisliked ? Color.red : .clear), lineWidth: 2.5)
                             )
                             Text(rec.item.name)
                                 .font(.caption2.weight(.medium))
@@ -2034,6 +2313,48 @@ struct IOSTasteOnboardingSheet: View {
                                 .multilineTextAlignment(.leading)
                                 .foregroundStyle(.primary)
                         }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var stepKidsAgeAndLanguage: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(t("Kids Age Group")).font(.title3.bold())
+                Picker(t("Kids Age Group"), selection: $draft.kidsAgeBand) {
+                    Text(t("Ages 3–6")).tag("3-6")
+                    Text(t("Ages 7–9")).tag("7-9")
+                    Text(t("Ages 10–12")).tag("10-12")
+                    Text(t("All Kids")).tag("all")
+                }
+                .pickerStyle(.segmented)
+            }
+            stepLanguagesAndFormat
+        }
+    }
+
+    private var stepKidsWorlds: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(t("Favourite Kids Worlds")).font(.title3.bold())
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                ForEach(RecommendationEngine.kidsWorldOptions) { opt in
+                    let selected = draft.kidsWorlds.contains(opt.id)
+                    Button {
+                        toggleValue(opt.id, in: &draft.kidsWorlds)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : opt.icon)
+                            Text(t(opt.titleKey)).lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 10)
+                        .background(selected ? Color.orange : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(selected ? .black : .primary)
                     }
                     .buttonStyle(.plain)
                 }

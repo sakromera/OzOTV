@@ -16,7 +16,7 @@ Native SwiftUI media player for **Apple TV (tvOS)**, **iPhone**, and **iPad (iOS
 - **Send to Apple TV (Bonjour Handoff):** Push the currently playing Live channel, Movie, or Episode (at its exact timestamp) from iPhone/iPad straight to Apple TV over local Wi-Fi for native VLCKit 4K playback.
 - **Multi-View Split Screen:** Watch 2, 3 (`1+2`), or 4 (`2×2`) live channels simultaneously on Apple TV & iPad/iPhone with tap/click audio focus switching and Xtream `max_connections` awareness.
 - **TV Guide Grid, Catch-Up TV & Program Reminders:** Full horizontal EPG timeline, Xtream/M3U Catch-Up timeshift replay for past programs, and iOS local notification reminders (`5m` before start).
-- **M3U / M3U8 Playlists & XMLTV EPG:** Connect either Xtream Codes accounts or M3U/M3U8 playlist URLs / local `.m3u` files with optional `.xml` / `.xml.gz` XMLTV EPG feeds.
+- **M3U / M3U8 Playlists & Smart XMLTV EPG Auto-Linker:** Connect either Xtream Codes accounts or M3U/M3U8 playlist URLs / local `.m3u` files with custom `.xml` / `.xml.gz` XMLTV feeds (disk-streamed decompression) or selectable regional public EPG packs (`epgshare01` / `open-epg` / `epg.pw`), normalized channel fingerprinting, 12-hour disk caching, sibling-stream & iCloud-synced manual overrides, global + per-channel EPG time-shift offsets, live/upcoming EPG program search with VOD **On-Demand** cross-links, **Live Sports / Movies On TV Right Now** shelves, in-player Catch-Up **Start Over**, and tvOS kickoff alerts.
 - **Custom Channel Lists, Pinned Categories & Instant Zapping:** Organize and reorder custom Live TV folders, reorder Favourites, pin categories to the top, and jump back instantly with **Last Channel Recall**.
 - **Multi-User & Kids Profiles:** Separate Watch History, Favourites, Watch Later, Custom Lists, and age limits per profile (with Parental PIN protection when exiting Kids Mode), plus optional **Trakt.tv** scrobbling and iOS **Siri App Intents + Spotlight** search.
 - **Chapter Navigation & Auto-Play Next:** Automatic chapter jump buttons & jump list when offered by the stream, plus clean end-of-episode auto-advance without intrusive credits popups.
@@ -42,7 +42,7 @@ OzOTV Project/
 ├── OzOTV/                  # Apple TV app + shared core (Library, Localization, SharedStores)
 ├── OzOTVTopShelf/          # tvOS Top Shelf extension
 ├── OzOTViOS/               # Universal iPhone & iPad app
-├── Tests/                  # Standalone Swift unit checks (LibrarySearchTests.swift)
+├── Tests/                  # Standalone Swift unit suites and coverage runner
 └── OzOTV Project.xcodeproj # Xcode project (SwiftPM dependency: VLCKit 4.0.0-a22)
 ```
 
@@ -70,10 +70,11 @@ xcodebuild -project "OzOTV Project.xcodeproj" -scheme OzOTViOS -configuration Re
 
 ## Running Unit Tests
 
-Core library logic (search, watch history, continue watching, live edge tracking, EPG parsing, Up Next, localization, Top Shelf curation, disk cache, chapter navigation, scrubber math, iCloud merge, auto-reconnect policy, multi-provider store, and demo catalog) runs via a fast standalone Swift test binary:
+The standalone Swift suite runs without devices or provider credentials. It covers library and profile state, recommendation and storefront filters, scoped search and InSight, Live TV and Catch-Up, playlist and guide parsing, playback policies, Top Shelf links, handoff, and localization. Subtitle requests use offline fixtures, and Trakt tests inspect the request without sending it.
 
 ```bash
-swiftc -parse-as-library OzOTV/Library.swift OzOTV/ExtendedFeatures.swift OzOTV/Localization.swift Tests/LibrarySearchTests.swift -o /tmp/ozotv-tests -lz \
-  && /tmp/ozotv-tests \
-  && rm -f /tmp/ozotv-tests
+bash Tests/run.sh
+bash Tests/run.sh --coverage
 ```
+
+Coverage is reported for the shared Swift sources compiled by the suite. SwiftUI focus and gestures, real playback, notification delivery, and device-to-device networking still need simulator or device testing.

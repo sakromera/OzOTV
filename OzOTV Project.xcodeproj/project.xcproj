@@ -45,6 +45,8 @@
             "ExtendedViews.swift",
             "Library.swift",
             "Localization.swift",
+            "OzOTV2Engine.swift",
+            "OzOTV2Views.swift",
             "PrivacyInfo.xcprivacy",
             "SharedStores.swift",
           ],

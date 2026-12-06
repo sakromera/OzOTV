@@ -91,6 +91,11 @@ private struct IOSRootView: View {
     @State private var showingMultiView = false
     @State private var showingCustomLists = false
     @State private var showingProfilesSheet = false
+    @State private var showingCompanionRemote = false
+    @State private var showingSwipeToCouch = false
+    @State private var showingNoConciergeMatch = false
+    @State private var browseRawFoldersBySection: [LibrarySection: Bool] = [:]
+    @State private var selectedSmartHub: SmartHubMatch?
     @State private var activePlayback: IOSPlaybackSession?
     @State private var pinMode: IOSPINPromptSheet.Mode?
     @State private var pendingUnlockedAction: (() -> Void)?
@@ -110,7 +115,10 @@ private struct IOSRootView: View {
     }
 
     private var activeTheme: OzAccentTheme {
-        OzAccentTheme(rawValue: appSettings.accentTheme) ?? .cyan
+        if userStore.activeProfile.isKids {
+            return .amber
+        }
+        return OzAccentTheme(rawValue: appSettings.accentTheme) ?? .cyan
     }
 
     private var isLowDataActive: Bool {
@@ -259,7 +267,9 @@ private struct IOSRootView: View {
         NavigationStack {
             IOSSettingsView(
                 settings: $appSettings,
+                store: store,
                 credentials: credentials,
+                preferredLanguages: userStore.tasteProfile.contentLanguages,
                 isRefreshingLibrary: store.isLoading,
                 lastLibrarySyncDate: store.lastLibrarySyncDate,
                 hiddenCategoriesCount: userStore.hiddenCategoryKeys.count,
@@ -269,6 +279,14 @@ private struct IOSRootView: View {
                 tasteSummary: userStore.tasteProfile.summaryText(language: activeLanguage),
                 dismissedRecsCount: userStore.tasteProfile.dismissedItemIDs.count,
                 onEditProvider: { showingProviderSheet = true },
+                onUpdateGlobalEPGOffset: { nextOffset in
+                    var updated = credentials
+                    updated.epgOffsetMinutes = nextOffset
+                    credentials = updated
+                    store.providerEPGOffsetMinutes = nextOffset
+                    ProviderCredentialsStore.save(updated, syncWithICloud: syncWithICloud)
+                    SavedProvidersStore.upsert(credentials: updated, syncToICloud: syncWithICloud)
+                },
                 onManageProfiles: { showingProfilesSheet = true },
                 onConfigureTaste: { showingTasteOnboarding = true },
                 onResetDismissedRecs: {
@@ -314,6 +332,11 @@ private struct IOSRootView: View {
         .environment(\.ozTheme, activeTheme)
         .environment(\.locale, Locale(identifier: activeLanguage.localeIdentifier))
         .environment(\.layoutDirection, activeLanguage.isRTL ? .rightToLeft : .leftToRight)
+        .alert(t("No matching titles"), isPresented: $showingNoConciergeMatch) {
+            Button(t("Close"), role: .cancel) {}
+        } message: {
+            Text(t("Try a different pick."))
+        }
         .onChange(of: appSettings) { _, updated in
             AppSettingsStore.save(updated)
             downloadManager.setAllowsCellular(updated.downloadOverCellular)
@@ -398,7 +421,10 @@ private struct IOSRootView: View {
         .sheet(isPresented: $showingProfilesSheet) {
             UserProfilesSheet(
                 userLibrary: userStore,
-                parentalPIN: appSettings.parentalPIN
+                parentalPIN: appSettings.parentalPIN,
+                onPersonalizeProfile: {
+                    showingTasteOnboarding = true
+                }
             ) { _ in
                 userStore.refreshRecommendations(
                     store: store,
@@ -408,13 +434,16 @@ private struct IOSRootView: View {
         }
         .sheet(isPresented: $showingTasteOnboarding) {
             IOSTasteOnboardingSheet(
+                profileName: userStore.activeProfile.name,
+                isKidsProfile: userStore.activeProfile.isKids,
                 initialProfile: userStore.tasteProfile,
                 defaultLanguageCode: activeLanguage.rawValue,
                 libraryItems: store.items,
                 categories: store.categories,
                 hiddenCategoryKeys: userStore.hiddenCategoryKeys
-            ) { updatedProfile in
+            ) { updatedProfile, lovedItems in
                 userStore.updateTasteProfile(updatedProfile)
+                userStore.enrichLovedTitlesInBackground(items: lovedItems, store: store, credentials: credentials)
                 userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings))
             }
             .environment(\.appLanguage, activeLanguage)
@@ -458,9 +487,46 @@ private struct IOSRootView: View {
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
         }
+        .sheet(isPresented: $showingCompanionRemote) {
+            IOSCompanionRemoteSheet(lanSync: lanSync)
+                .environment(\.ozTheme, activeTheme)
+        }
+        .sheet(isPresented: $showingSwipeToCouch) {
+            IOSSwipeToCouchSheet(
+                store: store,
+                userStore: userStore,
+                lanSync: lanSync,
+                resolvePlaybackURL: resolvePlaybackURL,
+                onPlayOnPhone: { sec, item, queue in
+                    launchPlayback(section: sec, item: item, queue: queue, startOverride: nil)
+                },
+                onSentToTV: {
+                    if !lanSync.companionTVPeers.isEmpty {
+                        showingCompanionRemote = true
+                    }
+                }
+            )
+            .environment(\.appLanguage, activeLanguage)
+            .environment(\.ozTheme, activeTheme)
+        }
+        .sheet(item: $selectedSmartHub) { hubMatch in
+            SmartHubBrowserSheet(match: hubMatch) { sec, item, queue in
+                launchPlayback(section: sec, item: item, queue: queue, startOverride: nil)
+            }
+            .environment(\.appLanguage, activeLanguage)
+            .environment(\.ozTheme, activeTheme)
+        }
         .overlay(alignment: .bottom) {
-            if activePlayback == nil && !showingDownloadsSheet {
-                iosFloatingDownloadPopup
+            VStack(spacing: 8) {
+                if activePlayback == nil && !showingDownloadsSheet {
+                    iosFloatingDownloadPopup
+                }
+                if activePlayback == nil && !lanSync.companionTVPeers.isEmpty {
+                    IOSCompanionDockBar(lanSync: lanSync) {
+                        showingCompanionRemote = true
+                    }
+                    .padding(.bottom, useIPadSidebar ? 12 : 56)
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) { _ in
@@ -513,8 +579,10 @@ private struct IOSRootView: View {
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else {
                 lanSync.stopSharing()
+                lanSync.stopCompanionBrowsing()
                 return
             }
+            lanSync.startCompanionBrowsing()
             if syncWithICloud {
                 userStore.syncFromICloud()
             }
@@ -544,6 +612,7 @@ private struct IOSRootView: View {
             userStore.syncFromICloud()
             userStore.indexSpotlightItems(downloads: downloadManager.downloads)
             refreshLANShareState()
+            lanSync.startCompanionBrowsing()
 
             if !didApplyStartTab {
                 didApplyStartTab = true
@@ -560,6 +629,7 @@ private struct IOSRootView: View {
                     refreshIntervalHours: appSettings.libraryRefreshHours,
                     lowDataActive: isLowDataActive
                 )
+                userStore.scanNewEpisodesIfNeeded(store: store, credentials: credentials)
             }
         }
     }
@@ -574,7 +644,7 @@ private struct IOSRootView: View {
             if !credentials.isComplete && !store.isDemoMode {
                 emptyProviderPrompt
             } else if !query.isEmpty {
-                searchResultsList(searchResults)
+                searchResultsList(searchResults, query: query, includeLivePrograms: true)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
@@ -601,6 +671,136 @@ private struct IOSRootView: View {
                             sectionQuickTile(.series, icon: "tv.fill", tab: .series)
                         }
                         .padding(.horizontal)
+
+                        // Phase B & C: Play Something + Disney+-Style Smart Visual Hubs
+                        let hubs = store.smartHubs(
+                            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                            kidsMode: userStore.activeProfile.isKids,
+                            tasteProfile: userStore.tasteProfile
+                        )
+                        if !hubs.isEmpty || !(store.items[.movies] ?? []).isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    // OzOTV 3.0: Tonight's Swipe-to-Couch Interactive Deck
+                                    Button {
+                                        showingSwipeToCouch = true
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Image(systemName: "rectangle.stack.person.crop.fill")
+                                                .font(.title3.weight(.bold))
+                                                .foregroundStyle(.black)
+                                            Text("Swipe Deck")
+                                                .font(.caption.weight(.heavy))
+                                                .foregroundStyle(.black)
+                                                .lineLimit(1)
+                                            Text("Tonight's Couch")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.black.opacity(0.72))
+                                        }
+                                        .padding(11)
+                                        .frame(width: 132, height: 78, alignment: .leading)
+                                        .background(activeTheme.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        if let pick = PlaySomethingEngine.pick(
+                                            items: store.items,
+                                            categories: store.categories,
+                                            watchHistory: userStore.watchHistory,
+                                            favourites: userStore.favourites,
+                                            watchLater: userStore.watchLater,
+                                            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                                            tasteProfile: userStore.tasteProfile,
+                                            kidsMode: userStore.activeProfile.isKids,
+                                            mediaInfoCache: store.mediaInfoCache
+                                        ) {
+                                            launchPlayback(section: pick.section, item: pick.primary, queue: pick.queue, startOverride: nil)
+                                        } else {
+                                            showingNoConciergeMatch = true
+                                        }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Image(systemName: "shuffle.circle.fill")
+                                                .font(.title3.weight(.bold))
+                                                .foregroundStyle(activeTheme.accent)
+                                            Text(t("Play Something"))
+                                                .font(.caption.weight(.heavy))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(t("Instant Pick"))
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(11)
+                                        .frame(width: 126, height: 78, alignment: .leading)
+                                        .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .strokeBorder(activeTheme.accent.opacity(0.45), lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    ForEach(hubs) { match in
+                                        Button {
+                                            selectedSmartHub = match
+                                        } label: {
+                                            SmartHubTile(hub: match.hub, count: match.count, compact: true)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal)
+                            }
+                        }
+
+                        if !userStore.newEpisodeAlerts.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(t("New Episodes"), systemImage: "sparkles.tv.fill")
+                                    .font(.title3.bold())
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 10) {
+                                        ForEach(userStore.newEpisodeAlerts) { alert in
+                                            if let seriesItem = (store.items[.series] ?? []).first(where: { $0.id == alert.seriesID })
+                                                ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
+                                                NavigationLink(value: IOSSeriesRoute(series: seriesItem)) {
+                                                    HStack(spacing: 10) {
+                                                        let artURLs = store.bestArtworkURLs(for: seriesItem, in: .series)
+                                                        IOSArtworkImage(
+                                                            url: artURLs.first,
+                                                            fallbackURLs: Array(artURLs.dropFirst()),
+                                                            title: alert.seriesName,
+                                                            aspectRatio: 2 / 3
+                                                        )
+                                                            .frame(width: 44)
+                                                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                                                        VStack(alignment: .leading, spacing: 3) {
+                                                            Text("+\(alert.newCount) \(t("NEW"))")
+                                                                .font(.caption2.weight(.heavy))
+                                                                .foregroundStyle(.green)
+                                                            Text(alert.seriesName)
+                                                                .font(.caption.weight(.bold))
+                                                                .foregroundStyle(.white)
+                                                                .lineLimit(1)
+                                                            Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
+                                                                .font(.caption2)
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                    }
+                                                    .padding(10)
+                                                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                    .padding(.horizontal)
+                                }
+                            }
+                        }
 
                         if store.hasError {
                             HStack(spacing: 8) {
@@ -677,12 +877,66 @@ private struct IOSRootView: View {
                             favouritesShelf
                         }
 
-                        if let recentMovies = store.items[.movies], !recentMovies.isEmpty {
-                            featuredPosterShelf(title: t("Movies"), section: .movies, items: Array(recentMovies.prefix(16)))
+                        let iosLiveNow = store.liveOnNowShelves(
+                            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                            kidsMode: userStore.activeProfile.isKids,
+                            tasteProfile: userStore.tasteProfile,
+                            limit: 14
+                        )
+                        if !iosLiveNow.sportsNow.isEmpty {
+                            iosLiveBroadcastShelf(title: "Live Sports Right Now", icon: "sportscourt.fill", matches: iosLiveNow.sportsNow)
+                        }
+                        if !iosLiveNow.moviesNow.isEmpty {
+                            iosLiveBroadcastShelf(title: "Movies On TV Right Now", icon: "film.stack.fill", matches: iosLiveNow.moviesNow)
                         }
 
-                        if let recentSeries = store.items[.series], !recentSeries.isEmpty {
-                            featuredPosterShelf(title: t("Series"), section: .series, items: Array(recentSeries.prefix(16)))
+                        let iosTop10 = store.topTen(
+                            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                            kidsMode: userStore.activeProfile.isKids,
+                            tasteProfile: userStore.tasteProfile
+                        )
+                        if !iosTop10.isEmpty {
+                            iosTopTenShelf(title: t("Top 10 in Your Library"), entries: iosTop10)
+                        }
+
+                        if !userStore.recommendations.pickedForYou.isEmpty {
+                            let pickedTitle = userStore.activeProfile.id == UserProfile.defaultID
+                                ? t("Picked for You")
+                                : L10n.format("Picked for {1}", userStore.activeProfile.name, language: activeLanguage)
+                            iosRecommendationShelf(title: pickedTitle, items: userStore.recommendations.pickedForYou)
+                        }
+
+                        if !userStore.recommendations.becauseYouWatched.isEmpty,
+                           let anchorTitle = userStore.recommendations.becauseYouWatchedTitle {
+                            let shelfTitle = userStore.recommendations.becauseIsFavourite
+                                ? L10n.format("Because You Liked {1}", anchorTitle, language: activeLanguage)
+                                : L10n.format("Because You Watched {1}", anchorTitle, language: activeLanguage)
+                            iosRecommendationShelf(title: shelfTitle, items: userStore.recommendations.becauseYouWatched)
+                        }
+
+                        let iosEditorial = store.editorialShelves(
+                            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                            kidsMode: userStore.activeProfile.isKids,
+                            tasteProfile: userStore.tasteProfile
+                        )
+                        ForEach(iosEditorial.prefix(2)) { shelf in
+                            if let firstSec = shelf.items.first?.section {
+                                featuredPosterShelf(
+                                    title: t(shelf.title),
+                                    section: firstSec,
+                                    items: shelf.items.filter { $0.section == firstSec }.map(\.item)
+                                )
+                            }
+                        }
+
+                        if userStore.recommendations.pickedForYou.isEmpty {
+                            if let recentMovies = store.items[.movies], !recentMovies.isEmpty {
+                                featuredPosterShelf(title: t("Movies"), section: .movies, items: Array(recentMovies.prefix(16)))
+                            }
+
+                            if let recentSeries = store.items[.series], !recentSeries.isEmpty {
+                                featuredPosterShelf(title: t("Series"), section: .series, items: Array(recentSeries.prefix(16)))
+                            }
                         }
                     }
                     .padding(.vertical, 14)
@@ -823,9 +1077,10 @@ private struct IOSRootView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 ZStack(alignment: .bottomLeading) {
+                                    let cwArt = store.bestArtworkURLs(for: entry.item, in: entry.section, preferBackdrop: true)
                                     IOSArtworkImage(
-                                        url: entry.item.backdrop ?? entry.item.artwork,
-                                        fallbackURLs: [entry.item.artwork],
+                                        url: entry.episode?.artwork ?? cwArt.first,
+                                        fallbackURLs: cwArt,
                                         title: entry.item.name,
                                         aspectRatio: 16 / 9
                                     )
@@ -974,7 +1229,12 @@ private struct IOSRootView: View {
                             showingDownloadsSheet = true
                         } label: {
                             VStack(alignment: .leading, spacing: 5) {
-                                IOSArtworkImage(url: job.parentSeries?.artwork ?? job.item.artwork, title: job.displayTitle, aspectRatio: 2 / 3)
+                                IOSArtworkImage(
+                                    url: job.parentSeries?.artwork ?? job.item.artwork,
+                                    fallbackURLs: [job.item.artwork, job.parentSeries?.backdrop, job.item.backdrop],
+                                    title: (job.parentSeries ?? job.item).name,
+                                    aspectRatio: 2 / 3
+                                )
                                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 ProgressView(value: job.progress)
                                     .tint(activeTheme.accent)
@@ -995,7 +1255,8 @@ private struct IOSRootView: View {
                             VStack(alignment: .leading, spacing: 5) {
                                 IOSArtworkImage(
                                     url: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork,
-                                    title: entry.displayTitle,
+                                    fallbackURLs: [entry.item.artwork, entry.parentSeries?.artwork, entry.parentSeries?.backdrop, entry.item.backdrop],
+                                    title: (entry.parentSeries ?? entry.item).name,
                                     aspectRatio: 2 / 3
                                 )
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1033,7 +1294,7 @@ private struct IOSRootView: View {
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
+                LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(items) { rec in
                         let queue = items.filter { $0.section == rec.section }.map(\.item)
                         let isFav = userStore.isFavourite(rec.item, in: rec.section)
@@ -1053,6 +1314,13 @@ private struct IOSRootView: View {
                         }
                         .frame(width: 116)
                         .contextMenu {
+                            Button {
+                                userStore.recordTasteReaction(item: rec.item, section: rec.section, reaction: .loved, mediaInfo: store.mediaInfoCache[rec.id])
+                                userStore.enrichLovedTitlesInBackground(items: [(rec.section, rec.item)], store: store, credentials: credentials)
+                                userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings))
+                            } label: {
+                                Label(t("Loved it"), systemImage: "sparkles")
+                            }
                             Button {
                                 userStore.toggleFavourite(rec.item, in: rec.section, playbackURLProvider: { target, sec in
                                     store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
@@ -1087,6 +1355,37 @@ private struct IOSRootView: View {
                             } label: {
                                 Label(t("Not Interested"), systemImage: "hand.thumbsdown")
                             }
+                        }
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private func iosTopTenShelf(title: String, entries: [TopTenEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.title3.bold())
+                .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .bottom, spacing: 14) {
+                    ForEach(entries) { entry in
+                        let queue = entries.filter { $0.section == entry.section }.map(\.item)
+                        HStack(alignment: .bottom, spacing: -10) {
+                            Text("\(entry.rank)")
+                                .font(.system(size: 68, weight: .black, design: .rounded))
+                                .foregroundStyle(
+                                    LinearGradient(
+                                        colors: [activeTheme.accent, .white.opacity(0.22)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .padding(.bottom, 18)
+                            posterNavItem(entry.item, section: entry.section, queue: queue)
+                                .frame(width: 112)
                         }
                     }
                 }
@@ -1221,13 +1520,16 @@ private struct IOSRootView: View {
         let historyProgress = isLive ? nil : userStore.historyEntry(for: item.id, in: section)?.progress
         let ratingText = isLive ? nil : TopShelfEntry.formatRating(item.rating)
         let qualityTag = isLive ? nil : TopShelfEntry.inferQualityTags(from: item.name).first
+        let artURLs = store.bestArtworkURLs(for: item, in: isLive ? .live : section)
         return VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottomLeading) {
                 IOSArtworkImage(
-                    url: item.artwork,
+                    url: artURLs.first,
+                    fallbackURLs: Array(artURLs.dropFirst()),
                     title: item.name,
                     aspectRatio: isLive ? 16 / 10 : 2 / 3,
-                    contentMode: isLive ? .fit : .fill
+                    contentMode: isLive ? .fit : .fill,
+                    allowIMDbRescue: !isLive
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
@@ -1315,6 +1617,7 @@ private struct IOSRootView: View {
                         downloadManager: downloadManager,
                         store: store,
                         credentials: credentials,
+                        lanSync: lanSync,
                         onPlayLive: { channel, queue in
                             launchPlayback(section: .live, item: channel, queue: queue, startOverride: nil)
                         },
@@ -1395,7 +1698,7 @@ private struct IOSRootView: View {
                 emptyProviderPrompt
             } else if !query.isEmpty {
                 let hits = LibrarySearchScope.section(section).results(matching: query, items: store.items)
-                searchResultsList(hits)
+                searchResultsList(hits, query: query, includeLivePrograms: section == .live)
             } else if visibleCategories.isEmpty && store.isLoading {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 12)], spacing: 12) {
@@ -1408,7 +1711,65 @@ private struct IOSRootView: View {
                 }
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if section != .live {
+                            let isRaw = browseRawFoldersBySection[section] ?? false
+                            HStack(spacing: 8) {
+                                Button {
+                                    browseRawFoldersBySection[section] = false
+                                } label: {
+                                    Label(t("Featured"), systemImage: "sparkles")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(!isRaw ? .black : .white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(Capsule().fill(!isRaw ? activeTheme.accent : Color.white.opacity(0.10)))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    browseRawFoldersBySection[section] = true
+                                } label: {
+                                    Label("All Folders (\(visibleCategories.count))", systemImage: "folder.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(isRaw ? .black : .white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(Capsule().fill(isRaw ? activeTheme.accent : Color.white.opacity(0.10)))
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                            }
+                            .padding(.horizontal)
+                            .padding(.top, 4)
+
+                            if !isRaw {
+                                let secTop10 = store.topTen(
+                                    sections: [section],
+                                    hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                                    kidsMode: userStore.activeProfile.isKids,
+                                    tasteProfile: userStore.tasteProfile
+                                )
+                                let secEditorial = store.editorialShelves(
+                                    sections: [section],
+                                    hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                                    kidsMode: userStore.activeProfile.isKids,
+                                    tasteProfile: userStore.tasteProfile
+                                )
+                                let secPicked = userStore.recommendations.pickedForYou.filter { $0.section == section }
+
+                                if !secTop10.isEmpty {
+                                    iosTopTenShelf(title: "\(t("Top 10")) \(section.localizedName(in: activeLanguage))", entries: secTop10)
+                                }
+                                if !secPicked.isEmpty {
+                                    iosRecommendationShelf(title: t("Picked for You"), items: secPicked)
+                                }
+                                ForEach(secEditorial) { shelf in
+                                    featuredPosterShelf(title: t(shelf.title), section: section, items: shelf.items.map(\.item))
+                                }
+                            }
+                        }
+
                         if section == .live {
                             // Live Tools & Inline Custom Channel Lists strip (keeps nav bar clean on iPhone)
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -1449,6 +1810,7 @@ private struct IOSRootView: View {
                             .padding(.top, 6)
                         }
 
+                        if section == .live || (browseRawFoldersBySection[section] ?? false) {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 12)], spacing: 12) {
                             ForEach(visibleCategories) { cat in
                                 let isHidden = userStore.isCategoryHidden(cat.id, in: section)
@@ -1488,6 +1850,7 @@ private struct IOSRootView: View {
                         }
                         .padding(.horizontal)
                         .padding(.bottom)
+                        }
                     }
                 }
                 .refreshable {
@@ -1538,7 +1901,95 @@ private struct IOSRootView: View {
 
     // MARK: - Search Results & Favourites Sheet
 
-    private func searchResultsList(_ results: [LibrarySearchResult]) -> some View {
+    private func iosLiveBroadcastShelf(title: String, icon: String, matches: [LiveBroadcastMatch]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: icon).foregroundStyle(activeTheme.accent)
+                Text(title).font(.headline.weight(.bold))
+                Spacer()
+            }
+            .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 12) {
+                    ForEach(matches) { match in
+                        let progArt = StreamItem.parseArtworkURL(match.program.iconURLString, isBackdrop: true)
+                        Button {
+                            launchPlayback(section: .live, item: match.channel, queue: matches.map(\.channel), startOverride: nil)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text("LIVE")
+                                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green, in: Capsule())
+                                    if match.matchedVODMovie != nil {
+                                        Text("ON-DEMAND")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(activeTheme.accent)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(activeTheme.accent.opacity(0.16), in: Capsule())
+                                    }
+                                    Spacer()
+                                    if let logo = progArt ?? match.channel.artwork {
+                                        IOSArtworkImage(url: logo, title: match.channel.name, aspectRatio: 16 / 10, contentMode: .fit)
+                                            .frame(width: 34, height: 22)
+                                    }
+                                }
+                                Text(match.program.title)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(match.subtitleOrChannelText)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.68))
+                                    .lineLimit(1)
+                                if let p = match.program.progress(at: .now) {
+                                    ProgressView(value: p).tint(activeTheme.accent)
+                                }
+                            }
+                            .padding(12)
+                            .frame(width: 245, alignment: .leading)
+                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                launchPlayback(section: .live, item: match.channel, queue: matches.map(\.channel), startOverride: nil)
+                            } label: {
+                                Label("Watch Live Channel", systemImage: "play.fill")
+                            }
+                            if let vod = match.matchedVODMovie {
+                                Button {
+                                    launchPlayback(section: .movies, item: vod, queue: [vod], startOverride: nil)
+                                } label: {
+                                    Label("Play On-Demand From Start", systemImage: "film.fill")
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private func searchResultsList(
+        _ results: [LibrarySearchResult],
+        query: String = "",
+        includeLivePrograms: Bool = false
+    ) -> some View {
+        let liveBroadcasts: [LiveBroadcastMatch] = (includeLivePrograms && !query.isEmpty)
+            ? store.searchLivePrograms(
+                query: query,
+                hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                kidsMode: userStore.activeProfile.isKids,
+                limit: 16
+            )
+            : []
         let hasMultipleSections = Set(results.map(\.section)).count > 1
         let effectiveFilter: LibrarySection? = {
             guard hasMultipleSections,
@@ -1572,8 +2023,74 @@ private struct IOSRootView: View {
                 }
             }
 
-            List(filtered.prefix(150)) { result in
-                switch result.section {
+            List {
+                if !liveBroadcasts.isEmpty && (effectiveFilter == nil || effectiveFilter == .live) {
+                    Section("Airing Live & Upcoming") {
+                        ForEach(liveBroadcasts) { match in
+                            let hasAlert = userStore.hasReminder(for: match.program.id)
+                            HStack(spacing: 12) {
+                                Button {
+                                    if match.isAiringNow {
+                                        launchPlayback(section: .live, item: match.channel, queue: liveBroadcasts.map(\.channel), startOverride: nil)
+                                    } else {
+                                        let url = resolvePlaybackURL(for: match.channel, section: .live)
+                                        userStore.toggleReminder(for: match.program, channel: match.channel, streamURL: url)
+                                    }
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(match.isAiringNow ? "LIVE" : match.program.start.formatted(date: .omitted, time: .shortened))
+                                                .font(.caption2.weight(.heavy))
+                                                .foregroundStyle(.black)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(match.isAiringNow ? Color.green : activeTheme.accent, in: Capsule())
+                                            Text(match.channel.name)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            if !match.isAiringNow && hasAlert {
+                                                Image(systemName: "bell.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.yellow)
+                                            }
+                                        }
+                                        Text(match.program.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if let sub = match.program.subtitle, !sub.isEmpty {
+                                            Text(sub)
+                                                .font(.caption)
+                                                .foregroundStyle(activeTheme.accent)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+
+                                Spacer()
+
+                                if let vod = match.matchedVODMovie {
+                                    Button {
+                                        launchPlayback(section: .movies, item: vod, queue: [vod], startOverride: nil)
+                                    } label: {
+                                        Text("On-Demand")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(activeTheme.accent, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ForEach(filtered.prefix(150)) { result in
+                    switch result.section {
                 case .live:
                     Button {
                         launchPlayback(section: .live, item: result.item, queue: store.items[.live] ?? [result.item], startOverride: nil)
@@ -1598,6 +2115,7 @@ private struct IOSRootView: View {
                     NavigationLink(value: IOSSeriesRoute(series: result.item)) {
                         searchRow(result)
                     }
+                    }
                 }
             }
             .listStyle(.plain)
@@ -1617,12 +2135,15 @@ private struct IOSRootView: View {
     }
 
     private func searchRow(_ result: LibrarySearchResult) -> some View {
-        HStack(spacing: 12) {
+        let artURLs = store.bestArtworkURLs(for: result.item, in: result.section)
+        return HStack(spacing: 12) {
             IOSArtworkImage(
-                url: result.item.artwork,
+                url: artURLs.first,
+                fallbackURLs: Array(artURLs.dropFirst()),
                 title: result.item.name,
                 aspectRatio: result.section == .live ? 16 / 10 : 2 / 3,
-                contentMode: result.section == .live ? .fit : .fill
+                contentMode: result.section == .live ? .fit : .fill,
+                allowIMDbRescue: result.section != .live
             )
             .frame(width: 44)
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -1688,7 +2209,15 @@ private struct IOSRootView: View {
                                 }
                             } label: {
                                 HStack(spacing: 12) {
-                                    IOSArtworkImage(url: fav.item.artwork, title: fav.item.name, aspectRatio: fav.section == .live ? 16 / 10 : 2 / 3)
+                                    let favArt = store.bestArtworkURLs(for: fav.item, in: fav.section)
+                                    IOSArtworkImage(
+                                        url: favArt.first,
+                                        fallbackURLs: Array(favArt.dropFirst()),
+                                        title: fav.item.name,
+                                        aspectRatio: fav.section == .live ? 16 / 10 : 2 / 3,
+                                        contentMode: fav.section == .live ? .fit : .fill,
+                                        allowIMDbRescue: fav.section != .live
+                                    )
                                         .frame(width: 46)
                                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     VStack(alignment: .leading, spacing: 2) {
@@ -1861,12 +2390,14 @@ private struct IOSCategoryItemsView: View {
     let downloadManager: DownloadManager
     let store: IPTVStore
     let credentials: ProviderCredentials
+    let lanSync: NearbyProviderSync
     let onPlayLive: (StreamItem, [StreamItem]) -> Void
     let onPlayMovieDirect: (StreamItem, [StreamItem]) -> Void
 
     @State private var sortOrder: CategorySortOrder
     @State private var filterText = ""
     @State private var epgByChannelID: [String: EPGNowNext] = [:]
+    @State private var overridingChannel: StreamItem?
 
     init(
         section: LibrarySection,
@@ -1878,6 +2409,7 @@ private struct IOSCategoryItemsView: View {
         downloadManager: DownloadManager,
         store: IPTVStore,
         credentials: ProviderCredentials,
+        lanSync: NearbyProviderSync,
         onPlayLive: @escaping (StreamItem, [StreamItem]) -> Void,
         onPlayMovieDirect: @escaping (StreamItem, [StreamItem]) -> Void
     ) {
@@ -1890,16 +2422,38 @@ private struct IOSCategoryItemsView: View {
         self.downloadManager = downloadManager
         self.store = store
         self.credentials = credentials
+        self.lanSync = lanSync
         self.onPlayLive = onPlayLive
         self.onPlayMovieDirect = onPlayMovieDirect
         _sortOrder = State(initialValue: (section != .live && defaultSortAlphabetically) ? .alphabetical : .provider)
     }
 
+    private func sendToConnectedTV(_ item: StreamItem, queueNext: Bool) {
+        guard let peer = lanSync.companionTVPeers.first,
+              let url = store.playbackURL(for: item, section: section, server: credentials.server, username: credentials.username, password: credentials.password) else {
+            return
+        }
+        let payload = HandoffPlaybackPayload(
+            item: item,
+            section: section,
+            playbackURLString: url.absoluteString,
+            positionSeconds: 0,
+            senderName: UIDevice.current.name,
+            seriesTitle: nil,
+            seasonNumber: nil,
+            episodeNumber: item.episodeNumber,
+            sentAt: .now
+        )
+        let cmd = CompanionCommand(action: queueNext ? .queueNext : .playItem, seconds: nil, payload: payload, senderName: UIDevice.current.name)
+        lanSync.sendCompanionCommand(cmd, to: peer)
+    }
+
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
     private var displayedItems: [StreamItem] {
+        let base = section == .live ? allItems : store.stackedGroups(in: section, categoryID: category.id).map(\.primary)
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered = query.isEmpty ? allItems : allItems.filter { $0.name.localizedStandardContains(query) }
+        let filtered = query.isEmpty ? base : base.filter { $0.name.localizedStandardContains(query) }
         guard section != .live else { return filtered }
         return sortOrder.sort(filtered)
     }
@@ -1909,7 +2463,8 @@ private struct IOSCategoryItemsView: View {
             if section == .live {
                 List(displayedItems) { channel in
                     let isFav = userStore.isFavourite(channel, in: .live)
-                    let nowNext = epgByChannelID[channel.id]
+                    let nowNext = epgByChannelID[channel.id].flatMap { $0.current != nil ? $0 : nil }
+                        ?? store.xmltvPrograms(for: channel).map { EPGNowNext.resolve(from: $0, at: .now) }
                     Button {
                         onPlayLive(channel, displayedItems)
                     } label: {
@@ -1959,16 +2514,28 @@ private struct IOSCategoryItemsView: View {
                     }
                     .task(id: channel.id) {
                         guard epgByChannelID[channel.id] == nil else { return }
-                        let programs = await store.fetchShortEPG(
-                            streamID: channel.streamID ?? channel.id,
-                            server: credentials.server,
-                            username: credentials.username,
-                            password: credentials.password
-                        )
-                        epgByChannelID[channel.id] = EPGNowNext.resolve(from: programs)
+                        let programs = await store.fetchFullEPG(for: channel, credentials: credentials)
+                        if !programs.isEmpty {
+                            epgByChannelID[channel.id] = EPGNowNext.resolve(from: programs)
+                        }
                     }
                     .listRowBackground(Color(red: 0.06, green: 0.08, blue: 0.13))
+                    .contextMenu {
+                        Button {
+                            overridingChannel = channel
+                        } label: {
+                            Label("Match EPG Channel…", systemImage: "wand.and.stars")
+                        }
+                    }
                     .swipeActions {
+                        if let tvPeer = lanSync.companionTVPeers.first {
+                            Button {
+                                sendToConnectedTV(channel, queueNext: false)
+                            } label: {
+                                Label(tvPeer.name, systemImage: "appletv.fill")
+                            }
+                            .tint(theme.accent)
+                        }
                         Button {
                             userStore.toggleFavourite(channel, in: .live, playbackURLProvider: { item, sec in
                                 store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
@@ -1980,6 +2547,21 @@ private struct IOSCategoryItemsView: View {
                     }
                 }
                 .listStyle(.plain)
+                .sheet(item: $overridingChannel) { target in
+                    EPGChannelOverrideSheet(
+                        channel: target,
+                        store: store,
+                        onApplied: {
+                            if let matched = store.xmltvPrograms(for: target) {
+                                epgByChannelID[target.id] = EPGNowNext.resolve(from: matched, at: .now)
+                            } else {
+                                epgByChannelID.removeValue(forKey: target.id)
+                            }
+                        }
+                    )
+                    .environment(\.appLanguage, lang)
+                    .environment(\.ozTheme, theme)
+                }
             } else {
                 let items = displayedItems
                 let alphaIndex = (sortOrder == .alphabetical && items.count > 24)
@@ -2036,6 +2618,18 @@ private struct IOSCategoryItemsView: View {
                                     }
                                     .id(item.id)
                                     .contextMenu {
+                                        if let tvPeer = lanSync.companionTVPeers.first, section == .movies {
+                                            Button {
+                                                sendToConnectedTV(item, queueNext: false)
+                                            } label: {
+                                                Label("Play on \(tvPeer.name)", systemImage: "appletv.fill")
+                                            }
+                                            Button {
+                                                sendToConnectedTV(item, queueNext: true)
+                                            } label: {
+                                                Label("Queue Next on \(tvPeer.name)", systemImage: "text.badge.plus")
+                                            }
+                                        }
                                         Button {
                                             userStore.toggleFavourite(item, in: section, playbackURLProvider: { target, sec in
                                                 store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
@@ -2104,9 +2698,15 @@ private struct IOSCategoryItemsView: View {
     private func gridPoster(_ item: StreamItem, isFav: Bool) -> some View {
         let dlJob = downloadManager.activeJob(section: section, itemID: item.id)
         let isDL = downloadManager.isDownloaded(section: section, itemID: item.id)
+        let artURLs = store.bestArtworkURLs(for: item, in: section)
         return VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .topTrailing) {
-                IOSArtworkImage(url: item.artwork, title: item.name, aspectRatio: 2 / 3)
+                IOSArtworkImage(
+                    url: artURLs.first,
+                    fallbackURLs: Array(artURLs.dropFirst()),
+                    title: item.name,
+                    aspectRatio: 2 / 3
+                )
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 if isFav {
                     Image(systemName: "heart.fill")

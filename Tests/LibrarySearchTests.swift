@@ -1,9 +1,12 @@
 import Foundation
 
-// Run: xcrun swiftc OzOTV/Library.swift Tests/LibrarySearchTests.swift -o /tmp/OzOTVSearchTests && /tmp/OzOTVSearchTests
+// See README.md for the standalone unit test command.
 @main
 enum LibrarySearchTests {
-    static func main() throws {
+    static func main() async throws {
+        DiscoveryCoverageTests.run()
+        try await PlaybackCoverageTests.run()
+
         let live: [StreamItem] = try decode(#"""
         [
             {"stream_id": 1, "name": "Caf\u00e9 News", "category_id": 10},
@@ -606,7 +609,7 @@ enum LibrarySearchTests {
             now: Date(timeIntervalSince1970: 86_400 * 101)
         )
         precondition(day1.entries.first?.id != day2.entries.first?.id)
-        precondition(day1.backupMovies.count == 4)
+        precondition(day1.backupMovies.count == 6)
 
         var topShelfSettings = AppSettings.default
         precondition(topShelfSettings.topShelfStyle == "poster")
@@ -1012,7 +1015,7 @@ enum LibrarySearchTests {
           </programme>
         </tv>
         """
-        let xmltvMap = XMLTVParser.parse(data: Data(xmltvSample.utf8))
+        let xmltvMap = XMLTVParser.parse(data: Data(xmltvSample.utf8), now: Date(timeIntervalSince1970: 1_796_392_800))
         precondition(xmltvMap["bein1.qa"]?.first?.title == "Champions League Live")
 
         let archiveItem: StreamItem = try decode(#"{"stream_id": 99, "name": "Sky Sports", "epg_channel_id": "sky.uk", "tv_archive": 1, "tv_archive_duration": 3}"#)
@@ -1141,7 +1144,381 @@ enum LibrarySearchTests {
         precondition(groupedDL.seriesGroups[0].episodes.map(\.item.id) == ["e1", "e2"])
         precondition(groupedDL.seriesGroups[0].totalBytes == 900_000_000)
 
-        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later, downloads, M3U/XMLTV, catch-up, TV guide, custom lists, profiles, handoff & diagnostics: all checks passed.")
+        // OzOTV 2.0: One Title, One Card deduplication & auto-failover
+        let dup4K = StreamItem(id: "d4k", name: "EN | Dune Part Two 4K HDR", rating: 8.7)
+        let dupFHD = StreamItem(id: "dfhd", name: "Dune Part Two FHD", artwork: URL(string: "https://cdn.example.com/dune.jpg"))
+        let dupBK = StreamItem(id: "dbk", name: "Dune Part Two Backup")
+        let dupOther = StreamItem(id: "dother", name: "Interstellar 4K")
+        let stacked = TitleDeduplicator.deduplicate([dupBK, dupFHD, dup4K, dupOther])
+        precondition(stacked.count == 2, "Duplicate quality variants must collapse into 1 card")
+        precondition(stacked[0].primary.id == "d4k", "4K variant must win primary slot")
+        precondition(stacked[0].primary.artwork?.absoluteString == "https://cdn.example.com/dune.jpg", "Primary must inherit artwork from sibling")
+        precondition(stacked[0].variants.map(\.qualityLabel) == ["4K", "FHD", "Backup"])
+        let failover1 = stacked[0].nextFailoverVariant(after: "d4k", failedIDs: [])
+        precondition(failover1?.item.id == "dfhd")
+        let failover2 = stacked[0].nextFailoverVariant(after: "dfhd", failedIDs: ["d4k"])
+        precondition(failover2?.item.id == "dbk")
+        precondition(stacked[0].nextFailoverVariant(after: "dbk", failedIDs: ["d4k", "dfhd"]) == nil,
+                     "Failover must stop once every stream for the title has been tried")
+
+        // Smart Visual Hubs
+        let hubMatches = SmartHubCatalog.buildMatches(
+            items: [.movies: [dup4K, dupOther], .live: [chSport]],
+            categories: [.movies: [catEnSciFi], .live: [ProviderCategory(id: "c-sport", name: "Live Sports")]],
+            hiddenCategoryKeys: [],
+            kidsMode: false
+        )
+        precondition(hubMatches.contains(where: { $0.hub.id == "cinema-4k" && $0.count == 2 }))
+        precondition(hubMatches.contains(where: { $0.hub.id == "live-sports" && $0.count >= 1 }))
+
+        // Play Something taste-based random movie picker (must never pick from Favourites, Watch Later, or Continue Watching)
+        let psCatSciFi = ProviderCategory(id: "ps-scifi", name: "EN - Sci-Fi Movies")
+        let psCatHorror = ProviderCategory(id: "ps-horror", name: "FR - Horror Movies")
+        let psFavMovie = StreamItem(id: "ps-fav", name: "Interstellar 4K", categoryID: "ps-scifi", rating: 9.0)
+        let psFavDupSD = StreamItem(id: "ps-fav-sd", name: "Interstellar SD", categoryID: "ps-scifi", rating: 8.8)
+        let psWLMovie = StreamItem(id: "ps-wl", name: "Arrival 4K", categoryID: "ps-scifi", rating: 8.6)
+        let psCWMovie = StreamItem(id: "ps-cw", name: "Blade Runner 2049", categoryID: "ps-scifi", rating: 8.5)
+        let psFreshSciFi = StreamItem(id: "ps-fresh", name: "Ex Machina 4K", categoryID: "ps-scifi", rating: 8.2)
+        let psWrongLang = StreamItem(id: "ps-fr", name: "French Horror Film", categoryID: "ps-horror", rating: 9.5)
+        var psTaste = TasteProfile()
+        psTaste.contentLanguages = ["en"]
+        psTaste.genres = ["scifi"]
+        let playPick = PlaySomethingEngine.pick(
+            items: [.movies: [psFavMovie, psFavDupSD, psWLMovie, psCWMovie, psFreshSciFi, psWrongLang]],
+            categories: [.movies: [psCatSciFi, psCatHorror]],
+            watchHistory: [
+                WatchHistoryEntry(section: .movies, item: psCWMovie, episode: nil, seasonNumber: nil, positionSeconds: 600, durationSeconds: 5000, watchedAt: .now)
+            ],
+            favourites: [FavouriteEntry(section: .movies, item: psFavMovie, addedAt: .now)],
+            watchLater: [WatchLaterEntry(section: .movies, item: psWLMovie, addedAt: .now)],
+            hiddenCategoryKeys: [],
+            tasteProfile: psTaste,
+            kidsMode: false
+        )
+        precondition(
+            playPick?.primary.id == "ps-fresh" && playPick?.queue.map { $0.id } == ["ps-fresh"],
+            "Play Something must pick a taste-matched discovery movie outside Favourites, Watch Later, and Continue Watching"
+        )
+
+        // Option 4 Top Shelf: Quick Jump deep-link round-trip & adaptive group curation (continue + New Episodes + live + picked)
+        let quickPSURL = TopShelfPlayPayload.makeQuickURL(action: .playSomething)!
+        precondition(TopShelfPlayPayload.decode(from: quickPSURL)?.action == .playSomething)
+        let quickHubURL = TopShelfPlayPayload.makeQuickURL(action: .openHub, hubID: "cinema-4k")!
+        let decHub = TopShelfPlayPayload.decode(from: quickHubURL)
+        precondition(decHub?.action == .openHub && decHub?.hubID == "cinema-4k")
+        let tsCurated = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [
+                WatchHistoryEntry(section: .movies, item: psCWMovie, episode: nil, seasonNumber: nil, positionSeconds: 600, durationSeconds: 5000, watchedAt: .now)
+            ],
+            favourites: [
+                FavouriteEntry(section: .live, item: chSport, addedAt: .now)
+            ],
+            watchLater: [],
+            libraryItems: [
+                .movies: [psCWMovie, psFreshSciFi],
+                .series: [StreamItem(id: "andor-1", name: "Andor", artwork: URL(string: "https://image.tmdb.org/t/p/w500/andor.jpg"))],
+                .live: [chSport]
+            ],
+            categories: [.movies: [psCatSciFi], .live: [ProviderCategory(id: "c-sport", name: "Live Sports")]],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { _, _ in URL(string: "https://stream.example.com/live.m3u8") },
+            maxItems: 18,
+            tasteProfile: psTaste,
+            newEpisodeHints: [TopShelfNewEpisodeHint(seriesID: "andor-1", seriesName: "Andor", newCount: 2)]
+        )
+        precondition(tsCurated.entries.contains(where: { $0.id == "Series-andor-1" && $0.group == "continue" && $0.statusText == "+2 NEW" }))
+        precondition(tsCurated.entries.contains(where: { $0.group == "live" && $0.isLive == true }))
+        precondition(tsCurated.entries.contains(where: { $0.id == "Movies-ps-fresh" && $0.group == "picked" }))
+
+        // MediaInfoParser.merge must prefer HTTPS IMDb artwork over cleartext http:// provider artwork so Top Shelf never falls back to placeholder
+        let httpProviderInfo = MediaInfoDetails(title: "Dune", plot: nil, cast: nil, director: nil, genre: nil, releaseYear: "2021", rating: nil, imdbVotes: nil, rottenTomatoesScore: nil, duration: nil, artwork: URL(string: "http://iptv.local/dune.jpg"), backdropURL: nil, imdbID: nil, parentsGuide: nil, sources: ["Provider"])
+        let httpsIMDbInfo = MediaInfoDetails(title: "Dune", plot: nil, cast: nil, director: nil, genre: nil, releaseYear: "2021", rating: nil, imdbVotes: nil, rottenTomatoesScore: nil, duration: nil, artwork: URL(string: "https://m.media-amazon.com/images/M/dune.jpg"), backdropURL: nil, imdbID: "tt1160419", parentsGuide: nil, sources: ["IMDb"])
+        let mergedArt = MediaInfoParser.merge(primary: httpProviderInfo, fallback: httpsIMDbInfo)
+        precondition(mergedArt.artwork?.scheme == "https", "Must prefer HTTPS IMDb artwork over cleartext HTTP provider artwork")
+
+        // Per-Profile Taste Studio: hard-blocked genres, min IMDb rating floor, studio boost/mute, and Codable round-trip
+        var studioTaste = TasteProfile()
+        studioTaste.contentLanguages = ["en"]
+        studioTaste.genres = ["scifi", "action"]
+        studioTaste.excludedGenres = ["horror"]
+        studioTaste.minRating = 7.0
+        studioTaste.preferredEra = "recent"
+        studioTaste.moods = ["smart"]
+        studioTaste.boostedCategoryKeys = ["Movies-st-hbo"]
+        studioTaste.excludedCategoryKeys = ["Movies-st-muted"]
+        let encodedStudioTaste = try JSONEncoder().encode(studioTaste)
+        let decodedStudioTaste = try JSONDecoder().decode(TasteProfile.self, from: encodedStudioTaste)
+        precondition(decodedStudioTaste == studioTaste && decodedStudioTaste.minRating == 7.0 && decodedStudioTaste.excludedGenres == ["horror"])
+
+        let stCatHBO = ProviderCategory(id: "st-hbo", name: "EN - HBO Max 4K")
+        let stCatHorror = ProviderCategory(id: "st-horror", name: "EN - Horror Movies")
+        let stCatMuted = ProviderCategory(id: "st-muted", name: "EN - Action Muted")
+        let stGood = StreamItem(id: "st-good", name: "Tenet (2022) 4K", categoryID: "st-hbo", rating: 7.8)
+        let stLowRated = StreamItem(id: "st-low", name: "B-Movie Filler (2023)", categoryID: "st-hbo", rating: 4.9)
+        let stBlockedGenre = StreamItem(id: "st-hor", name: "Scary Night (2024)", categoryID: "st-horror", rating: 8.4)
+        let stMutedCat = StreamItem(id: "st-mut", name: "Muted Action (2024)", categoryID: "st-muted", rating: 8.6)
+        let stResult = RecommendationEngine.curate(
+            profile: studioTaste,
+            watchHistory: [],
+            favourites: [],
+            libraryItems: [.movies: [stGood, stLowRated, stBlockedGenre, stMutedCat]],
+            categories: [.movies: [stCatHBO, stCatHorror, stCatMuted]],
+            hiddenCategoryKeys: []
+        )
+        precondition(
+            stResult.pickedForYou.map(\.item.id) == ["st-good"],
+            "Taste Studio must enforce excludedGenres, excludedCategoryKeys, and minRating floor"
+        )
+        let discoveredStudios = RecommendationEngine.discoverProviderStudios(
+            categories: [.movies: [stCatHBO, stCatHorror]],
+            items: [.movies: [stGood, stLowRated, stBlockedGenre, StreamItem(id: "st-hbo-3", name: "Dune", categoryID: "st-hbo")]],
+            hiddenCategoryKeys: [],
+            preferredLanguages: ["en"],
+            kidsMode: false
+        )
+        precondition(discoveredStudios.first?.key == "Movies-st-hbo", "Must discover flagship provider studio buckets")
+
+        // Review fixes & enhancements verification:
+        // 1. Profile-scoped NewEpisodeRadarStore isolation (Kids vs Main)
+        let testDefaults = UserDefaults(suiteName: "com.sakromera.ozotv.tests.radar.\(UUID().uuidString)")!
+        NewEpisodeRadarStore.saveKnownCounts(["adult-show": 10], profilePrefix: "", defaults: testDefaults)
+        NewEpisodeRadarStore.saveKnownCounts(["kids-show": 4], profilePrefix: "kids.", defaults: testDefaults)
+        precondition(NewEpisodeRadarStore.loadKnownCounts(profilePrefix: "", defaults: testDefaults)["kids-show"] == nil)
+        precondition(NewEpisodeRadarStore.loadKnownCounts(profilePrefix: "kids.", defaults: testDefaults)["adult-show"] == nil)
+
+        // 2. Taste-aware SmartHubCatalog excludes blocked genres & low ratings
+        let hubTasteMatches = SmartHubCatalog.buildMatches(
+            items: [.movies: [stGood, stLowRated, stBlockedGenre]],
+            categories: [.movies: [stCatHBO, stCatHorror]],
+            hiddenCategoryKeys: [],
+            kidsMode: false,
+            tasteProfile: studioTaste
+        )
+        let cinema4kItems = hubTasteMatches.first(where: { $0.hub.id == "cinema-4k" })?.items.map(\.item.id) ?? []
+        precondition(cinema4kItems == ["st-good"], "SmartHubCatalog must filter out blocked genres and below-minRating items")
+
+        // 3. Cached IMDb likedDirectors/likedActors boost & reason
+        var dirTaste = TasteProfile()
+        dirTaste.likedDirectors = ["Christopher Nolan"]
+        let nolanCache: [String: MediaInfoDetails] = [
+            "Movies-st-good": MediaInfoDetails(title: "Tenet", plot: nil, cast: "John David Washington", director: "Christopher Nolan", genre: "Sci-Fi", releaseYear: "2020", rating: "7.8", imdbVotes: nil, rottenTomatoesScore: nil, duration: nil, artwork: nil, imdbID: nil, parentsGuide: nil, sources: ["IMDb"])
+        ]
+        let dirResult = RecommendationEngine.curate(
+            profile: dirTaste,
+            watchHistory: [],
+            favourites: [],
+            libraryItems: [.movies: [stGood]],
+            categories: [.movies: [stCatHBO]],
+            hiddenCategoryKeys: [],
+            mediaInfoCache: nolanCache
+        )
+        precondition(dirResult.pickedForYou.first?.reason == "Directed by Christopher Nolan", "Must surface cached likedDirector reason")
+
+        // 4. onboardingSeedCandidates preserves previously loved titles & relaxes strict rating floor
+        var strictDraft = studioTaste
+        strictDraft.lovedItemIDs = ["Movies-st-good"]
+        strictDraft.minRating = 9.9
+        let seedPicks = RecommendationEngine.onboardingSeedCandidates(
+            for: strictDraft,
+            libraryItems: [.movies: [stGood, stLowRated]],
+            categories: [.movies: [stCatHBO]],
+            hiddenCategoryKeys: [],
+            limit: 12
+        )
+        precondition(seedPicks.contains(where: { $0.id == "Movies-st-good" }), "Must keep previously loved titles visible and relax strict rating floor")
+
+        // 5. CompanionCommand.switchSource & AppSettings.showProfilePickerOnLaunch
+        let switchCmd = CompanionCommand(action: .switchSource, seconds: nil, payload: nil, senderName: "Sakr iPhone")
+        if case let .companionCommand(decSwitch)? = NearbySyncEnvelope.decode(from: NearbySyncEnvelope.encode(.companionCommand(switchCmd))!) {
+            precondition(decSwitch.action == .switchSource)
+        } else {
+            preconditionFailure("Expected switchSource companion command round-trip")
+        }
+        precondition(AppSettings.default.showProfilePickerOnLaunch == true)
+
+        // New Episode Radar
+        var knownCounts: [String: Int] = ["show1": 10]
+        var epAlerts: [NewEpisodeAlert] = []
+        let detected = NewEpisodeRadarStore.evaluate(seriesID: "show1", seriesName: "Andor", fetchedEpisodeCount: 12, knownCounts: &knownCounts, alerts: &epAlerts)
+        precondition(detected?.newCount == 2 && epAlerts.count == 1)
+
+        // Second-Screen Companion wire envelope round-trip
+        let cmd = CompanionCommand(action: .seekDelta, seconds: 15, payload: nil, senderName: "Sakr iPhone")
+        let encCmd = NearbySyncEnvelope.encode(.companionCommand(cmd))!
+        if case let .companionCommand(decCmd)? = NearbySyncEnvelope.decode(from: encCmd) {
+            precondition(decCmd.action == .seekDelta && decCmd.seconds == 15)
+        } else {
+            preconditionFailure("Expected companionCommand decode")
+        }
+        let status = CompanionNowPlayingState(deviceName: "Office Roof", title: "Dune Part Two", subtitle: "Movies", section: .movies, isPlaying: true, isMuted: false, positionSeconds: 120, durationSeconds: 9000, artworkURLString: nil, updatedAt: .now)
+        let encStatus = NearbySyncEnvelope.encode(.companionStatus(status))!
+        if case let .companionStatus(decStatus)? = NearbySyncEnvelope.decode(from: encStatus) {
+            precondition(decStatus.deviceName == "Office Roof" && decStatus.isPlaying)
+        } else {
+            preconditionFailure("Expected companionStatus decode")
+        }
+
+        // Arabic provider details must not overwrite English catalog titles or break IMDb/Parents Guide lookup
+        let arabicVODJSON = Data(#"{"info":{"name":"كثيب: الجزء الثاني","o_name":"Dune: Part Two","imdb_id":"tt15239678","releasedate":"2024-03-01","rating":"8.5"}}"#.utf8)
+        let decodedArabicVOD = MediaInfoParser.decodeVODInfo(from: arabicVODJSON, fallbackTitle: "EN - Dune: Part Two (2024) 4K", fallbackArtwork: nil)
+        precondition(decodedArabicVOD?.title == "Dune: Part Two", "Must prefer English o_name over Arabic info.name")
+        precondition(decodedArabicVOD?.imdbID == "tt15239678", "Must decode imdb_id from get_vod_info")
+
+        let arabicOnlyVODJSON = Data(#"{"info":{"name":"كثيب: الجزء الثاني","releasedate":"2024-03-01"}}"#.utf8)
+        let decodedNoOriginal = MediaInfoParser.decodeVODInfo(from: arabicOnlyVODJSON, fallbackTitle: "EN - Dune: Part Two (2024)", fallbackArtwork: nil)
+        precondition(decodedNoOriginal?.title == "Dune: Part Two", "Must keep English catalog title when provider info.name is Arabic")
+
+        let genuineArabicVOD = MediaInfoParser.decodeVODInfo(from: Data(#"{"info":{"name":"الفيل الأزرق"}}"#.utf8), fallbackTitle: "الفيل الأزرق (2014)", fallbackArtwork: nil)
+        precondition(genuineArabicVOD?.title == "الفيل الأزرق", "Genuine Arabic titles must remain in Arabic")
+
+        precondition(
+            MediaInfoParser.cleanTitleForLookup("EN - Dune: Part Two - كثيب الجزء الثاني (2024) 4K") == "Dune: Part Two",
+            "Bilingual IPTV titles must strip Arabic suffix for IMDb lookup"
+        )
+        let candidates = MediaInfoParser.lookupTitleCandidates(catalogTitle: "The Matrix (1999)", originalName: nil, providerName: "الماتريكس")
+        precondition(candidates.first == "The Matrix", "Latin lookup candidate must be queried before Arabic")
+
+        let imdbMultiJSON = Data(#"{"d":[{"id":"tt0087182","l":"Dune","y":1984},{"id":"tt1160419","l":"Dune","y":2021}]}"#.utf8)
+        let yearPicked = MediaInfoParser.decodeIMDbSuggestion(from: imdbMultiJSON, fallbackTitle: "Dune", preferredYear: "2021")
+        precondition(yearPicked?.imdbID == "tt1160419", "IMDb suggestion must prefer matching release year")
+
+        // OzOTV 3.0 Full Rogue Engine Checks:
+        // 1. Personal Match % & Ends-At Clock Engine
+        precondition(OzMatchAndClockEngine.parseRuntimeMinutes(from: "2h 22m") == 142)
+        precondition(OzMatchAndClockEngine.parseRuntimeMinutes(from: "118 min") == 118)
+        precondition(OzMatchAndClockEngine.parseRuntimeMinutes(from: "02:05:00") == 125)
+        precondition(OzMatchAndClockEngine.endsAtClockString(remainingSeconds: 3600, now: Date(timeIntervalSince1970: 1_700_000_000)) != nil)
+        precondition(OzMatchAndClockEngine.remainingMinutesLabel(durationSeconds: 7200, progress: 0.5, runtimeMinutes: nil) == "60m left")
+
+        var matchTaste = TasteProfile.default
+        matchTaste.genres = ["scifi"]
+        matchTaste.boostedCategoryKeys = ["Movies-c-scifi"]
+        let matchMovie = StreamItem(id: "m-dune", name: "Dune: Part Two (2024) 4K", categoryID: "c-scifi", rating: 8.6)
+        let matchPct = OzMatchAndClockEngine.matchPercentage(
+            for: matchMovie,
+            section: .movies,
+            categoryName: "Sci-Fi 4K",
+            mediaInfo: nil,
+            tasteProfile: matchTaste
+        )
+        precondition((90...99).contains(matchPct), "Expected high personal match % for boosted sci-fi 8.6 title, got \(matchPct)")
+
+        // 2. Top 10, Editorial Shelves & Storefront Filter Pills (always ending with All Folders)
+        let sfCats = [
+            ProviderCategory(id: "c-scifi", name: "Netflix Sci-Fi"),
+            ProviderCategory(id: "c-com", name: "Comedy Hits")
+        ]
+        let sfMovies = [
+            matchMovie,
+            StreamItem(id: "m-1", name: "Blade Runner 2049 (2024) UHD", categoryID: "c-scifi", rating: 8.1),
+            StreamItem(id: "m-2", name: "Arrival (2024) 4K", categoryID: "c-scifi", rating: 8.0),
+            StreamItem(id: "m-3", name: "Interstellar (2024) HDR", categoryID: "c-scifi", rating: 8.7),
+            StreamItem(id: "m-4", name: "Palm Springs (2024) 4K", categoryID: "c-com", rating: 7.9)
+        ]
+        let topTen = OzStorefrontEngine.buildTopTen(
+            sections: [.movies],
+            items: [.movies: sfMovies],
+            categories: [.movies: sfCats],
+            hiddenCategoryKeys: [],
+            kidsMode: false,
+            tasteProfile: matchTaste
+        )
+        precondition(topTen.count == 5 && topTen.first?.rank == 1)
+        let sfPills = OzStorefrontEngine.filterPills(for: .movies, categories: sfCats, items: sfMovies, hiddenCategoryKeys: [], kidsMode: false)
+        precondition(sfPills.first?.kind == .featured && sfPills.last?.kind == .allFolders, "Storefront pills must preserve All Folders at end")
+        let edShelves = OzStorefrontEngine.buildEditorialShelves(
+            sections: [.movies],
+            items: [.movies: sfMovies],
+            categories: [.movies: sfCats],
+            hiddenCategoryKeys: [],
+            kidsMode: false,
+            tasteProfile: matchTaste
+        )
+        precondition(!edShelves.isEmpty, "Expected editorial micro-collections for acclaimed/4K/2024 movies")
+
+        // 3. Live Broadcast Desk Engine & Concierge Vibe Filter
+        let liveCats = [ProviderCategory(id: "l-sp", name: "beIN Sports HD"), ProviderCategory(id: "l-nw", name: "World News")]
+        let liveChs = [
+            StreamItem(id: "ch-1", name: "beIN Sports 1 4K", streamID: "101", categoryID: "l-sp"),
+            StreamItem(id: "ch-2", name: "BBC World News HD", streamID: "102", categoryID: "l-nw")
+        ]
+        let deskPills = LiveBroadcastDeskEngine.buildPills(liveCategories: liveCats, favourites: [], customLists: [], hiddenCategoryKeys: [], kidsMode: false)
+        precondition(deskPills.first?.kind == .forYou && deskPills.last?.kind == .allFolders)
+        let sportsPill = deskPills.first(where: { $0.kind == .sports })!
+        let sportsChs = LiveBroadcastDeskEngine.channels(for: sportsPill, allLive: liveChs, liveCategories: liveCats, favourites: [], customLists: [], lastChannelID: "ch-2", hiddenCategoryKeys: [], kidsMode: false, tasteProfile: .default)
+        precondition(sportsChs.count == 1 && sportsChs.first?.id == "ch-1")
+
+        let comedyPick = PlaySomethingEngine.pick(
+            items: [.movies: sfMovies],
+            categories: [.movies: sfCats],
+            watchHistory: [],
+            favourites: [],
+            watchLater: [],
+            hiddenCategoryKeys: [],
+            tasteProfile: .default,
+            kidsMode: false,
+            vibe: .quickWatch
+        )
+        precondition(comedyPick?.primary.id == "m-4", "Concierge quickWatch vibe must pick comedy discovery")
+
+        // 4. Apple TV+ InSight Cast/Director Extraction, Cross-Catalog Related Lookup & Companion Track Actions
+        let duneInfo = MediaInfoDetails(
+            title: "Dune: Part Two",
+            plot: "Paul Atreides unites with Chani and the Fremen.",
+            cast: "Timothée Chalamet, Zendaya, Rebecca Ferguson",
+            director: "Denis Villeneuve",
+            genre: "Sci-Fi",
+            releaseYear: "2024",
+            rating: "8.6",
+            imdbVotes: nil,
+            rottenTomatoesScore: nil,
+            duration: "166 min",
+            artwork: nil,
+            imdbID: "tt15239678",
+            parentsGuide: ParentsGuideInfo(ageRating: "PG-13", recommendedAge: "13+", safetyScore: 7, watchFor: "Violence", safetySummary: nil, themesSummary: nil),
+            sources: ["IMDb"]
+        )
+        let people = InSightEngine.extractPeople(from: duneInfo)
+        precondition(people.first?.role == InSightPerson.Role.director && people.first?.name == "Denis Villeneuve" && people.count == 4)
+        let villeneuveCache: [String: MediaInfoDetails] = [
+            "Movies-m-1": MediaInfoDetails(title: "Blade Runner 2049", plot: nil, cast: "Ryan Gosling", director: "Denis Villeneuve", genre: "Sci-Fi", releaseYear: "2017", rating: "8.0", imdbVotes: nil, rottenTomatoesScore: nil, duration: nil, artwork: nil, imdbID: nil, parentsGuide: nil, sources: ["IMDb"])
+        ]
+        let related = InSightEngine.relatedTitles(for: "Denis Villeneuve", excludingItemID: "m-dune", items: [.movies: sfMovies], mediaInfoCache: villeneuveCache, hiddenCategoryKeys: [])
+        precondition(related.count == 1 && related.first?.item.id == "m-1")
+
+        let audioCmd = CompanionCommand(action: .cycleAudioTrack, seconds: nil, payload: nil, senderName: "Sakr iPhone")
+        if case let .companionCommand(decAudio)? = NearbySyncEnvelope.decode(from: NearbySyncEnvelope.encode(.companionCommand(audioCmd))!) {
+            precondition(decAudio.action == .cycleAudioTrack)
+        } else {
+            preconditionFailure("Expected cycleAudioTrack round-trip")
+        }
+        let insightStatus = CompanionNowPlayingState(
+            deviceName: "Living Room",
+            title: "Dune: Part Two",
+            subtitle: "Movies",
+            section: .movies,
+            isPlaying: false,
+            isMuted: false,
+            positionSeconds: 600,
+            durationSeconds: 9960,
+            artworkURLString: nil,
+            updatedAt: .now,
+            plot: duneInfo.plot,
+            cast: ["Timothée Chalamet", "Zendaya"],
+            director: "Denis Villeneuve",
+            rating: "8.6",
+            ageRating: "PG-13",
+            endsAtText: "10:48 PM",
+            sourceLabel: "4K"
+        )
+        if case let .companionStatus(decInsight)? = NearbySyncEnvelope.decode(from: NearbySyncEnvelope.encode(.companionStatus(insightStatus))!) {
+            precondition(decInsight.director == "Denis Villeneuve" && decInsight.ageRating == "PG-13" && decInsight.cast?.count == 2)
+        } else {
+            preconditionFailure("Expected InSight companionStatus round-trip")
+        }
+
+        print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later, downloads, M3U/XMLTV, catch-up, TV guide, custom lists, profiles, handoff, diagnostics & OzOTV 3.0 Full Rogue: all checks passed.")
     }
 
     private static func decode<T: Decodable>(_ json: String) throws -> T {

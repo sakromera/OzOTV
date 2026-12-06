@@ -105,15 +105,14 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
             ?? values.stringValue(forKey: .seriesID)
         id = streamID ?? fallbackID ?? name
         let episodeInfo = try? values.decodeIfPresent(EpisodeInfoArtwork.self, forKey: .info)
-        let image = [
+        artwork = [
             try? values.decodeIfPresent(String.self, forKey: .artwork),
             try? values.decodeIfPresent(String.self, forKey: .cover),
             episodeInfo?.movieImage,
             episodeInfo?.coverBig
         ]
-        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .first { !$0.isEmpty }
-        artwork = image.flatMap(URL.init(string:))
+        .compactMap { Self.parseArtworkURL($0, isBackdrop: false) }
+        .first
         backdrop = values.firstBackdropURL(forKey: .backdropPath)
         if let r = values.doubleValue(forKey: .rating), r > 0 {
             rating = r
@@ -166,6 +165,30 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         if !trimmed.isEmpty && trimmed != "Untitled" { return trimmed }
         if let number = episodeNumber ?? fallbackNumber { return "Episode \(number)" }
         return "Episode"
+    }
+
+    static func parseArtworkURL(_ raw: String?, isBackdrop: Bool = false) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.lowercased() != "n/a",
+              trimmed.lowercased() != "null",
+              trimmed != "0" else {
+            return nil
+        }
+        // Expand bare TMDB image hashes (e.g. "/xOMo8BRK7PfcJv9JCnx7s5hj0PX.jpg") sent by Xtream UI panels
+        if trimmed.range(of: #"^/[A-Za-z0-9]{20,40}\.(?:jpg|jpeg|png|webp)$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            let size = isBackdrop ? "w780" : "w500"
+            return URL(string: "https://image.tmdb.org/t/p/\(size)\(trimmed)")
+        }
+        let candidate = URL(string: trimmed)
+            ?? trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+        guard let url = candidate,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" || scheme == "file" else {
+            return nil
+        }
+        if scheme != "file", (url.host ?? "").isEmpty { return nil }
+        return TopShelfEntry.headBoardSafeImageURL(url) ?? url
     }
 }
 
@@ -296,14 +319,9 @@ private nonisolated extension KeyedDecodingContainer {
             return nil
         }
         for raw in candidates {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  let url = URL(string: trimmed),
-                  let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else {
-                continue
+            if let url = StreamItem.parseArtworkURL(raw, isBackdrop: true) {
+                return url
             }
-            return url
         }
         return nil
     }
@@ -339,6 +357,8 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
     let releaseDate: String?
     let rating: String?
     let episodeRunTime: String?
+    let originalName: String?
+    let imdbID: String?
 
     init(
         name: String? = nil,
@@ -350,7 +370,9 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
         genre: String? = nil,
         releaseDate: String? = nil,
         rating: String? = nil,
-        episodeRunTime: String? = nil
+        episodeRunTime: String? = nil,
+        originalName: String? = nil,
+        imdbID: String? = nil
     ) {
         self.name = name
         self.plot = plot
@@ -362,6 +384,8 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
         self.releaseDate = releaseDate
         self.rating = rating
         self.episodeRunTime = episodeRunTime
+        self.originalName = originalName
+        self.imdbID = imdbID
     }
 
     enum CodingKeys: String, CodingKey {
@@ -370,6 +394,9 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
         case releaseDate = "releaseDate"
         case releaseDateLower = "releasedate"
         case episodeRunTime = "episode_run_time"
+        case originalName = "o_name"
+        case originalNameAlt = "original_name"
+        case imdbID = "imdb_id"
     }
 
     init(from decoder: Decoder) throws {
@@ -389,6 +416,9 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
             ?? (try? c.decode(String.self, forKey: .releaseDateLower))
         rating = Self.decodeFlexibleString(c, forKey: .rating)
         episodeRunTime = Self.decodeFlexibleString(c, forKey: .episodeRunTime)
+        originalName = (try? c.decode(String.self, forKey: .originalName))
+            ?? (try? c.decode(String.self, forKey: .originalNameAlt))
+        imdbID = MediaInfoParser.validIMDbID(try? c.decode(String.self, forKey: .imdbID))
     }
 
     private static func decodeFlexibleString(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> String? {
@@ -414,6 +444,7 @@ nonisolated struct ParentsGuideInfo: Equatable, Sendable {
 
 nonisolated struct MediaInfoDetails: Equatable, Sendable {
     var title: String
+    var originalTitle: String? = nil
     var plot: String?
     var cast: String?
     var director: String?
@@ -433,12 +464,24 @@ nonisolated struct MediaInfoDetails: Equatable, Sendable {
         !(plot ?? "").isEmpty || !(cast ?? "").isEmpty || !(director ?? "").isEmpty || !(genre ?? "").isEmpty
     }
 
+    var creditedNames: [String] {
+        [cast, director].compactMap { $0 }.flatMap { field in
+            field.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+    }
+
     static func fromSeriesMetadata(_ meta: SeriesMetadata?, fallbackTitle: String, fallbackArtwork: URL?) -> MediaInfoDetails {
         let rawYear = meta?.releaseDate?.trimmingCharacters(in: .whitespacesAndNewlines)
         let year = rawYear.flatMap { $0.count >= 4 ? String($0.prefix(4)) : ($0.isEmpty ? nil : $0) }
         let runtime = meta?.episodeRunTime.flatMap { $0.isEmpty ? nil : "\($0) min" }
+        let resolvedTitle = MediaInfoParser.preferredDisplayTitle(
+            providerName: meta?.name,
+            originalName: meta?.originalName,
+            catalogTitle: fallbackTitle
+        )
         return MediaInfoDetails(
-            title: MediaInfoParser.nonEmpty(meta?.name) ?? fallbackTitle,
+            title: resolvedTitle,
+            originalTitle: MediaInfoParser.nonEmpty(meta?.originalName),
             plot: MediaInfoParser.nonEmpty(meta?.plot),
             cast: MediaInfoParser.nonEmpty(meta?.cast),
             director: MediaInfoParser.nonEmpty(meta?.director),
@@ -450,7 +493,7 @@ nonisolated struct MediaInfoDetails: Equatable, Sendable {
             duration: runtime,
             artwork: meta?.cover ?? fallbackArtwork,
             backdropURL: meta?.backdropURL,
-            imdbID: nil,
+            imdbID: MediaInfoParser.validIMDbID(meta?.imdbID),
             parentsGuide: nil,
             sources: meta != nil ? ["Provider"] : []
         )
@@ -464,6 +507,8 @@ nonisolated enum MediaInfoParser {
 
     private struct VODInfoFields: Decodable {
         let name: String?
+        let originalName: String?
+        let imdbID: String?
         let plot: String?
         let description: String?
         let cast: String?
@@ -479,6 +524,10 @@ nonisolated enum MediaInfoParser {
 
         enum CodingKeys: String, CodingKey {
             case name, plot, description, cast, actors, director, genre, rating, duration
+            case originalName = "o_name"
+            case originalNameAlt = "original_name"
+            case originalTitle = "original_title"
+            case imdbID = "imdb_id"
             case releaseDate = "releasedate"
             case releaseDateCamel = "releaseDate"
             case coverBig = "cover_big"
@@ -489,6 +538,10 @@ nonisolated enum MediaInfoParser {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             name = try? c.decode(String.self, forKey: .name)
+            originalName = (try? c.decode(String.self, forKey: .originalName))
+                ?? (try? c.decode(String.self, forKey: .originalNameAlt))
+                ?? (try? c.decode(String.self, forKey: .originalTitle))
+            imdbID = MediaInfoParser.validIMDbID(try? c.decode(String.self, forKey: .imdbID))
             plot = try? c.decode(String.self, forKey: .plot)
             description = try? c.decode(String.self, forKey: .description)
             cast = try? c.decode(String.self, forKey: .cast)
@@ -527,9 +580,13 @@ nonisolated enum MediaInfoParser {
     }
 
     private struct WikiSummary: Decodable {
+        struct Thumbnail: Decodable {
+            let source: String?
+        }
         let title: String?
         let extract: String?
         let description: String?
+        let thumbnail: Thumbnail?
     }
 
     struct ScreenwiseSearchHit: Equatable, Sendable {
@@ -606,6 +663,87 @@ nonisolated enum MediaInfoParser {
         return trimmed
     }
 
+    static func validIMDbID(_ value: String?) -> String? {
+        guard let raw = nonEmpty(value)?.lowercased(),
+              raw.hasPrefix("tt"),
+              raw.dropFirst(2).allSatisfy(\.isNumber),
+              raw.count >= 7 else {
+            return nil
+        }
+        return raw
+    }
+
+    static func containsArabic(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x0600...0x06FF).contains(scalar.value)
+                || (0x0750...0x077F).contains(scalar.value)
+                || (0x08A0...0x08FF).contains(scalar.value)
+                || (0xFB50...0xFDFF).contains(scalar.value)
+                || (0xFE70...0xFEFF).contains(scalar.value)
+        }
+    }
+
+    static func containsLatinLetters(_ text: String) -> Bool {
+        let count = text.unicodeScalars.reduce(into: 0) { acc, scalar in
+            if (0x0041...0x005A).contains(scalar.value) || (0x0061...0x007A).contains(scalar.value) {
+                acc += 1
+            }
+        }
+        return count >= 2
+    }
+
+    /// Prevents an Arabic TMDB-localized `get_vod_info`/`get_series_info` title from overwriting an English catalog title.
+    static func preferredDisplayTitle(
+        providerName: String?,
+        originalName: String?,
+        catalogTitle: String
+    ) -> String {
+        let cleanCatalog = TopShelfEntry.cleanDisplayTitle(catalogTitle)
+        let catalogIsEnglish = containsLatinLetters(cleanCatalog) && !containsArabic(cleanCatalog)
+        let orig = nonEmpty(originalName).map { TopShelfEntry.cleanDisplayTitle($0) }
+        let prov = nonEmpty(providerName).map { TopShelfEntry.cleanDisplayTitle($0) }
+
+        if catalogIsEnglish {
+            if let orig, containsLatinLetters(orig), !containsArabic(orig) {
+                return orig
+            }
+            if let prov, containsArabic(prov) {
+                return cleanCatalog.isEmpty ? catalogTitle : cleanCatalog
+            }
+            if let prov, containsLatinLetters(prov) {
+                return prov
+            }
+            return cleanCatalog.isEmpty ? catalogTitle : cleanCatalog
+        }
+
+        return prov ?? orig ?? (cleanCatalog.isEmpty ? catalogTitle : cleanCatalog)
+    }
+
+    /// Ordered, deduplicated lookup candidates prioritizing English/Latin titles so IMDb & Parents Guide stay accurate.
+    static func lookupTitleCandidates(
+        catalogTitle: String,
+        originalName: String?,
+        providerName: String?
+    ) -> [String] {
+        let rawCandidates = [originalName, catalogTitle, providerName].compactMap(nonEmpty)
+        var latinFirst: [String] = []
+        var others: [String] = []
+        var seen: Set<String> = []
+
+        for raw in rawCandidates {
+            let cleaned = cleanTitleForLookup(raw)
+            guard !cleaned.isEmpty else { continue }
+            let key = cleaned.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            if containsLatinLetters(cleaned) && !containsArabic(cleaned) {
+                latinFirst.append(cleaned)
+            } else {
+                others.append(cleaned)
+            }
+        }
+        return latinFirst + others
+    }
+
     static func cleanRating(_ value: String?) -> String? {
         guard let raw = nonEmpty(value), raw != "0", raw != "0.0", raw != "N/A" else { return nil }
         return raw
@@ -613,18 +751,34 @@ nonisolated enum MediaInfoParser {
 
     static func cleanTitleForLookup(_ rawTitle: String) -> String {
         var cleaned = rawTitle
+        // Country/provider prefix must stay case-sensitive so Title Case words like "Dune: Part Two" or "Thor: Ragnarok" aren't stripped.
+        cleaned = cleaned.replacingOccurrences(
+            of: #"^\s*(?:[A-Z0-9]{2,4}\s*[\|\-–—:]\s*|\|[A-Z0-9\s-]{1,10}\|\s*)"#,
+            with: " ",
+            options: .regularExpression
+        )
         let patterns = [
-            #"^\s*(?:[A-Z]{2,4}\s*[-|:]\s*|\|[A-Z0-9\s-]{1,10}\|\s*)"#,
             #"\bS\d{1,2}\s*E\d{1,3}\b.*$"#,
             #"[\(\[\{]\s*(?:19|20)\d{2}\s*[\)\]\}]"#,
-            #"\b(?:4K|UHD|FHD|HD|1080p|720p|2160p|HDR10?|HEVC|x264|x265|WEB-DL|BluRay|WEBRip|MULTI|AR|EN|SUB)\b"#
+            #"\b(?:4K|UHD|FHD|HD|1080p|720p|2160p|HDR10?|HEVC|x264|x265|WEB-DL|BluRay|WEBRip|MULTI|AR|EN|SUB|DUB|VIP|NF|AMZN|DSNP|ATVP)\b"#
         ]
         for pattern in patterns {
             cleaned = cleaned.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
         }
+        // If a bilingual IPTV title combines English + Arabic (e.g. "Dune: Part Two - كثيب الجزء الثاني"),
+        // strip the Arabic segment so IMDb / Parents Guide lookup hits the exact English title.
+        if containsLatinLetters(cleaned) && containsArabic(cleaned) {
+            cleaned = cleaned.replacingOccurrences(
+                of: #"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+"#,
+                with: " ",
+                options: .regularExpression
+            )
+        }
         cleaned = cleaned
             .replacingOccurrences(of: ".", with: " ")
             .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: #"[\|\-–—:]+\s*$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"^\s*[\|\-–—:]+"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? rawTitle.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
@@ -651,8 +805,14 @@ nonisolated enum MediaInfoParser {
         let artworkURL = [info.coverBig, info.movieImage]
             .compactMap(validHTTPURL)
             .first ?? fallbackArtwork
+        let resolvedTitle = preferredDisplayTitle(
+            providerName: info.name,
+            originalName: info.originalName,
+            catalogTitle: fallbackTitle
+        )
         return MediaInfoDetails(
-            title: nonEmpty(info.name) ?? fallbackTitle,
+            title: resolvedTitle,
+            originalTitle: nonEmpty(info.originalName),
             plot: nonEmpty(info.plot) ?? nonEmpty(info.description),
             cast: nonEmpty(info.cast) ?? nonEmpty(info.actors),
             director: nonEmpty(info.director),
@@ -664,23 +824,36 @@ nonisolated enum MediaInfoParser {
             duration: nonEmpty(info.duration),
             artwork: artworkURL,
             backdropURL: info.backdropURL,
-            imdbID: nil,
+            imdbID: info.imdbID,
             parentsGuide: nil,
             sources: ["Provider"]
         )
     }
 
-    static func decodeIMDbSuggestion(from data: Data, fallbackTitle: String) -> MediaInfoDetails? {
+    static func decodeIMDbSuggestion(
+        from data: Data,
+        fallbackTitle: String,
+        preferredYear: String? = nil
+    ) -> MediaInfoDetails? {
         guard let response = try? JSONDecoder().decode(IMDbResponse.self, from: data),
               let entries = response.d else {
             return nil
         }
-        guard let best = entries.first(where: { ($0.id ?? "").hasPrefix("tt") }) ?? entries.first,
+        let ttEntries = entries.filter { ($0.id ?? "").hasPrefix("tt") }
+        let expectedYear = preferredYear.flatMap { Int($0.prefix(4)) }
+        let yearMatch: IMDbResponse.Entry? = expectedYear.flatMap { yr in
+            ttEntries.first { entry in
+                guard let y = entry.y else { return false }
+                return abs(y - yr) <= 1
+            }
+        }
+        guard let best = yearMatch ?? ttEntries.first ?? entries.first,
               let title = nonEmpty(best.l) else {
             return nil
         }
         return MediaInfoDetails(
             title: title,
+            originalTitle: title,
             plot: nil,
             cast: nonEmpty(best.s),
             director: nil,
@@ -771,7 +944,7 @@ nonisolated enum MediaInfoParser {
             imdbVotes: nil,
             rottenTomatoesScore: nil,
             duration: nil,
-            artwork: nil,
+            artwork: nonEmpty(summary.thumbnail?.source).flatMap { StreamItem.parseArtworkURL($0) },
             imdbID: nil,
             parentsGuide: nil,
             sources: ["Wikipedia"]
@@ -798,8 +971,19 @@ nonisolated enum MediaInfoParser {
                 )
             }
         }()
+        let bestArtwork: URL? = {
+            if let p = primary.artwork, p.scheme?.lowercased() == "https" { return p }
+            if let f = fallback.artwork, f.scheme?.lowercased() == "https" { return f }
+            return primary.artwork ?? fallback.artwork
+        }()
+        let bestBackdrop: URL? = {
+            if let p = primary.backdropURL, p.scheme?.lowercased() == "https" { return p }
+            if let f = fallback.backdropURL, f.scheme?.lowercased() == "https" { return f }
+            return primary.backdropURL ?? fallback.backdropURL
+        }()
         return MediaInfoDetails(
             title: nonEmpty(primary.title) ?? fallback.title,
+            originalTitle: nonEmpty(primary.originalTitle) ?? fallback.originalTitle,
             plot: nonEmpty(primary.plot) ?? fallback.plot,
             cast: nonEmpty(primary.cast) ?? fallback.cast,
             director: nonEmpty(primary.director) ?? fallback.director,
@@ -809,8 +993,8 @@ nonisolated enum MediaInfoParser {
             imdbVotes: primary.imdbVotes ?? fallback.imdbVotes,
             rottenTomatoesScore: primary.rottenTomatoesScore ?? fallback.rottenTomatoesScore,
             duration: nonEmpty(primary.duration) ?? fallback.duration,
-            artwork: primary.artwork ?? fallback.artwork,
-            backdropURL: primary.backdropURL ?? fallback.backdropURL,
+            artwork: bestArtwork,
+            backdropURL: bestBackdrop,
             imdbID: nonEmpty(primary.imdbID) ?? fallback.imdbID,
             parentsGuide: mergedGuide,
             sources: combinedSources
@@ -855,7 +1039,9 @@ nonisolated enum LibrarySearchScope: Sendable {
 
     func results(
         matching searchText: String,
-        items: [LibrarySection: [StreamItem]]
+        items: [LibrarySection: [StreamItem]],
+        hiddenCategoryKeys: Set<String> = [],
+        mediaInfoCache: [String: MediaInfoDetails] = [:]
     ) -> [LibrarySearchResult] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return [] }
@@ -867,7 +1053,16 @@ nonisolated enum LibrarySearchScope: Sendable {
 
         return sections.flatMap { section in
             (items[section] ?? [])
-                .filter { $0.name.localizedStandardContains(query) }
+                .filter { item in
+                    if !hiddenCategoryKeys.isEmpty, let categoryID = item.categoryID,
+                       HiddenCategories.contains(hiddenCategoryKeys, section: section, categoryID: categoryID) {
+                        return false
+                    }
+                    if item.name.localizedStandardContains(query) { return true }
+                    guard !mediaInfoCache.isEmpty else { return false }
+                    return mediaInfoCache["\(section.id)-\(item.id)"]?.creditedNames
+                        .contains(where: { $0.localizedStandardContains(query) }) == true
+                }
                 .map { LibrarySearchResult(section: section, item: $0) }
         }
     }
@@ -1184,6 +1379,10 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
         case play
         case openSeries
         case openMovie
+        case playSomething
+        case openTVGuide
+        case openSearch
+        case openHub
     }
 
     let action: Action
@@ -1192,8 +1391,24 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
     var episode: StreamItem?
     var seasonNumber: String?
     var resumeSeconds: Double = 0
+    var hubID: String? = nil
+
+    static func makeQuickURL(action: Action, hubID: String? = nil) -> URL? {
+        var components = URLComponents()
+        components.scheme = "ozotv"
+        components.host = "open"
+        var items = [URLQueryItem(name: "quick", value: action.rawValue)]
+        if let hubID, !hubID.isEmpty {
+            items.append(URLQueryItem(name: "hub", value: hubID))
+        }
+        components.queryItems = items
+        return components.url
+    }
 
     func makeURL() -> URL? {
+        if action == .playSomething || action == .openTVGuide || action == .openSearch || action == .openHub {
+            return Self.makeQuickURL(action: action, hubID: hubID)
+        }
         // Strip non-playback metadata so deep-link URLs and Keychain Top Shelf snapshots stay compact
         func slim(_ src: StreamItem) -> StreamItem {
             StreamItem(
@@ -1213,7 +1428,8 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
             item: slim(item),
             episode: episode.map(slim),
             seasonNumber: seasonNumber,
-            resumeSeconds: resumeSeconds
+            resumeSeconds: resumeSeconds,
+            hubID: hubID
         )
         guard let data = try? JSONEncoder().encode(compact) else { return nil }
         let base64 = data.base64EncodedString()
@@ -1229,8 +1445,20 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
 
     static func decode(from url: URL) -> TopShelfPlayPayload? {
         guard url.scheme?.lowercased() == "ozotv",
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              var encoded = components.queryItems?.first(where: { $0.name == "payload" })?.value,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        if let quickRaw = components.queryItems?.first(where: { $0.name == "quick" })?.value,
+           let quickAction = Action(rawValue: quickRaw) {
+            let hub = components.queryItems?.first(where: { $0.name == "hub" })?.value
+            return TopShelfPlayPayload(
+                action: quickAction,
+                section: .movies,
+                item: StreamItem(id: "quick-\(quickRaw)", name: quickRaw),
+                hubID: hub
+            )
+        }
+        guard var encoded = components.queryItems?.first(where: { $0.name == "payload" })?.value,
               !encoded.isEmpty else {
             return nil
         }
@@ -1268,7 +1496,52 @@ nonisolated struct TopShelfEntry: Identifiable, Codable, Hashable, Sendable {
     var qualityTags: [String]? = nil
     var isLive: Bool? = nil
     var playbackProgress: Double? = nil
-    var group: String? = nil // "continue", "favourites", "featured"
+    var group: String? = nil // "continue", "picked", "live", "watchLater", "favourites", "featured"
+
+    private static let trustedArtworkCDNHosts = [
+        "tmdb.org", "media-amazon.com", "imdb.com", "imgur.com",
+        "wikimedia.org", "wikipedia.org", "tvmaze.com", "mzstatic.com", "githubusercontent.com"
+    ]
+
+    static func isTrustedArtworkCDN(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return false }
+        return trustedArtworkCDNHosts.contains(where: { host.contains($0) })
+    }
+
+    /// HeadBoard enforces ATS (HTTPS) with valid certs; upgrades trusted CDNs, resizes multi-MB IMDb originals, and rejects custom-port IPTV hosts.
+    static func headBoardSafeImageURL(_ url: URL?) -> URL? {
+        guard let url, let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        // Custom IPTV panel ports (:8080, :8443, :25461) almost always serve cleartext or self-signed certs rejected by HeadBoard
+        if let port = url.port, port != 443 && port != 80 {
+            return nil
+        }
+        var resolved: URL?
+        if scheme == "https" {
+            resolved = url
+        } else if scheme == "http", isTrustedArtworkCDN(url) {
+            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            comps?.scheme = "https"
+            comps?.port = nil
+            resolved = comps?.url
+        }
+        guard let candidate = resolved else { return nil }
+        let abs = candidate.absoluteString
+
+        // Resize 12-megapixel (2764x4096, 2+ MB) raw IMDb posters down to crisp 780px (~120 KB) so HeadBoard never drops them
+        if host.contains("media-amazon.com"), abs.hasSuffix("@._V1_.jpg") {
+            let resized = String(abs.dropLast("@._V1_.jpg".count)) + "@._V1_UX780_.jpg"
+            return URL(string: resized) ?? candidate
+        }
+        // Strip analytics query strings from Wikimedia image URLs so HeadBoard sees a clean image path
+        if host.contains("wikimedia.org"), candidate.query != nil {
+            var comps = URLComponents(url: candidate, resolvingAgainstBaseURL: false)
+            comps?.query = nil
+            return comps?.url ?? candidate
+        }
+        return candidate
+    }
 
     static func previewVideoURL(for playbackURL: URL?, section: LibrarySection) -> URL? {
         guard let playbackURL else { return nil }
@@ -1343,13 +1616,13 @@ nonisolated struct TopShelfEntry: Identifiable, Codable, Hashable, Sendable {
     }
 
     mutating func applyMediaInfo(_ info: MediaInfoDetails) {
-        if let backdrop = info.backdropURL,
-           (backdropURL == nil || backdrop.scheme?.lowercased() == "https") {
+        if let backdrop = Self.headBoardSafeImageURL(info.backdropURL),
+           (Self.headBoardSafeImageURL(backdropURL) == nil || (!Self.isTrustedArtworkCDN(backdropURL) && Self.isTrustedArtworkCDN(backdrop))) {
             backdropURL = backdrop
         }
-        // Upgrade nil or cleartext http:// provider artwork to HTTPS (HeadBoard ATS requires HTTPS)
-        if let art = info.artwork,
-           (artworkURL == nil || (artworkURL?.scheme?.lowercased() != "https" && art.scheme?.lowercased() == "https")) {
+        // Upgrade nil, cleartext http://, custom-port, or untrusted provider artwork to verified HTTPS CDN art
+        if let art = Self.headBoardSafeImageURL(info.artwork),
+           (Self.headBoardSafeImageURL(artworkURL) == nil || (!Self.isTrustedArtworkCDN(artworkURL) && Self.isTrustedArtworkCDN(art))) {
             artworkURL = art
         }
         if let plot = MediaInfoParser.nonEmpty(info.plot) {
@@ -1398,6 +1671,12 @@ nonisolated struct TopShelfCuratedResult: Sendable {
     let backupMovies: [(entry: TopShelfEntry, item: StreamItem)]
 }
 
+nonisolated struct TopShelfNewEpisodeHint: Sendable {
+    let seriesID: String
+    let seriesName: String
+    let newCount: Int
+}
+
 nonisolated enum TopShelfCurator {
     static func curate(
         lastPlayed: TopShelfEntry?,
@@ -1408,11 +1687,12 @@ nonisolated enum TopShelfCurator {
         categories: [LibrarySection: [ProviderCategory]],
         hiddenCategoryKeys: Set<String>,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?,
-        maxItems: Int = 8,
+        maxItems: Int = 18,
         language: AppLanguage = .english,
         topShelfContent: String = "featured",
         restrictToFamilySafe: Bool = false,
         tasteProfile: TasteProfile = .default,
+        newEpisodeHints: [TopShelfNewEpisodeHint] = [],
         now: Date = .now
     ) -> TopShelfCuratedResult {
         var entries: [TopShelfEntry] = []
@@ -1481,7 +1761,9 @@ nonisolated enum TopShelfCurator {
         if var last = lastPlayed {
             seenIDs.insert(last.id)
             _ = reserveTitle(last.title)
-            last.group = "continue"
+            let inferredLive = (last.isLive == true) || last.id.hasPrefix("\(LibrarySection.live.id)-")
+            last.isLive = inferredLive
+            last.group = inferredLive ? "live" : "continue"
             if let (sec, item) = lookupItem(entryID: last.id) {
                 if let catID = item.categoryID {
                     preferredCategoryKeys.insert("\(sec.id)-\(catID)")
@@ -1490,7 +1772,8 @@ nonisolated enum TopShelfCurator {
                 if last.backdropURL == nil { last.backdropURL = item.backdrop }
                 if last.categoryName == nil { last.categoryName = categoryName(for: item, in: sec) }
                 if last.ratingText == nil { last.ratingText = TopShelfEntry.formatRating(item.rating) }
-                if last.isLive == nil { last.isLive = (sec == .live) }
+                last.isLive = (sec == .live)
+                last.group = (sec == .live) ? "live" : "continue"
                 if last.qualityTags == nil {
                     let tags = TopShelfEntry.inferQualityTags(from: item.name)
                     if !tags.isEmpty { last.qualityTags = tags }
@@ -1503,6 +1786,15 @@ nonisolated enum TopShelfCurator {
                     last.contextTitle = liveNowLabel
                 }
                 targets.append(TopShelfEnrichmentTarget(entryID: last.id, section: sec, item: item))
+            } else {
+                // Ensure cold-start lastPlayed (before catalog finishes loading) is still queued for HTTPS artwork rescue
+                let fallbackSec: LibrarySection = inferredLive ? .live : (last.id.hasPrefix("\(LibrarySection.series.id)-") ? .series : .movies)
+                let rawID = String(last.id.dropFirst("\(fallbackSec.id)-".count))
+                targets.append(TopShelfEnrichmentTarget(
+                    entryID: last.id,
+                    section: fallbackSec,
+                    item: StreamItem(id: rawID, name: last.title, streamID: rawID, artwork: last.artworkURL, backdrop: last.backdropURL)
+                ))
             }
             entries.append(last)
         }
@@ -1510,7 +1802,7 @@ nonisolated enum TopShelfCurator {
         let personalOnly = topShelfContent == "personal"
         let continueLimit = min(4, maxItems)
 
-        // 1. Continue Watching
+        // 1. Up Next — Continue Watching + New Episode Radar alerts
         for entry in continueWatching where entries.count < continueLimit {
             guard seenIDs.insert(entry.id).inserted else { continue }
             _ = reserveTitle(entry.item.name)
@@ -1561,8 +1853,81 @@ nonisolated enum TopShelfCurator {
             targets.append(TopShelfEnrichmentTarget(entryID: entry.id, section: entry.section, item: entry.item))
         }
 
-        // 1b. Watch Later
-        let watchLaterLimit = min(4, maxItems)
+        // 1a. New Episode Radar alerts promoted into Up Next
+        let newEpBadge = L10n.t("NEW EPISODE", language: language)
+        for hint in newEpisodeHints where entries.count < maxItems {
+            let entryID = "\(LibrarySection.series.id)-\(hint.seriesID)"
+            guard let seriesItem = (libraryItems[.series] ?? []).first(where: { $0.id == hint.seriesID }) else { continue }
+            guard seenIDs.insert(entryID).inserted else { continue }
+            _ = reserveTitle(seriesItem.name)
+            let payload = TopShelfPlayPayload(action: .openSeries, section: .series, item: seriesItem)
+            guard let primaryURL = payload.makeURL() else { continue }
+            let catName = categoryName(for: seriesItem, in: .series)
+            entries.append(
+                TopShelfEntry(
+                    id: entryID,
+                    title: TopShelfEntry.cleanDisplayTitle(seriesItem.name),
+                    contextTitle: "\(newEpBadge) · +\(hint.newCount)",
+                    summary: "+\(hint.newCount) \(L10n.t("New Episodes", language: language))",
+                    artworkURL: seriesItem.artwork,
+                    backdropURL: seriesItem.backdrop,
+                    previewVideoURL: nil,
+                    playURL: primaryURL,
+                    displayURL: primaryURL,
+                    snapshotJPEG: nil,
+                    genre: catName,
+                    releaseYear: TopShelfEntry.inferReleaseYear(from: seriesItem.name),
+                    ratingText: TopShelfEntry.formatRating(seriesItem.rating),
+                    categoryName: catName,
+                    statusText: "+\(hint.newCount) \(L10n.t("NEW", language: language))",
+                    qualityTags: nil,
+                    isLive: false,
+                    playbackProgress: nil,
+                    group: "continue"
+                )
+            )
+            targets.append(TopShelfEnrichmentTarget(entryID: entryID, section: .series, item: seriesItem))
+        }
+
+        // 1b. Live Now — Favourite Live TV channels (always shown in live group with EPG enrichment)
+        let liveFavs = favourites.filter { $0.section == .live }
+        var addedLive = 0
+        let liveLimit = 4
+        for fav in liveFavs where entries.count < maxItems && addedLive < liveLimit {
+            guard seenIDs.insert(fav.id).inserted else { continue }
+            _ = reserveTitle(fav.item.name)
+            let payload = TopShelfPlayPayload(action: .play, section: .live, item: fav.item)
+            guard let primaryURL = payload.makeURL() else { continue }
+            let catName = categoryName(for: fav.item, in: .live)
+            let tags = TopShelfEntry.inferQualityTags(from: fav.item.name)
+            entries.append(
+                TopShelfEntry(
+                    id: fav.id,
+                    title: TopShelfEntry.cleanDisplayTitle(fav.item.name),
+                    contextTitle: "\(liveNowLabel) · \(yourListLabel)",
+                    summary: catName ?? L10n.t("Live TV", language: language),
+                    artworkURL: fav.item.artwork,
+                    backdropURL: fav.item.backdrop,
+                    previewVideoURL: nil,
+                    playURL: primaryURL,
+                    displayURL: nil,
+                    snapshotJPEG: nil,
+                    genre: catName,
+                    releaseYear: nil,
+                    ratingText: nil,
+                    categoryName: catName,
+                    statusText: liveNowLabel,
+                    qualityTags: tags.isEmpty ? nil : tags,
+                    isLive: true,
+                    group: "live"
+                )
+            )
+            targets.append(TopShelfEnrichmentTarget(entryID: fav.id, section: .live, item: fav.item))
+            addedLive += 1
+        }
+
+        // 1c. Watch Later
+        let watchLaterLimit = personalOnly ? min(6, maxItems) : min(3, maxItems)
         var addedWatchLater = 0
         for saved in watchLater where entries.count < maxItems && addedWatchLater < watchLaterLimit {
             guard seenIDs.insert(saved.id).inserted else { continue }
@@ -1599,10 +1964,10 @@ nonisolated enum TopShelfCurator {
             addedWatchLater += 1
         }
 
-        // 2. Favourites
-        let favouriteLimit = min(4, maxItems)
+        // 2. Non-Live Favourites
+        let favouriteLimit = personalOnly ? min(6, maxItems) : min(3, maxItems)
         var addedFavourites = 0
-        for fav in favourites where entries.count < maxItems && addedFavourites < favouriteLimit {
+        for fav in favourites where fav.section != .live && entries.count < maxItems && addedFavourites < favouriteLimit {
             guard seenIDs.insert(fav.id).inserted else { continue }
             _ = reserveTitle(fav.item.name)
             let action: TopShelfPlayPayload.Action = fav.section == .series ? .openSeries : .play
@@ -1621,8 +1986,8 @@ nonisolated enum TopShelfCurator {
                 TopShelfEntry(
                     id: fav.id,
                     title: TopShelfEntry.cleanDisplayTitle(fav.item.name),
-                    contextTitle: fav.section == .live ? "\(yourListLabel) · \(liveNowLabel)" : "\(yourListLabel) · \(sectionLabel)",
-                    summary: fav.section == .live ? L10n.t("Live TV", language: language) : (catName ?? L10n.t(fav.section.rawValue, language: language)),
+                    contextTitle: "\(yourListLabel) · \(sectionLabel)",
+                    summary: catName ?? L10n.t(fav.section.rawValue, language: language),
                     artworkURL: fav.item.artwork,
                     backdropURL: fav.item.backdrop,
                     previewVideoURL: TopShelfEntry.previewVideoURL(for: streamURL, section: fav.section),
@@ -1633,9 +1998,9 @@ nonisolated enum TopShelfCurator {
                     releaseYear: TopShelfEntry.inferReleaseYear(from: fav.item.name),
                     ratingText: TopShelfEntry.formatRating(fav.item.rating),
                     categoryName: catName,
-                    statusText: fav.section == .live ? liveNowLabel : nil,
+                    statusText: nil,
                     qualityTags: tags.isEmpty ? nil : tags,
-                    isLive: fav.section == .live,
+                    isLive: false,
                     group: "favourites"
                 )
             )
@@ -1643,9 +2008,9 @@ nonisolated enum TopShelfCurator {
             addedFavourites += 1
         }
 
-        // Only show generic/featured fallback when the user has zero Continue Watching, Watch Later, or Favourites.
-        // Once any personal items exist, keep Top Shelf 100% focused on the user's own lists (no unrelated Featured row).
-        guard !personalOnly, entries.isEmpty, entries.count < maxItems else {
+        // In "personal" mode stop here (History, Watch Later, Favourites & Live Favourites only).
+        // In Adaptive mode ("featured"), always add Picked for You taste discoveries (up to 6 fresh titles) + backup HTTPS movies!
+        guard !personalOnly, entries.count < maxItems else {
             return TopShelfCuratedResult(entries: entries, targets: targets, backupMovies: [])
         }
 
@@ -1787,15 +2152,16 @@ nonisolated enum TopShelfCurator {
                 categoryName: catName,
                 qualityTags: tags.isEmpty ? nil : tags,
                 isLive: false,
-                group: "featured"
+                group: "picked"
             )
         }
 
-        // When user has explicit taste preferences, favourites, watch later, or history, ONLY use high-confidence
-        // RecommendationEngine picks (never fall back to random unrelated catalog items when personal entries exist).
+        // 3. Taste-Matched "Picked for You" discoveries (up to 6 fresh titles, never duplicating Favourites/Watch Later/History)
+        let pickedBudget = min(6, maxItems - entries.count)
+        var pickedAdded = 0
         let hasPersonalSignals = tasteProfile.hasAnyPreferences || !favourites.isEmpty || !watchLater.isEmpty || !continueWatching.isEmpty
         var backupMovies: [(entry: TopShelfEntry, item: StreamItem)] = []
-        if hasPersonalSignals {
+        if hasPersonalSignals && pickedBudget > 0 {
             let curatedRecs = RecommendationEngine.curate(
                 profile: tasteProfile,
                 watchHistory: continueWatching,
@@ -1805,23 +2171,23 @@ nonisolated enum TopShelfCurator {
                 categories: categories,
                 hiddenCategoryKeys: hiddenCategoryKeys,
                 restrictToFamilySafe: restrictToFamilySafe,
-                pickedLimit: max(20, maxItems * 3),
-                becauseLimit: 0,
+                pickedLimit: 24,
+                becauseLimit: 8,
                 sportsLimit: 0,
                 now: now
             )
-            // Require strong relevance score so weak/unrelated titles never pollute Top Shelf Featured
-            let relevantRecs = curatedRecs.pickedForYou.filter { $0.score >= 40 }
-            let httpsRecs = relevantRecs.filter { isHTTPS($0.item.backdrop) || isHTTPS($0.item.artwork) }
-            let recList = httpsRecs.isEmpty ? relevantRecs : httpsRecs
+            let relevantRecs = (curatedRecs.pickedForYou + curatedRecs.becauseYouWatched).filter { $0.score >= 30 }
+            let httpsRecs = relevantRecs.filter { TopShelfEntry.headBoardSafeImageURL($0.item.backdrop) != nil || TopShelfEntry.headBoardSafeImageURL($0.item.artwork) != nil }
+            let recList = httpsRecs.isEmpty ? relevantRecs : (httpsRecs + relevantRecs.filter { TopShelfEntry.headBoardSafeImageURL($0.item.backdrop) == nil && TopShelfEntry.headBoardSafeImageURL($0.item.artwork) == nil })
             for rec in recList {
                 let entryID = "\(rec.section.id)-\(rec.item.id)"
-                if entries.count < maxItems {
+                if pickedAdded < pickedBudget && entries.count < maxItems {
                     guard seenIDs.insert(entryID).inserted, reserveTitle(rec.item.name) else { continue }
                     guard let entry = makeFeaturedEntry(for: rec.item, in: rec.section, reason: rec.reason) else { continue }
                     entries.append(entry)
                     targets.append(TopShelfEnrichmentTarget(entryID: entryID, section: rec.section, item: rec.item))
-                } else if rec.section == .movies && backupMovies.count < 4 {
+                    pickedAdded += 1
+                } else if rec.section == .movies && backupMovies.count < 6 {
                     guard seenIDs.insert(entryID).inserted, reserveTitle(rec.item.name) else { continue }
                     guard let entry = makeFeaturedEntry(for: rec.item, in: .movies, reason: rec.reason) else { continue }
                     backupMovies.append((entry, rec.item))
@@ -1829,13 +2195,12 @@ nonisolated enum TopShelfCurator {
             }
         }
 
-        // Cold-start fallback ONLY when user has no personal entries/preferences yet (avoids random filler on Top Shelf)
-        let allowGenericFallback = !hasPersonalSignals || entries.isEmpty
-        var movieQueue = (allowGenericFallback && (entries.count < maxItems || backupMovies.count < 4)) ? rankedFeatured(in: .movies)[...] : [][...]
-        var seriesQueue = (allowGenericFallback && entries.count < maxItems) ? rankedFeatured(in: .series)[...] : [][...]
+        // Cold-start / fill fallback when user has few or no taste matches yet (HTTPS-art candidates only)
+        var movieQueue = (pickedAdded < pickedBudget || backupMovies.count < 6) ? rankedFeatured(in: .movies)[...] : [][...]
+        var seriesQueue = (pickedAdded < pickedBudget) ? rankedFeatured(in: .series)[...] : [][...]
         var pickMovieNext = true
 
-        while entries.count < maxItems && (!movieQueue.isEmpty || !seriesQueue.isEmpty) {
+        while pickedAdded < pickedBudget && entries.count < maxItems && (!movieQueue.isEmpty || !seriesQueue.isEmpty) {
             let section: LibrarySection
             let candidate: StreamItem
             if pickMovieNext, let m = movieQueue.popFirst() {
@@ -1857,10 +2222,11 @@ nonisolated enum TopShelfCurator {
             guard let featuredEntry = makeFeaturedEntry(for: candidate, in: section) else { continue }
             entries.append(featuredEntry)
             targets.append(TopShelfEnrichmentTarget(entryID: entryID, section: section, item: candidate))
+            pickedAdded += 1
         }
 
-        // Up to 4 backup movie candidates so background enrichment can promote movies that have true 16:9 HTTPS backdrops
-        while backupMovies.count < 4, let m = movieQueue.popFirst() {
+        // Up to 6 backup movie candidates so background enrichment can swap in verified HTTPS artwork/backdrops
+        while backupMovies.count < 6, let m = movieQueue.popFirst() {
             let entryID = "\(LibrarySection.movies.id)-\(m.id)"
             guard seenIDs.insert(entryID).inserted, reserveTitle(m.name),
                   let entry = makeFeaturedEntry(for: m, in: .movies) else { continue }
@@ -1940,6 +2306,7 @@ nonisolated struct TopShelfSnapshot: Codable, Hashable, Sendable {
     var updatedAt: Date
     var style: String? = nil
     var languageCode: String? = nil
+    var isKidsProfile: Bool? = nil
 }
 
 nonisolated enum SharedTopShelfStore {
@@ -2002,6 +2369,233 @@ nonisolated enum SharedTopShelfStore {
         guard status == errSecSuccess, let data = result as? Data else { return nil }
         return try? JSONDecoder().decode(TopShelfSnapshot.self, from: data)
     }
+
+    /// Deterministically merges previously verified HTTPS artwork into newly curated entries so progress ticks or relaunches never revert to raw `http://` URLs.
+    static func carryForwardVerifiedArtwork(into entries: [TopShelfEntry], from previous: TopShelfSnapshot?) -> [TopShelfEntry] {
+        guard let previous, !previous.items.isEmpty else { return entries }
+        let prevByID = Dictionary(uniqueKeysWithValues: previous.items.map { ($0.id, $0) })
+        return entries.map { entry in
+            guard let old = prevByID[entry.id] else { return entry }
+            var copy = entry
+            if let oldArt = TopShelfEntry.headBoardSafeImageURL(old.artworkURL),
+               (TopShelfEntry.headBoardSafeImageURL(copy.artworkURL) == nil
+                || (!TopShelfEntry.isTrustedArtworkCDN(copy.artworkURL) && TopShelfEntry.isTrustedArtworkCDN(oldArt))) {
+                copy.artworkURL = oldArt
+            }
+            if let oldBd = TopShelfEntry.headBoardSafeImageURL(old.backdropURL),
+               (TopShelfEntry.headBoardSafeImageURL(copy.backdropURL) == nil
+                || (!TopShelfEntry.isTrustedArtworkCDN(copy.backdropURL) && TopShelfEntry.isTrustedArtworkCDN(oldBd))) {
+                copy.backdropURL = oldBd
+            }
+            return copy
+        }
+    }
+}
+
+actor TopShelfArtworkResolver {
+    static let shared = TopShelfArtworkResolver()
+
+    private var urlValidityCache: [String: Bool] = [:]
+    private var rescuedPosterCache: [String: URL] = [:]
+
+    private struct TVMazeShowResponse: Decodable {
+        struct ImageSet: Decodable {
+            let original: String?
+            let medium: String?
+        }
+        let image: ImageSet?
+    }
+
+    private struct WikiPageImagesResponse: Decodable {
+        struct Query: Decodable {
+            struct Page: Decodable {
+                struct Thumb: Decodable {
+                    let source: String?
+                }
+                let title: String?
+                let index: Int?
+                let thumbnail: Thumb?
+            }
+            let pages: [String: Page]?
+        }
+        let query: Query?
+    }
+
+    func verifyReachableHTTPS(_ rawURL: URL?, session: URLSession = .shared) async -> URL? {
+        guard let safe = TopShelfEntry.headBoardSafeImageURL(rawURL) else { return nil }
+        let key = safe.absoluteString
+        if let cached = urlValidityCache[key] {
+            return cached ? safe : nil
+        }
+        var req = URLRequest(url: safe, timeoutInterval: 2.2)
+        req.setValue("bytes=0-63", forHTTPHeaderField: "Range")
+        req.setValue("OzOTV/3.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty else {
+            urlValidityCache[key] = false
+            return nil
+        }
+        let mime = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if mime.hasPrefix("text/html") || mime.hasPrefix("application/json") {
+            urlValidityCache[key] = false
+            return nil
+        }
+        urlValidityCache[key] = true
+        return safe
+    }
+
+    private static func cleanSearchSubject(_ raw: String) -> String {
+        var cleaned = MediaInfoParser.cleanTitleForLookup(raw)
+        for prefix in ["مسلسل ", "فيلم ", "فلم ", "برنامج "] {
+            if cleaned.hasPrefix(prefix) {
+                cleaned = String(cleaned.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return cleaned
+    }
+
+    func rescuePosterURL(
+        title: String,
+        isSeries: Bool,
+        releaseYear: Int?,
+        session: URLSession = .shared
+    ) async -> URL? {
+        let clean = Self.cleanSearchSubject(title)
+        guard clean.count >= 2 else { return nil }
+        let cacheKey = "\(isSeries ? "s" : "m")|\(clean.lowercased())|\(releaseYear ?? 0)"
+        if let hit = rescuedPosterCache[cacheKey] {
+            return hit
+        }
+
+        // 1. IMDb Suggestion CDN (resized to crisp 780px JPEG)
+        if let encoded = clean.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+           let imdbURL = URL(string: "https://v3.sg.media-imdb.com/suggestion/x/\(encoded).json") {
+            var req = URLRequest(url: imdbURL, timeoutInterval: 2.5)
+            req.setValue("OzOTV/3.0", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await session.data(for: req),
+               (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
+               let parsed = MediaInfoParser.decodeIMDbSuggestion(
+                from: data,
+                fallbackTitle: clean,
+                preferredYear: releaseYear.map(String.init)
+               ),
+               let verified = await verifyReachableHTTPS(parsed.artwork, session: session) {
+                rescuedPosterCache[cacheKey] = verified
+                return verified
+            }
+        }
+
+        // 2. TVMaze Show Lookup (strong coverage for English & international series)
+        if isSeries || !MediaInfoParser.containsArabic(clean) {
+            var comps = URLComponents(string: "https://api.tvmaze.com/singlesearch/shows")
+            comps?.queryItems = [URLQueryItem(name: "q", value: clean)]
+            if let mazeURL = comps?.url {
+                var req = URLRequest(url: mazeURL, timeoutInterval: 2.5)
+                req.setValue("OzOTV/3.0", forHTTPHeaderField: "User-Agent")
+                if let (data, resp) = try? await session.data(for: req),
+                   (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
+                   let show = try? JSONDecoder().decode(TVMazeShowResponse.self, from: data),
+                   let rawImg = show.image?.original ?? show.image?.medium,
+                   let verified = await verifyReachableHTTPS(URL(string: rawImg), session: session) {
+                    rescuedPosterCache[cacheKey] = verified
+                    return verified
+                }
+            }
+        }
+
+        // 3. Wikipedia MediaWiki `pageimages` with `pilicense=any` (covers Arabic series/movies like الحشاشين & ولاد رزق + global titles)
+        let isArabic = MediaInfoParser.containsArabic(clean)
+        let wikiHost = isArabic ? "ar.wikipedia.org" : "en.wikipedia.org"
+        let qualifiedQuery = isArabic
+            ? "\(clean) \(isSeries ? "مسلسل" : "فيلم")"
+            : "\(clean) \(isSeries ? "TV series" : "film")"
+        for queryVariant in [qualifiedQuery, clean] {
+            var comps = URLComponents(string: "https://\(wikiHost)/w/api.php")
+            comps?.queryItems = [
+                URLQueryItem(name: "action", value: "query"),
+                URLQueryItem(name: "generator", value: "search"),
+                URLQueryItem(name: "gsrsearch", value: queryVariant),
+                URLQueryItem(name: "gsrlimit", value: "3"),
+                URLQueryItem(name: "prop", value: "pageimages"),
+                URLQueryItem(name: "pilicense", value: "any"),
+                URLQueryItem(name: "pithumbsize", value: "800"),
+                URLQueryItem(name: "format", value: "json")
+            ]
+            guard let wikiURL = comps?.url else { continue }
+            var req = URLRequest(url: wikiURL, timeoutInterval: 2.5)
+            req.setValue("OzOTV/3.0", forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await session.data(for: req),
+                  (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
+                  let decoded = try? JSONDecoder().decode(WikiPageImagesResponse.self, from: data),
+                  let pages = decoded.query?.pages?.values else { continue }
+            let ordered = pages.sorted { ($0.index ?? 999) < ($1.index ?? 999) }
+            for page in ordered {
+                if let thumb = page.thumbnail?.source,
+                   let parsedURL = StreamItem.parseArtworkURL(thumb),
+                   let verified = await verifyReachableHTTPS(parsedURL, session: session) {
+                    rescuedPosterCache[cacheKey] = verified
+                    return verified
+                }
+            }
+        }
+
+        return nil
+    }
+
+    func enrichEntries(
+        _ entries: [TopShelfEntry],
+        session: URLSession = .shared
+    ) async -> (entries: [TopShelfEntry], didChange: Bool) {
+        guard !entries.isEmpty else { return ([], false) }
+        let logoIndex = ChannelLogoCatalog.loadCachedIndex() ?? [:]
+
+        var updated = entries
+        var changed = false
+
+        await withTaskGroup(of: (Int, URL?, URL?).self) { group in
+            for (idx, entry) in entries.enumerated() {
+                group.addTask {
+                    let validBackdrop = await self.verifyReachableHTTPS(entry.backdropURL, session: session)
+                    var validArtwork = await self.verifyReachableHTTPS(entry.artworkURL, session: session)
+
+                    let isLive = (entry.isLive == true) || entry.group == "live" || entry.id.hasPrefix("\(LibrarySection.live.id)-")
+                    if isLive {
+                        if validArtwork == nil,
+                           let logo = ChannelLogoCatalog.lookup(name: entry.title, in: logoIndex) {
+                            validArtwork = await self.verifyReachableHTTPS(logo, session: session)
+                        }
+                        return (idx, validArtwork, validBackdrop)
+                    }
+
+                    if validArtwork == nil {
+                        let isSeries = entry.id.hasPrefix("\(LibrarySection.series.id)-")
+                        validArtwork = await self.rescuePosterURL(
+                            title: entry.title,
+                            isSeries: isSeries,
+                            releaseYear: entry.releaseYear,
+                            session: session
+                        )
+                    }
+                    return (idx, validArtwork, validBackdrop)
+                }
+            }
+
+            for await (idx, art, bd) in group {
+                if updated[idx].artworkURL != art {
+                    updated[idx].artworkURL = art
+                    changed = true
+                }
+                if updated[idx].backdropURL != bd {
+                    updated[idx].backdropURL = bd
+                    changed = true
+                }
+            }
+        }
+
+        return (updated, changed)
+    }
 }
 
 nonisolated enum ProviderSourceType: String, Codable, Hashable, Sendable {
@@ -2015,6 +2609,7 @@ nonisolated struct ProviderCredentials: Codable, Equatable, Hashable, Sendable {
     var password: String
     var sourceType: ProviderSourceType = .xtream
     var xmltvURL: String = ""
+    var epgOffsetMinutes: Int = 0
 
     static let empty = ProviderCredentials(server: "", username: "", password: "")
 
@@ -2023,17 +2618,19 @@ nonisolated struct ProviderCredentials: Codable, Equatable, Hashable, Sendable {
         username: String,
         password: String,
         sourceType: ProviderSourceType = .xtream,
-        xmltvURL: String = ""
+        xmltvURL: String = "",
+        epgOffsetMinutes: Int = 0
     ) {
         self.server = server
         self.username = username
         self.password = password
         self.sourceType = sourceType
         self.xmltvURL = xmltvURL
+        self.epgOffsetMinutes = epgOffsetMinutes
     }
 
     enum CodingKeys: String, CodingKey {
-        case server, username, password, sourceType, xmltvURL
+        case server, username, password, sourceType, xmltvURL, epgOffsetMinutes
     }
 
     init(from decoder: Decoder) throws {
@@ -2043,6 +2640,7 @@ nonisolated struct ProviderCredentials: Codable, Equatable, Hashable, Sendable {
         password = (try? c.decode(String.self, forKey: .password)) ?? ""
         sourceType = (try? c.decode(ProviderSourceType.self, forKey: .sourceType)) ?? .xtream
         xmltvURL = (try? c.decode(String.self, forKey: .xmltvURL)) ?? ""
+        epgOffsetMinutes = (try? c.decode(Int.self, forKey: .epgOffsetMinutes)) ?? 0
     }
 
     var normalized: ProviderCredentials {
@@ -2051,7 +2649,8 @@ nonisolated struct ProviderCredentials: Codable, Equatable, Hashable, Sendable {
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             password: password,
             sourceType: sourceType,
-            xmltvURL: xmltvURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            xmltvURL: xmltvURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            epgOffsetMinutes: epgOffsetMinutes
         )
     }
 
@@ -2375,17 +2974,122 @@ nonisolated enum PhoneSetupHTTP {
     }
 }
 
-nonisolated struct EPGProgram: Identifiable, Hashable, Sendable {
+nonisolated enum EPGOffsetFormatter {
+    static let standardMinuteOptions: [Int] = [
+        -360, -300, -240, -180, -120, -90, -60, -30,
+        0,
+        30, 60, 90, 120, 180, 240, 300, 360
+    ]
+
+    static func label(forMinutes minutes: Int) -> String {
+        guard minutes != 0 else { return "0m (Auto)" }
+        let sign = minutes > 0 ? "+" : "-"
+        let absMin = abs(minutes)
+        let h = absMin / 60
+        let m = absMin % 60
+        if h > 0 && m > 0 { return "\(sign)\(h)h \(m)m" }
+        if h > 0 { return "\(sign)\(h)h" }
+        return "\(sign)\(m)m"
+    }
+}
+
+nonisolated struct EPGProgram: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let title: String
     let description: String
     let start: Date
     let end: Date
+    var subtitle: String?
+    var category: String?
+    var iconURLString: String?
+    var isLiveBroadcast: Bool
+
+    init(
+        id: String,
+        title: String,
+        description: String,
+        start: Date,
+        end: Date,
+        subtitle: String? = nil,
+        category: String? = nil,
+        iconURLString: String? = nil,
+        isLiveBroadcast: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.description = description
+        self.start = start
+        self.end = end
+        self.subtitle = subtitle
+        self.category = category
+        self.iconURLString = iconURLString
+        self.isLiveBroadcast = isLiveBroadcast
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, description, start, end, subtitle, category, iconURLString, isLiveBroadcast
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        description = (try? c.decode(String.self, forKey: .description)) ?? ""
+        start = try c.decode(Date.self, forKey: .start)
+        end = try c.decode(Date.self, forKey: .end)
+        subtitle = try? c.decodeIfPresent(String.self, forKey: .subtitle)
+        category = try? c.decodeIfPresent(String.self, forKey: .category)
+        iconURLString = try? c.decodeIfPresent(String.self, forKey: .iconURLString)
+        isLiveBroadcast = (try? c.decode(Bool.self, forKey: .isLiveBroadcast)) ?? false
+    }
 
     func progress(at now: Date = .now) -> Double? {
         let duration = end.timeIntervalSince(start)
         guard duration > 0, now >= start, now < end else { return nil }
         return min(max(now.timeIntervalSince(start) / duration, 0), 1)
+    }
+
+    func shifted(byMinutes minutes: Int) -> EPGProgram {
+        guard minutes != 0 else { return self }
+        let delta = TimeInterval(minutes * 60)
+        return EPGProgram(
+            id: id,
+            title: title,
+            description: description,
+            start: start.addingTimeInterval(delta),
+            end: end.addingTimeInterval(delta),
+            subtitle: subtitle,
+            category: category,
+            iconURLString: iconURLString,
+            isLiveBroadcast: isLiveBroadcast
+        )
+    }
+
+    var isSportsProgram: Bool {
+        let hay = "\(category ?? "") \(title) \(subtitle ?? "")".lowercased()
+        let sportsCues = [
+            "sport", "football", "soccer", "premier league", "champions league", "laliga", "la liga",
+            "serie a", "bundesliga", "ligue 1", "nba", "basketball", "nfl", "ufc", "mma", "boxing",
+            "formula 1", "f1", "motorsport", "motogp", "tennis", "wimbledon", "atp", "wta", "cricket",
+            "golf", "pga", "wwe", "wrestling", "nhl", "mlb", "rugby", "olympic", "رياض", "مباراة", "دوري"
+        ]
+        if sportsCues.contains(where: { hay.contains($0) }) { return true }
+        if isLiveBroadcast && (hay.contains(" vs ") || hay.contains(" vs. ") || hay.contains(" @ ")) { return true }
+        return false
+    }
+
+    var isMovieProgram: Bool {
+        let cat = (category ?? "").lowercased()
+        if ["movie", "film", "cinema", "feature", "أفلام", "فيلم"].contains(where: { cat.contains($0) }) {
+            return true
+        }
+        let durationMin = end.timeIntervalSince(start) / 60.0
+        if cat.isEmpty && durationMin >= 85 && durationMin <= 220 && !isSportsProgram {
+            let lowerTitle = title.lowercased()
+            let nonMovieCues = ["news", "live", "studio", "show", "episode", "s0", "s1", "ep ", "أخبار", "نشرة"]
+            if !nonMovieCues.contains(where: { lowerTitle.contains($0) }) { return true }
+        }
+        return false
     }
 }
 
@@ -2461,22 +3165,42 @@ nonisolated enum EPGParser {
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
 
+        func normalizeEpoch(_ rawTS: Double?) -> Date? {
+            guard let ts = rawTS, ts > 0 else { return nil }
+            // Normalize millisecond Unix timestamps returned by some Xtream forks
+            let seconds = ts > 10_000_000_000 ? (ts / 1000.0) : ts
+            return Date(timeIntervalSince1970: seconds)
+        }
+
         return listings.compactMap { raw in
-            let title = decodeMaybeBase64(raw.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = cleanHTML(decodeMaybeBase64(raw.title ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return nil }
 
-            let startDate: Date? = raw.startTimestamp.map(Date.init(timeIntervalSince1970:))
+            let startDate: Date? = normalizeEpoch(raw.startTimestamp)
                 ?? raw.start.flatMap(formatter.date(from:))
-            let endDate: Date? = raw.stopTimestamp.map(Date.init(timeIntervalSince1970:))
+            let endDate: Date? = normalizeEpoch(raw.stopTimestamp)
                 ?? raw.end.flatMap(formatter.date(from:))
             guard let start = startDate, let end = endDate, end > start else { return nil }
 
-            let description = decodeMaybeBase64(raw.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let description = cleanHTML(decodeMaybeBase64(raw.description ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
             let programID = raw.id ?? "\(Int(start.timeIntervalSince1970))-\(title)"
             return EPGProgram(id: programID, title: title, description: description, start: start, end: end)
         }
+    }
+
+    private static func cleanHTML(_ value: String) -> String {
+        guard value.contains("&") else { return value }
+        return value
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#039;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
     }
 
     static func decodeMaybeBase64(_ value: String) -> String {
@@ -2748,6 +3472,7 @@ nonisolated enum ChannelLogoCatalog {
     static let channelsAPIURL = URL(string: "https://iptv-org.github.io/api/channels.json")!
     static let logosAPIURL = URL(string: "https://iptv-org.github.io/api/logos.json")!
     private static let cacheFileName = "ozotv-channel-logos-v1.json"
+    private static let aliasCacheFileName = "ozotv-channel-aliases-v1.json"
     private static let cacheTTLSeconds: TimeInterval = 7 * 24 * 3600
 
     private static let technicalNoiseTokens: Set<String> = [
@@ -2963,12 +3688,79 @@ nonisolated enum ChannelLogoCatalog {
             let built = await Task.detached(priority: .utility) {
                 let idx = buildIndex(channelsData: channelsData, logosData: logosData)
                 saveCachedIndex(idx, cacheDirectory: cacheDirectory)
+                let aliasMap = buildAliasMap(channelsData: channelsData)
+                saveCachedAliasMap(aliasMap, cacheDirectory: cacheDirectory)
                 return idx
             }.value
             return built
         } catch {
             return [:]
         }
+    }
+
+    /// Builds a normalized multilingual alias -> canonical XMLTV ID map (`"إم بي سي 3"` -> `"mbc3.ae"`, `"sky sports epl"` -> `"skysportspremierleague.uk"`) from `iptv-org/api/channels.json`.
+    static func buildAliasMap(channelsData: Data) -> [String: String] {
+        guard let channels = try? JSONDecoder().decode([RawChannel].self, from: channelsData) else {
+            return [:]
+        }
+        var aliases: [String: String] = [:]
+        aliases.reserveCapacity(channels.count * 2)
+        for ch in channels {
+            let canonicalID = ch.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !canonicalID.isEmpty else { continue }
+            var allNames = [ch.name]
+            if let alt = ch.altNames {
+                allNames.append(contentsOf: alt)
+            }
+            for raw in allNames {
+                let norm = normalize(raw)
+                if !norm.isEmpty, aliases[norm] == nil {
+                    aliases[norm] = canonicalID
+                }
+                let compact = norm.replacingOccurrences(of: " ", with: "")
+                if compact.count >= 3, aliases[compact] == nil {
+                    aliases[compact] = canonicalID
+                }
+            }
+        }
+        return aliases
+    }
+
+    static func loadCachedAliasMap(cacheDirectory: URL? = nil, now: Date = .now) -> [String: String]? {
+        let base = cacheDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        guard let fileURL = base?.appendingPathComponent(aliasCacheFileName),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let modified = attrs[.modificationDate] as? Date,
+              now.timeIntervalSince(modified) < cacheTTLSeconds,
+              let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data),
+              !decoded.isEmpty else {
+            return nil
+        }
+        return decoded
+    }
+
+    static func saveCachedAliasMap(_ map: [String: String], cacheDirectory: URL? = nil) {
+        let base = cacheDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        guard !map.isEmpty, let fileURL = base?.appendingPathComponent(aliasCacheFileName),
+              let data = try? JSONEncoder().encode(map) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    static func fetchOrLoadAliasMap(cacheDirectory: URL? = nil) async -> [String: String] {
+        if let cached = loadCachedAliasMap(cacheDirectory: cacheDirectory) {
+            return cached
+        }
+        let req = URLRequest(url: channelsAPIURL, timeoutInterval: 25)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            return [:]
+        }
+        return await Task.detached(priority: .utility) {
+            let built = buildAliasMap(channelsData: data)
+            saveCachedAliasMap(built, cacheDirectory: cacheDirectory)
+            return built
+        }.value
     }
 
     private static func cacheURL(in directory: URL?) -> URL? {
@@ -3015,6 +3807,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
     var audioNormalization: Bool = false
     var audioBoostPercent: Int = 100
     var showStreamStats: Bool = false
+    var showProfilePickerOnLaunch: Bool = true
 
     static let `default` = AppSettings()
 
@@ -3050,7 +3843,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         case skipCardDismissSeconds, showMovieDetailsScreen, parentalPIN, maxMovieRating
         case topShelfStyle, topShelfContent, libraryRefreshHours, lowDataMode, downloadOverCellular
         case subtitleColor, subtitleBackgroundOpacity, rememberTrackLanguages
-        case deinterlaceMode, audioNormalization, audioBoostPercent, showStreamStats
+        case deinterlaceMode, audioNormalization, audioBoostPercent, showStreamStats, showProfilePickerOnLaunch
     }
 
     init() {}
@@ -3094,6 +3887,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         audioNormalization = (try? c.decode(Bool.self, forKey: .audioNormalization)) ?? false
         audioBoostPercent = (try? c.decode(Int.self, forKey: .audioBoostPercent)) ?? 100
         showStreamStats = (try? c.decode(Bool.self, forKey: .showStreamStats)) ?? false
+        showProfilePickerOnLaunch = (try? c.decode(Bool.self, forKey: .showProfilePickerOnLaunch)) ?? true
     }
 }
 
@@ -3137,6 +3931,13 @@ nonisolated enum AppSettingsStore {
 }
 
 nonisolated enum TrackLanguageMatcher {
+    static func nextTrackIndex(after selected: Int?, count: Int, includesOff: Bool) -> Int? {
+        guard count > 0 else { return nil }
+        guard let selected, (0..<count).contains(selected) else { return 0 }
+        if selected + 1 < count { return selected + 1 }
+        return includesOff ? nil : 0
+    }
+
     static func matchingIndex(in trackNames: [String], languageCode: String) -> Int? {
         let tokens: [String]
         switch languageCode.lowercased() {
@@ -3653,12 +4454,24 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
     var dismissedOnboardingBanner: Bool = false
     var contentLanguages: [String] = []
     var genres: [String] = []
+    var excludedGenres: [String] = []
     var contentMix: String = "balanced" // "balanced" | "movies" | "series"
     var sports: [String] = []
     var recency: String = "all" // "all" | "new"
+    var preferredEra: String = "all" // "all" | "recent" (2021+) | "modern" (2010+) | "classics" (<2005)
+    var minRating: Double = 0 // 0 = any, 6.5 = solid, 7.5 = acclaimed
+    var moods: [String] = [] // smart, adrenaline, gritty, feelgood, epic, truestory
     var dubSubPreference: String = "any" // "any" | "subtitled" | "dubbed"
     var seedCategoryKeys: [String] = []
     var seedItemIDs: [String] = []
+    var boostedCategoryKeys: [String] = []
+    var excludedCategoryKeys: [String] = []
+    var lovedItemIDs: [String] = []
+    var dislikedItemIDs: [String] = []
+    var likedDirectors: [String] = []
+    var likedActors: [String] = []
+    var kidsAgeBand: String = "all" // "all" | "3-6" | "7-9" | "10-12"
+    var kidsWorlds: [String] = [] // disney, superheroes, anime, nature, arabic_kids
     var dismissedItemIDs: [String] = []
     var downvotedCategoryKeys: [String: Int] = [:]
     var watchedItemIDs: [String] = []
@@ -3668,7 +4481,10 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
     static let `default` = TasteProfile()
 
     var hasAnyPreferences: Bool {
-        !contentLanguages.isEmpty || !genres.isEmpty || !sports.isEmpty || !seedCategoryKeys.isEmpty || !watchedCategoryKeys.isEmpty || contentMix != "balanced" || recency != "all" || dubSubPreference != "any"
+        !contentLanguages.isEmpty || !genres.isEmpty || !excludedGenres.isEmpty || !sports.isEmpty
+            || !seedCategoryKeys.isEmpty || !boostedCategoryKeys.isEmpty || !excludedCategoryKeys.isEmpty
+            || !moods.isEmpty || !kidsWorlds.isEmpty || !watchedCategoryKeys.isEmpty
+            || minRating > 0 || preferredEra != "all" || contentMix != "balanced" || recency != "all" || dubSubPreference != "any"
     }
 
     func summaryText(language: AppLanguage) -> String {
@@ -3685,21 +4501,36 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
             }
             if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
         }
-        if !sports.isEmpty {
-            let names = sports.prefix(2).compactMap { id in
-                RecommendationEngine.sportOptions.first(where: { $0.id == id }).map { L10n.t($0.titleKey, language: language) }
+        if minRating >= 6.5 {
+            parts.append("★ \(String(format: "%.1f+", minRating))")
+        }
+        if !excludedGenres.isEmpty {
+            parts.append("-\(excludedGenres.count) \(L10n.t("Blocked", language: language))")
+        }
+        if !moods.isEmpty, parts.count < 3 {
+            let names = moods.prefix(2).compactMap { id in
+                RecommendationEngine.moodOptions.first(where: { $0.id == id }).map { L10n.t($0.titleKey, language: language) }
+            }
+            if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
+        }
+        if !kidsWorlds.isEmpty {
+            let names = kidsWorlds.prefix(2).compactMap { id in
+                RecommendationEngine.kidsWorldOptions.first(where: { $0.id == id }).map { L10n.t($0.titleKey, language: language) }
             }
             if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
         }
         if parts.isEmpty {
-            return L10n.t("Edit Languages, Genres & Sports", language: language)
+            return L10n.t("Set up languages, genres, moods & quality bar", language: language)
         }
         return parts.joined(separator: " · ")
     }
 
     enum CodingKeys: String, CodingKey {
-        case hasCompletedOnboarding, dismissedOnboardingBanner, contentLanguages, genres
-        case contentMix, sports, recency, dubSubPreference, seedCategoryKeys, seedItemIDs
+        case hasCompletedOnboarding, dismissedOnboardingBanner, contentLanguages, genres, excludedGenres
+        case contentMix, sports, recency, preferredEra, minRating, moods, dubSubPreference
+        case seedCategoryKeys, seedItemIDs, boostedCategoryKeys, excludedCategoryKeys
+        case lovedItemIDs, dislikedItemIDs, likedDirectors, likedActors
+        case kidsAgeBand, kidsWorlds
         case dismissedItemIDs, downvotedCategoryKeys, watchedItemIDs, watchedCategoryKeys, updatedAt
     }
 
@@ -3711,12 +4542,24 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
         dismissedOnboardingBanner = (try? c.decode(Bool.self, forKey: .dismissedOnboardingBanner)) ?? false
         contentLanguages = (try? c.decode([String].self, forKey: .contentLanguages)) ?? []
         genres = (try? c.decode([String].self, forKey: .genres)) ?? []
+        excludedGenres = (try? c.decode([String].self, forKey: .excludedGenres)) ?? []
         contentMix = (try? c.decode(String.self, forKey: .contentMix)) ?? "balanced"
         sports = (try? c.decode([String].self, forKey: .sports)) ?? []
         recency = (try? c.decode(String.self, forKey: .recency)) ?? "all"
+        preferredEra = (try? c.decode(String.self, forKey: .preferredEra)) ?? "all"
+        minRating = (try? c.decode(Double.self, forKey: .minRating)) ?? 0
+        moods = (try? c.decode([String].self, forKey: .moods)) ?? []
         dubSubPreference = (try? c.decode(String.self, forKey: .dubSubPreference)) ?? "any"
         seedCategoryKeys = (try? c.decode([String].self, forKey: .seedCategoryKeys)) ?? []
         seedItemIDs = (try? c.decode([String].self, forKey: .seedItemIDs)) ?? []
+        boostedCategoryKeys = (try? c.decode([String].self, forKey: .boostedCategoryKeys)) ?? []
+        excludedCategoryKeys = (try? c.decode([String].self, forKey: .excludedCategoryKeys)) ?? []
+        lovedItemIDs = (try? c.decode([String].self, forKey: .lovedItemIDs)) ?? []
+        dislikedItemIDs = (try? c.decode([String].self, forKey: .dislikedItemIDs)) ?? []
+        likedDirectors = (try? c.decode([String].self, forKey: .likedDirectors)) ?? []
+        likedActors = (try? c.decode([String].self, forKey: .likedActors)) ?? []
+        kidsAgeBand = (try? c.decode(String.self, forKey: .kidsAgeBand)) ?? "all"
+        kidsWorlds = (try? c.decode([String].self, forKey: .kidsWorlds)) ?? []
         dismissedItemIDs = (try? c.decode([String].self, forKey: .dismissedItemIDs)) ?? []
         downvotedCategoryKeys = (try? c.decode([String: Int].self, forKey: .downvotedCategoryKeys)) ?? [:]
         watchedItemIDs = (try? c.decode([String].self, forKey: .watchedItemIDs)) ?? []
@@ -3787,15 +4630,113 @@ nonisolated enum RecommendationEngine {
         Option(id: "tennis", titleKey: "Tennis", icon: "tennisball.fill")
     ]
 
+    static let moodOptions: [Option] = [
+        Option(id: "smart", titleKey: "Smart & Mind-Bending", icon: "brain.head.profile"),
+        Option(id: "adrenaline", titleKey: "Fast & Adrenaline", icon: "bolt.fill"),
+        Option(id: "gritty", titleKey: "Dark & Gritty", icon: "moon.stars.fill"),
+        Option(id: "feelgood", titleKey: "Cozy & Feel-Good", icon: "sun.max.fill"),
+        Option(id: "epic", titleKey: "Epic Cinema", icon: "sparkles.tv.fill"),
+        Option(id: "truestory", titleKey: "True Stories", icon: "book.closed.fill")
+    ]
+
+    static let kidsWorldOptions: [Option] = [
+        Option(id: "disney", titleKey: "Disney & Pixar", icon: "sparkles"),
+        Option(id: "superheroes", titleKey: "Superheroes", icon: "bolt.shield.fill"),
+        Option(id: "anime", titleKey: "Anime & Cartoons", icon: "paintpalette.fill"),
+        Option(id: "nature", titleKey: "Nature & Science", icon: "leaf.fill"),
+        Option(id: "arabic_kids", titleKey: "Arabic Kids", icon: "star.fill")
+    ]
+
+    struct ProviderStudioBucket: Identifiable, Hashable, Sendable {
+        let key: String // "\(section.id)-\(category.id)"
+        let section: LibrarySection
+        let category: ProviderCategory
+        let itemCount: Int
+
+        var id: String { key }
+    }
+
+    /// Auto-extracts the most recognizable studio, network, and flagship categories from the user's loaded IPTV playlist.
+    static func discoverProviderStudios(
+        categories: [LibrarySection: [ProviderCategory]],
+        items: [LibrarySection: [StreamItem]],
+        hiddenCategoryKeys: Set<String>,
+        preferredLanguages: [String],
+        kidsMode: Bool,
+        limit: Int = 16
+    ) -> [ProviderStudioBucket] {
+        let studioTokens = [
+            "netflix", "apple", "hbo", "max", "disney", "pixar", "marvel", "star wars",
+            "amazon", "prime", "paramount", "peacock", "showtime", "shahid", "osn",
+            "starz", "a24", "4k", "uhd", "dolby", "oscar", "imdb", "top ", "box office",
+            "action", "sci-fi", "comedy", "thriller", "drama", "documentary", "kids", "family", "animation"
+        ]
+        var countBySectionCat: [LibrarySection: [String: Int]] = [:]
+        for sec in [LibrarySection.movies, .series] {
+            var counts: [String: Int] = [:]
+            for item in items[sec] ?? [] {
+                if let cid = item.categoryID { counts[cid, default: 0] += 1 }
+            }
+            countBySectionCat[sec] = counts
+        }
+
+        let unselectedLangs = languageOptions.map(\.id).filter { !preferredLanguages.contains($0) }
+        var buckets: [(bucket: ProviderStudioBucket, rank: Int)] = []
+        var seenNames: Set<String> = []
+
+        for sec in [LibrarySection.movies, .series] {
+            for cat in categories[sec] ?? [] {
+                let key = "\(sec.id)-\(cat.id)"
+                if hiddenCategoryKeys.contains(key) { continue }
+                let lower = cat.name.lowercased()
+                if isAdultCategory(lower) { continue }
+                if kidsMode && !isKidsCategory(lower) { continue }
+                let count = countBySectionCat[sec]?[cat.id] ?? 0
+                guard count >= 3 else { continue }
+                let matchesPrefLang = !preferredLanguages.isEmpty && matchesAnyLanguage(lower, languages: preferredLanguages)
+                let matchesOtherLang = !preferredLanguages.isEmpty && !matchesPrefLang && matchesAnyLanguage(lower, languages: unselectedLangs)
+                if matchesOtherLang { continue }
+
+                var rank = min(count / 25, 10)
+                if matchesPrefLang { rank += 18 }
+                if studioTokens.contains(where: { lower.contains($0) }) { rank += 22 }
+                if seenNames.insert(lower).inserted {
+                    buckets.append((ProviderStudioBucket(key: key, section: sec, category: cat, itemCount: count), rank))
+                }
+            }
+        }
+        return buckets
+            .sorted { $0.rank == $1.rank ? $0.bucket.itemCount > $1.bucket.itemCount : $0.rank > $1.rank }
+            .prefix(limit)
+            .map(\.bucket)
+    }
+
+    private static let moodKeywords: [String: [String]] = [
+        "smart": ["sci-fi", "scifi", "mystery", "thriller", "mind", "psychological", "noir", "detective", "غموض"],
+        "adrenaline": ["action", "adventure", "superhero", "spy", "heist", "war", "martial", "fast", "أكشن"],
+        "gritty": ["crime", "thriller", "horror", "noir", "dark", "mafia", "gangster", "جريم", "رعب"],
+        "feelgood": ["comedy", "family", "romance", "animation", "musical", "feel", "كوميد", "عائلي"],
+        "epic": ["4k", "uhd", "imax", "dolby", "fantasy", "sci-fi", "epic", "blockbuster", "marvel", "star wars", "history"],
+        "truestory": ["docu", "documentary", "biography", "biopic", "history", "true", "crime", "وثائق", "تاريخ"]
+    ]
+
+    private static let kidsWorldKeywords: [String: [String]] = [
+        "disney": ["disney", "pixar", "ديزني"],
+        "superheroes": ["marvel", "dc", "batman", "spider", "avengers", "superhero", "أبطال"],
+        "anime": ["anime", "cartoon", "animation", "أنمي", "كرتون", "رسوم"],
+        "nature": ["nature", "nat geo", "national geographic", "science", "animal", "planet", "وثائق"],
+        "arabic_kids": ["أطفال", "اطفال", "كرتون", "سبيستون", "spacetoon", "mbc3", "عائلي", "مدبلج"]
+    ]
+
     private static let languageKeywords: [String: [String]] = [
-        "en": ["english", "usa", "uk", "hollywood", "netflix", "apple tv", "hbo", "amazon", "disney", "en|", "en ", "|en", " en ", "eng"],
-        "ar": ["arab", "arabic", "عربي", "عربى", "مصري", "خليجي", "شامي", "رمضان", "shahid", "شاهد", "osn", "ar|", "ar ", "|ar", " ar "],
-        "tr": ["turk", "turkish", "türk", "ترك", "tr|", "tr ", "|tr", " tr "],
-        "fr": ["french", "français", "francais", "vostfr", "fr|", "fr ", "|fr", " fr "],
-        "es": ["spanish", "español", "espanol", "latino", "es|", "es ", "|es", " es "],
-        "de": ["german", "deutsch", "de|", "de ", "|de", " de "],
-        "ko": ["korean", "korea", "k-drama", "kdrama", "asian", "japan", "anime", "كوري", "آسيوي", "ko|", "jp|"],
-        "hi": ["hindi", "bollywood", "indian", "india", "هندي", "بوليوود", "in|", "hi|"]
+        "en": ["english", " usa ", " uk ", "hollywood", "netflix", "apple tv", "hbo", "amazon", "disney", " en|", "|en", " en ", " en:", " en-", "[en]", "(en)", " eng "],
+        "ar": ["arab", "arabic", "عربي", "عربى", "مصري", "خليجي", "شامي", "رمضان", "shahid", "شاهد", "osn", " ar|", "|ar", " ar ", " ar:", " ar-", "[ar]", "(ar)"],
+        "tr": ["turk", "turkish", "türk", "ترك", " tr|", "|tr", " tr ", " tr:", " tr-", "[tr]", "(tr)"],
+        "fr": ["french", "français", "francais", "vostfr", " fr|", "|fr", " fr ", " fr:", " fr-", "[fr]", "(fr)"],
+        "es": ["spanish", "español", "espanol", "latino", " es|", "|es", " es ", " es:", " es-", "[es]", "(es)"],
+        "de": ["german", "deutsch", " de|", "|de", " de ", " de:", " de-", "[de]", "(de)"],
+        "ko": ["korean", "korea", "k-drama", "kdrama", "asian", "japan", "anime", "كوري", "آسيوي", " ko|", "|ko", " jp|", "|jp"],
+        "hi": ["hindi", "bollywood", "indian", "india", "هندي", "بوليوود", " in|", "|in", " hi|", "|hi"]
     ]
 
     private static let genreKeywords: [String: [String]] = [
@@ -3849,11 +4790,11 @@ nonisolated enum RecommendationEngine {
         genreOptions.first(where: { $0.id == id })?.titleKey ?? id.capitalized
     }
 
-    private static func isAdultCategory(_ lower: String) -> Bool {
+    static func isAdultCategory(_ lower: String) -> Bool {
         adultBlockedTerms.contains { lower.contains($0) }
     }
 
-    private static func isKidsCategory(_ lower: String) -> Bool {
+    static func isKidsCategory(_ lower: String) -> Bool {
         kidsSafeTerms.contains { lower.contains($0) }
     }
 
@@ -3875,6 +4816,7 @@ nonisolated enum RecommendationEngine {
         categories: [LibrarySection: [ProviderCategory]],
         hiddenCategoryKeys: Set<String>,
         restrictToFamilySafe: Bool = false,
+        mediaInfoCache: [String: MediaInfoDetails] = [:],
         pickedLimit: Int = 14,
         becauseLimit: Int = 10,
         sportsLimit: Int = 12,
@@ -3891,8 +4833,13 @@ nonisolated enum RecommendationEngine {
         var positiveCatWeights: [String: Int] = [:]
         var favouriteCatKeys: Set<String> = []
         var negativeCatWeights: [String: Int] = profile.downvotedCategoryKeys
-        let excludedLiveIDs: Set<String> = Set(profile.dismissedItemIDs).union(profile.watchedItemIDs)
+        let excludedLiveIDs: Set<String> = Set(profile.dismissedItemIDs)
+            .union(profile.watchedItemIDs)
+            .union(profile.dislikedItemIDs)
         var excludedVODIDs: Set<String> = excludedLiveIDs
+            .union(profile.lovedItemIDs)
+        let excludedCatKeySet = Set(profile.excludedCategoryKeys)
+        let boostedCatKeySet = Set(profile.boostedCategoryKeys)
 
         var inferredFavLanguages: Set<String> = []
         var inferredFavGenres: Set<String> = []
@@ -3902,6 +4849,9 @@ nonisolated enum RecommendationEngine {
 
         for key in profile.seedCategoryKeys {
             positiveCatWeights[key, default: 0] += 24
+        }
+        for key in profile.boostedCategoryKeys {
+            positiveCatWeights[key, default: 0] += 32
         }
         for (key, count) in profile.watchedCategoryKeys where count > 0 {
             positiveCatWeights[key, default: 0] += min(count * 22, 34)
@@ -4040,6 +4990,7 @@ nonisolated enum RecommendationEngine {
                 let entryID = "\(section.id)-\(item.id)"
                 if excludedVODIDs.contains(entryID) { continue }
                 let catKey = item.categoryID.map { "\(section.id)-\($0)" }
+                if let catKey, excludedCatKeySet.contains(catKey) { continue }
                 let catFeat = item.categoryID.flatMap { catMap[$0] }
                 if let catFeat, !catFeat.isAllowed { continue }
                 if catFeat == nil, let catID = item.categoryID, HiddenCategories.contains(hiddenCategoryKeys, section: section, categoryID: catID) {
@@ -4048,6 +4999,18 @@ nonisolated enum RecommendationEngine {
 
                 let lowerTitle = item.name.lowercased()
                 if isAdultCategory(lowerTitle) { continue }
+                let combinedLower = "\(catFeat?.name.lowercased() ?? "") \(lowerTitle)"
+
+                // Hard-No Genres (user explicitly blocked these genres)
+                if !profile.excludedGenres.isEmpty,
+                   matchedGenre(in: combinedLower, preferredGenres: profile.excludedGenres) != nil {
+                    continue
+                }
+
+                // Minimum IMDb quality bar (filter out low-rated IPTV filler when user set a floor)
+                if profile.minRating > 0, let rating = item.rating, rating > 0, rating < profile.minRating {
+                    continue
+                }
 
                 var score = 0
                 var reason = ""
@@ -4073,7 +5036,7 @@ nonisolated enum RecommendationEngine {
                 if !profile.genres.isEmpty {
                     let matchedG = catFeat?.matchedGenreID ?? matchedGenre(in: lowerTitle, preferredGenres: profile.genres)
                     if let matchedG {
-                        score += 26
+                        score += 28
                         hasPositiveTasteMatch = true
                         reason = displayTitleKey(forGenre: matchedG)
                     }
@@ -4089,13 +5052,41 @@ nonisolated enum RecommendationEngine {
                     }
                 }
 
-                // 3. Seeded / Favourite / Completed category affinity
+                // 2b. Mood & Kids World affinity
+                if !profile.moods.isEmpty {
+                    for moodID in profile.moods {
+                        if let tokens = moodKeywords[moodID], tokens.contains(where: { combinedLower.contains($0) }) {
+                            score += 18
+                            hasPositiveTasteMatch = true
+                            if reason.isEmpty, let opt = moodOptions.first(where: { $0.id == moodID }) {
+                                reason = opt.titleKey
+                            }
+                            break
+                        }
+                    }
+                }
+                if !profile.kidsWorlds.isEmpty {
+                    for worldID in profile.kidsWorlds {
+                        if let tokens = kidsWorldKeywords[worldID], tokens.contains(where: { combinedLower.contains($0) }) {
+                            score += 24
+                            hasPositiveTasteMatch = true
+                            if reason.isEmpty, let opt = kidsWorldOptions.first(where: { $0.id == worldID }) {
+                                reason = opt.titleKey
+                            }
+                            break
+                        }
+                    }
+                }
+
+                // 3. Seeded / Boosted Studio / Favourite / Completed category affinity
                 if let catKey {
                     if let pos = positiveCatWeights[catKey], pos > 0 {
-                        score += min(pos, 40)
+                        score += min(pos, 42)
                         hasPositiveTasteMatch = true
                         if reason.isEmpty {
-                            if favouriteCatKeys.contains(catKey) {
+                            if boostedCatKeySet.contains(catKey), let cname = catFeat?.name, !cname.isEmpty {
+                                reason = cname
+                            } else if favouriteCatKeys.contains(catKey) {
                                 reason = "Similar to Favourites"
                             } else if let cname = catFeat?.name, !cname.isEmpty {
                                 reason = cname
@@ -4107,8 +5098,27 @@ nonisolated enum RecommendationEngine {
                     }
                 }
 
-                // When user has explicit preferences, skip completely unrelated filler titles
-                if profile.hasAnyPreferences && !hasPositiveTasteMatch {
+                // 3b. Cached IMDb director & cast affinity from previously loved titles
+                if (!profile.likedDirectors.isEmpty || !profile.likedActors.isEmpty),
+                   let cachedInfo = mediaInfoCache[entryID] {
+                    if let dir = cachedInfo.director?.lowercased(),
+                       let matchedDir = profile.likedDirectors.first(where: { !$0.isEmpty && dir.contains($0.lowercased()) }) {
+                        score += 22
+                        hasPositiveTasteMatch = true
+                        reason = "Directed by \(matchedDir)"
+                    } else if let cast = cachedInfo.cast?.lowercased(),
+                              let matchedActor = profile.likedActors.first(where: { !$0.isEmpty && cast.contains($0.lowercased()) }) {
+                        score += 18
+                        hasPositiveTasteMatch = true
+                        reason = "Featuring \(matchedActor)"
+                    }
+                }
+
+                // When user has explicit positive preferences, skip unrelated filler titles
+                let hasPositivePreference = !profile.contentLanguages.isEmpty || !profile.genres.isEmpty
+                    || !profile.moods.isEmpty || !profile.kidsWorlds.isEmpty
+                    || !profile.seedCategoryKeys.isEmpty || !profile.boostedCategoryKeys.isEmpty
+                if hasPositivePreference && !hasPositiveTasteMatch {
                     continue
                 }
 
@@ -4126,26 +5136,45 @@ nonisolated enum RecommendationEngine {
                 // 5. Rating quality
                 if let rating = item.rating, rating > 0 {
                     if rating >= 8.0 {
-                        score += 18
+                        score += 20
                     } else if rating >= 7.0 {
-                        score += 12
+                        score += 14
                     } else if rating >= 6.0 {
                         score += 5
                     } else if rating < 5.0 {
-                        score -= 8
+                        score -= 10
                     }
+                } else if profile.minRating >= 7.5 {
+                    score -= 6
                 }
 
-                // 6. Recency (release year + addedTimestamp)
-                let year = TopShelfEntry.inferReleaseYear(from: item.name).flatMap(Int.init)
+                // 6. Era & Recency (release year + addedTimestamp)
+                let year = TopShelfEntry.inferReleaseYear(from: item.name)
                 let isRecentYear = year.map { $0 >= currentYear - 2 } ?? false
                 let isRecentAdded = item.addedTimestamp.map { now.timeIntervalSince1970 - Double($0) < 90 * 86_400 } ?? false
-                if profile.recency == "new" {
-                    if isRecentYear { score += 16 }
-                    else if isRecentAdded { score += 10 }
-                    else if let year, year < currentYear - 8 { score -= 8 }
-                } else if isRecentYear || isRecentAdded {
-                    score += 6
+                switch profile.preferredEra {
+                case "recent":
+                    if let year {
+                        if year >= 2021 { score += 16 } else if year < 2015 { score -= 10 }
+                    } else if isRecentAdded {
+                        score += 10
+                    }
+                case "modern":
+                    if let year {
+                        if year >= 2010 { score += 12 } else if year < 2000 { score -= 8 }
+                    }
+                case "classics":
+                    if let year {
+                        if year <= 2005 { score += 16 } else if year >= currentYear - 2 { score -= 4 }
+                    }
+                default:
+                    if profile.recency == "new" {
+                        if isRecentYear { score += 16 }
+                        else if isRecentAdded { score += 10 }
+                        else if let year, year < currentYear - 8 { score -= 8 }
+                    } else if isRecentYear || isRecentAdded {
+                        score += 6
+                    }
                 }
 
                 // 7. Artwork + daily deterministic jitter
@@ -4345,10 +5374,14 @@ nonisolated enum RecommendationEngine {
         hiddenCategoryKeys: Set<String>,
         limit: Int = 18
     ) -> [RecommendationItem] {
+        // Keep previously calibrated titles visible when editing an existing profile's taste
         var cleanDraft = draftProfile
         cleanDraft.seedCategoryKeys = []
         cleanDraft.dismissedItemIDs = []
-        let curated = curate(
+        cleanDraft.lovedItemIDs = []
+        cleanDraft.dislikedItemIDs = []
+
+        var picks = curate(
             profile: cleanDraft,
             watchHistory: [],
             favourites: [],
@@ -4358,7 +5391,38 @@ nonisolated enum RecommendationEngine {
             pickedLimit: limit,
             becauseLimit: 0,
             sportsLimit: 0
-        )
-        return curated.pickedForYou
+        ).pickedForYou
+
+        // Relax strict rating floor / narrow genres if provider catalog lacks ratings so Step 5 is never empty
+        if picks.count < min(6, limit) && cleanDraft.minRating > 0 {
+            cleanDraft.minRating = 0
+            picks = curate(
+                profile: cleanDraft,
+                watchHistory: [],
+                favourites: [],
+                libraryItems: libraryItems,
+                categories: categories,
+                hiddenCategoryKeys: hiddenCategoryKeys,
+                pickedLimit: limit,
+                becauseLimit: 0,
+                sportsLimit: 0
+            ).pickedForYou
+        }
+        if picks.count < min(6, limit) {
+            cleanDraft.genres = []
+            cleanDraft.moods = []
+            picks = curate(
+                profile: cleanDraft,
+                watchHistory: [],
+                favourites: [],
+                libraryItems: libraryItems,
+                categories: categories,
+                hiddenCategoryKeys: hiddenCategoryKeys,
+                pickedLimit: limit,
+                becauseLimit: 0,
+                sportsLimit: 0
+            ).pickedForYou
+        }
+        return picks
     }
 }

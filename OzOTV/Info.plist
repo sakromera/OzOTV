@@ -20,6 +20,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_ozotv-sync._tcp</string>
+		<string>_ozotv-remote._tcp</string>
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>

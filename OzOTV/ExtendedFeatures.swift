@@ -217,16 +217,126 @@ nonisolated enum M3UParser {
 
 // MARK: - XMLTV EPG Parser (Raw XML & .xml.gz)
 
+nonisolated struct XMLTVChannelDescriptor: Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var displayNames: [String]
+    var iconURLString: String?
+
+    var primaryDisplayName: String {
+        displayNames.first { !$0.isEmpty } ?? id
+    }
+}
+
+nonisolated struct ParsedXMLTVFeed: Codable, Sendable {
+    var programsByChannelID: [String: [EPGProgram]]
+    var channels: [XMLTVChannelDescriptor]
+
+    var isEmpty: Bool { programsByChannelID.isEmpty }
+}
+
 nonisolated enum XMLTVParser {
-    static func parse(data: Data, maxProgramsPerChannel: Int = 80) -> [String: [EPGProgram]] {
-        let xmlData = isGzipped(data) ? (gunzip(data) ?? data) : data
-        let delegate = XMLTVDelegate(maxPerChannel: maxProgramsPerChannel)
+    private static func buildFeed(from delegate: XMLTVDelegate) -> ParsedXMLTVFeed {
+        let sorted = delegate.result.mapValues { list in
+            list.sorted { $0.start < $1.start }
+        }
+        var descriptors: [XMLTVChannelDescriptor] = []
+        descriptors.reserveCapacity(sorted.count)
+        var seenIDs: Set<String> = []
+        for desc in delegate.channelOrder {
+            guard sorted[desc]?.isEmpty == false, seenIDs.insert(desc).inserted else { continue }
+            descriptors.append(
+                XMLTVChannelDescriptor(
+                    id: desc,
+                    displayNames: delegate.displayNamesByID[desc] ?? [],
+                    iconURLString: delegate.iconsByID[desc]
+                )
+            )
+        }
+        for key in sorted.keys where !seenIDs.contains(key) {
+            descriptors.append(XMLTVChannelDescriptor(id: key, displayNames: [], iconURLString: nil))
+        }
+        return ParsedXMLTVFeed(programsByChannelID: sorted, channels: descriptors)
+    }
+
+    /// Streams `.xml` or `.xml.gz` directly from disk in 64 KB chunks so large 50-150 MB custom XMLTV feeds never spike Apple TV RAM.
+    static func parseFeed(fromFile fileURL: URL, maxProgramsPerChannel: Int = 48, now: Date = .now) -> ParsedXMLTVFeed {
+        guard let inHandle = try? FileHandle(forReadingFrom: fileURL) else {
+            return ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
+        }
+        let header = (try? inHandle.read(upToCount: 2)) ?? Data()
+        try? inHandle.close()
+        guard !header.isEmpty else {
+            return ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
+        }
+
+        var xmlURL = fileURL
+        var tempInflatedURL: URL?
+        if isGzipped(header) {
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ozotv-epg-inflated-\(UUID().uuidString).xml")
+            guard gunzipFile(source: fileURL, destination: tempURL) else {
+                try? FileManager.default.removeItem(at: tempURL)
+                return ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
+            }
+            xmlURL = tempURL
+            tempInflatedURL = tempURL
+        }
+        defer {
+            if let tempInflatedURL {
+                try? FileManager.default.removeItem(at: tempInflatedURL)
+            }
+        }
+
+        let delegate = XMLTVDelegate(maxPerChannel: maxProgramsPerChannel, now: now)
+        guard let parser = XMLParser(contentsOf: xmlURL) else {
+            return ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
+        }
+        parser.delegate = delegate
+        parser.parse()
+        return buildFeed(from: delegate)
+    }
+
+    static func parseFeed(data: Data, maxProgramsPerChannel: Int = 48, now: Date = .now) -> ParsedXMLTVFeed {
+        guard !data.isEmpty else { return ParsedXMLTVFeed(programsByChannelID: [:], channels: []) }
+        // Stream large gzipped archives (>1 MB compressed) through disk instead of inflating into heap RAM
+        if isGzipped(data) && data.count > 1_048_576 {
+            let tempGz = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ozotv-epg-src-\(UUID().uuidString).xml.gz")
+            defer { try? FileManager.default.removeItem(at: tempGz) }
+            if (try? data.write(to: tempGz, options: .atomic)) != nil {
+                return parseFeed(fromFile: tempGz, maxProgramsPerChannel: maxProgramsPerChannel, now: now)
+            }
+        }
+        let xmlData: Data
+        if isGzipped(data) {
+            guard let inflated = gunzip(data) else {
+                return ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
+            }
+            xmlData = inflated
+        } else {
+            xmlData = data
+        }
+        let delegate = XMLTVDelegate(maxPerChannel: maxProgramsPerChannel, now: now)
         let parser = XMLParser(data: xmlData)
         parser.delegate = delegate
         parser.parse()
-        return delegate.result.mapValues { list in
-            list.sorted { $0.start < $1.start }
+        return buildFeed(from: delegate)
+    }
+
+    static func parse(data: Data, maxProgramsPerChannel: Int = 80, now: Date = .now) -> [String: [EPGProgram]] {
+        let feed = parseFeed(data: data, maxProgramsPerChannel: maxProgramsPerChannel, now: now)
+        var sorted = feed.programsByChannelID
+        // Index <channel><display-name> aliases so direct map lookups without SmartEPGLinker still resolve
+        for ch in feed.channels {
+            guard let progs = sorted[ch.id], !progs.isEmpty else { continue }
+            for rawAlias in ch.displayNames {
+                let lower = rawAlias.lowercased()
+                if sorted[lower] == nil { sorted[lower] = progs }
+                let norm = ChannelLogoCatalog.normalize(rawAlias)
+                if !norm.isEmpty, sorted[norm] == nil { sorted[norm] = progs }
+            }
         }
+        return sorted
     }
 
     static func isGzipped(_ data: Data) -> Bool {
@@ -266,12 +376,92 @@ nonisolated enum XMLTVParser {
         return success ? output : nil
     }
 
+    ///Chunked file-to-file gzip inflation (~128 KB peak buffer regardless of uncompressed XMLTV size).
+    static func gunzipFile(source: URL, destination: URL) -> Bool {
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        guard let inHandle = try? FileHandle(forReadingFrom: source),
+              let outHandle = try? FileHandle(forWritingTo: destination) else {
+            return false
+        }
+        defer {
+            try? inHandle.close()
+            try? outHandle.close()
+        }
+
+        var stream = z_stream()
+        let status = inflateInit2_(&stream, 16 + MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        guard status == Z_OK else { return false }
+        defer { inflateEnd(&stream) }
+
+        let chunkSize = 65536
+        var outBuffer = [UInt8](repeating: 0, count: chunkSize)
+
+        while true {
+            guard let inChunk = try? inHandle.read(upToCount: chunkSize), !inChunk.isEmpty else {
+                return false
+            }
+            var reachedEnd = false
+            var failed = false
+
+            inChunk.withUnsafeBytes { rawIn in
+                guard let inBase = rawIn.bindMemory(to: UInt8.self).baseAddress else {
+                    failed = true
+                    return
+                }
+                stream.next_in = UnsafeMutablePointer(mutating: inBase)
+                stream.avail_in = uInt(inChunk.count)
+
+                repeat {
+                    let res: Int32 = outBuffer.withUnsafeMutableBufferPointer { outBuf in
+                        stream.next_out = outBuf.baseAddress
+                        stream.avail_out = uInt(chunkSize)
+                        return inflate(&stream, Z_NO_FLUSH)
+                    }
+                    let produced = chunkSize - Int(stream.avail_out)
+                    if produced > 0 {
+                        try? outHandle.write(contentsOf: outBuffer[0..<produced])
+                    }
+                    if res == Z_STREAM_END {
+                        reachedEnd = true
+                        break
+                    }
+                    if res != Z_OK && res != Z_BUF_ERROR {
+                        failed = true
+                        break
+                    }
+                } while stream.avail_out == 0
+            }
+
+            if failed { return false }
+            if reachedEnd { return true }
+        }
+    }
+
+    private static let fallbackDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
+
     static func parseDate(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        // Fast zero-allocation ASCII parse for standard XMLTV "yyyyMMddHHmmss [+/-HHMM]" (called 10k-100k+ times)
-        let bytes = Array(trimmed.utf8)
+        let utf8 = raw.utf8
+        var startIdx = utf8.startIndex
+        while startIdx < utf8.endIndex && utf8[startIdx] <= 32 {
+            startIdx = utf8.index(after: startIdx)
+        }
+        guard startIdx < utf8.endIndex else { return nil }
+        // Fast zero-allocation pure-integer epoch conversion for standard XMLTV "yyyyMMddHHmmss [+/-HHMM]"
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(22)
+        var cursor = startIdx
+        while cursor < utf8.endIndex && bytes.count < 24 {
+            bytes.append(utf8[cursor])
+            cursor = utf8.index(after: cursor)
+        }
         if bytes.count >= 14, bytes[0..<14].allSatisfy({ $0 >= 48 && $0 <= 57 }) {
+            @inline(__always)
             func digits(_ start: Int, _ len: Int) -> Int {
                 var v = 0
                 for i in start..<(start + len) { v = v * 10 + Int(bytes[i] - 48) }
@@ -283,49 +473,57 @@ nonisolated enum XMLTVParser {
             let hour = digits(8, 2)
             let minute = digits(10, 2)
             let second = digits(12, 2)
-            var tzOffsetSeconds = 0
-            var idx = 14
-            while idx < bytes.count && bytes[idx] == 32 { idx += 1 }
-            if idx + 5 <= bytes.count, (bytes[idx] == 43 || bytes[idx] == 45),
-               bytes[(idx + 1)..<(idx + 5)].allSatisfy({ $0 >= 48 && $0 <= 57 }) {
-                let sign = bytes[idx] == 45 ? -1 : 1
-                let tzH = digits(idx + 1, 2)
-                let tzM = digits(idx + 3, 2)
-                tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+            if month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 && minute <= 59 && second <= 60 {
+                var tzOffsetSeconds = 0
+                var idx = 14
+                while idx < bytes.count && bytes[idx] == 32 { idx += 1 }
+                if idx + 5 <= bytes.count, (bytes[idx] == 43 || bytes[idx] == 45),
+                   bytes[(idx + 1)..<(idx + 5)].allSatisfy({ $0 >= 48 && $0 <= 57 }) {
+                    let sign = bytes[idx] == 45 ? -1 : 1
+                    let tzH = digits(idx + 1, 2)
+                    let tzM = digits(idx + 3, 2)
+                    tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+                }
+                let y = month <= 2 ? year - 1 : year
+                let era = (y >= 0 ? y : y - 399) / 400
+                let yoe = y - era * 400
+                let mAdj = month > 2 ? month - 3 : month + 9
+                let doy = (153 * mAdj + 2) / 5 + day - 1
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+                let daysSince1970 = era * 146097 + doe - 719468
+                let epoch = Double(daysSince1970 * 86400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds)
+                return Date(timeIntervalSince1970: epoch)
             }
-            var comps = DateComponents()
-            comps.calendar = Calendar(identifier: .gregorian)
-            comps.timeZone = TimeZone(secondsFromGMT: tzOffsetSeconds)
-            comps.year = year
-            comps.month = month
-            comps.day = day
-            comps.hour = hour
-            comps.minute = minute
-            comps.second = second
-            if let date = comps.date { return date }
         }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return formatter.date(from: trimmed)
+        return fallbackDateFormatter.date(from: raw.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private final class XMLTVDelegate: NSObject, XMLParserDelegate {
         let maxPerChannel: Int
         var result: [String: [EPGProgram]] = [:]
+        var channelOrder: [String] = []
+        var displayNamesByID: [String: [String]] = [:]
+        var iconsByID: [String: String] = [:]
 
         private var currentChannel: String?
+        private var currentChannelDefID: String?
+        private var currentDisplayName = ""
         private var currentStart: Date?
         private var currentEnd: Date?
         private var currentTitle = ""
+        private var currentSubtitle = ""
+        private var currentCategory = ""
+        private var currentProgIcon: String?
+        private var currentIsLive = false
         private var currentDesc = ""
         private var activeElement: String?
-        private let cutoffPast = Date().addingTimeInterval(-7 * 86400)
-        private let cutoffFuture = Date().addingTimeInterval(3 * 86400)
+        private let cutoffPast: Date
+        private let cutoffFuture: Date
 
-        init(maxPerChannel: Int) {
+        init(maxPerChannel: Int, now: Date) {
             self.maxPerChannel = maxPerChannel
+            cutoffPast = now.addingTimeInterval(-7 * 86400)
+            cutoffFuture = now.addingTimeInterval(3 * 86400)
         }
 
         func parser(
@@ -336,14 +534,54 @@ nonisolated enum XMLTVParser {
             attributes attributeDict: [String: String] = [:]
         ) {
             let lower = elementName.lowercased()
-            if lower == "programme" {
-                currentChannel = attributeDict["channel"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-                currentStart = attributeDict["start"].flatMap(XMLTVParser.parseDate)
-                currentEnd = attributeDict["stop"].flatMap(XMLTVParser.parseDate)
-                currentTitle = ""
-                currentDesc = ""
-            } else if currentChannel != nil && (lower == "title" || lower == "desc") {
-                activeElement = lower
+            if lower == "channel" {
+                if let cid = attributeDict["id"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !cid.isEmpty {
+                    currentChannelDefID = cid
+                    channelOrder.append(cid)
+                }
+            } else if let cid = currentChannelDefID, lower == "display-name" {
+                _ = cid
+                currentDisplayName = ""
+                activeElement = "display-name"
+            } else if let cid = currentChannelDefID, lower == "icon" {
+                if iconsByID[cid] == nil, let src = attributeDict["src"]?.trimmingCharacters(in: .whitespacesAndNewlines), !src.isEmpty {
+                    iconsByID[cid] = src
+                }
+            } else if lower == "programme" {
+                // Early-reject out-of-window or already-capped programmes BEFORE accumulating child strings
+                if let rawChan = attributeDict["channel"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawChan.isEmpty,
+                   let start = attributeDict["start"].flatMap(XMLTVParser.parseDate),
+                   let end = attributeDict["stop"].flatMap(XMLTVParser.parseDate),
+                   end > start,
+                   end >= cutoffPast,
+                   start <= cutoffFuture {
+                    let key = rawChan.lowercased()
+                    if (result[key]?.count ?? 0) < maxPerChannel {
+                        currentChannel = key
+                        currentStart = start
+                        currentEnd = end
+                        currentTitle = ""
+                        currentSubtitle = ""
+                        currentCategory = ""
+                        currentProgIcon = nil
+                        currentIsLive = false
+                        currentDesc = ""
+                        return
+                    }
+                }
+                currentChannel = nil
+                currentStart = nil
+                currentEnd = nil
+            } else if currentChannel != nil {
+                if lower == "title" || lower == "desc" || lower == "sub-title" || lower == "category" {
+                    activeElement = lower
+                } else if lower == "icon", currentProgIcon == nil,
+                          let src = attributeDict["src"]?.trimmingCharacters(in: .whitespacesAndNewlines), !src.isEmpty {
+                    currentProgIcon = src
+                } else if lower == "live" || lower == "premiere" {
+                    currentIsLive = true
+                }
             }
         }
 
@@ -351,6 +589,12 @@ nonisolated enum XMLTVParser {
             switch activeElement {
             case "title": currentTitle += string
             case "desc": currentDesc += string
+            case "sub-title": currentSubtitle += string
+            case "category":
+                if currentCategory.isEmpty {
+                    currentCategory += string
+                }
+            case "display-name": currentDisplayName += string
             default: break
             }
         }
@@ -362,7 +606,19 @@ nonisolated enum XMLTVParser {
             qualifiedName qName: String?
         ) {
             let lower = elementName.lowercased()
-            if lower == activeElement {
+            if lower == "display-name", let cid = currentChannelDefID, !cid.isEmpty {
+                let rawAlias = currentDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawAlias.isEmpty {
+                    var list = displayNamesByID[cid] ?? []
+                    if !list.contains(rawAlias) { list.append(rawAlias) }
+                    displayNamesByID[cid] = list
+                }
+                currentDisplayName = ""
+                activeElement = nil
+            } else if lower == "channel" {
+                currentChannelDefID = nil
+                currentDisplayName = ""
+            } else if lower == activeElement {
                 activeElement = nil
             } else if lower == "programme" {
                 defer {
@@ -370,25 +626,35 @@ nonisolated enum XMLTVParser {
                     currentStart = nil
                     currentEnd = nil
                     currentTitle = ""
+                    currentSubtitle = ""
+                    currentCategory = ""
+                    currentProgIcon = nil
+                    currentIsLive = false
                     currentDesc = ""
                 }
-                guard let channel = currentChannel, !channel.isEmpty,
+                guard let key = currentChannel, !key.isEmpty,
                       let start = currentStart,
-                      let end = currentEnd,
-                      end > start,
-                      end >= cutoffPast,
-                      start <= cutoffFuture else { return }
+                      let end = currentEnd else { return }
                 let title = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !title.isEmpty else { return }
-                let key = channel.lowercased()
                 if (result[key]?.count ?? 0) >= maxPerChannel { return }
                 let desc = currentDesc.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sub = currentSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cat = currentCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+                let liveFlag = currentIsLive
+                    || title.localizedCaseInsensitiveContains("[live]")
+                    || title.localizedCaseInsensitiveContains("(live)")
+                    || title.localizedCaseInsensitiveContains("live:")
                 let program = EPGProgram(
                     id: "\(key)-\(Int(start.timeIntervalSince1970))",
                     title: title,
                     description: desc,
                     start: start,
-                    end: end
+                    end: end,
+                    subtitle: sub.isEmpty ? nil : sub,
+                    category: cat.isEmpty ? nil : cat,
+                    iconURLString: currentProgIcon,
+                    isLiveBroadcast: liveFlag
                 )
                 result[key, default: []].append(program)
             }
@@ -396,7 +662,955 @@ nonisolated enum XMLTVParser {
     }
 }
 
-// MARK: - Catch-Up TV / Timeshift URL Builder
+// MARK: - Catch-Up TV / Timeshift URL Builder & EPG Channel Matching
+
+nonisolated enum LiveChannelCleaner {
+    /// Returns true for IPTV category-divider placeholder rows such as `"##### UK SPORTS #####"` or `"--- INFO ---"`.
+    static func isSeparatorOrPlaceholder(_ rawName: String) -> Bool {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if trimmed.hasPrefix("###") || trimmed.hasPrefix("===") || trimmed.hasPrefix("---") || trimmed.hasPrefix("***") || trimmed.hasPrefix("•••") {
+            return true
+        }
+        if trimmed.hasSuffix("###") || trimmed.hasSuffix("===") || trimmed.hasSuffix("---") || trimmed.hasSuffix("***") {
+            return true
+        }
+        let lettersAndDigits = trimmed.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.count
+        return lettersAndDigits == 0
+    }
+}
+
+nonisolated struct ChannelFingerprint: Equatable, Hashable, Sendable {
+    var tokens: [String]
+    var numbers: [String]
+    var coreKey: String
+    var compactKey: String
+    var region: String?
+    var timeshift: String?
+    var audioLang: String?
+
+    private static let tldRegionMap: [(suffix: String, region: String)] = [
+        (".bein", "qa"), (".qa", "qa"), (".eg", "eg"), (".sa", "sa"), (".ae", "ae"),
+        (".uk", "uk"), (".gb", "uk"), (".us", "us"), (".ca", "ca"),
+        (".fr", "fr"), (".de", "de"), (".es", "es"), (".tr", "tr")
+    ]
+
+    private static let menaRegions: Set<String> = ["ar", "eg", "sa", "ae", "qa"]
+
+    private static let arabicBrandReplacements: [(String, String)] = [
+        ("القاهرة والناس", " alkahera wal nas "),
+        ("التلفزيون العربي", " alaraby "),
+        ("إم بي سي", " mbc "),
+        ("ام بي سي", " mbc "),
+        ("بي إن سبورت", " bein sports "),
+        ("بي ان سبورت", " bein sports "),
+        ("بي إن", " bein "),
+        ("بي ان", " bein "),
+        ("الكأس", " alkass "),
+        ("الكاس", " alkass "),
+        ("الجزيرة", " aljazeera "),
+        ("العربية", " alarabiya "),
+        ("العربي", " alaraby "),
+        ("أبوظبي", " abu dhabi "),
+        ("ابوظبي", " abu dhabi "),
+        ("ابو ظبي", " abu dhabi "),
+        ("سبيستون", " spacetoon "),
+        ("سبيس تون", " spacetoon "),
+        ("دي إم سي", " dmc "),
+        ("دي ام سي", " dmc "),
+        ("سي بي سي", " cbc "),
+        ("النهار", " alnahar "),
+        ("الحياة", " alhayat "),
+        ("روتانا", " rotana "),
+        ("دبي", " dubai "),
+        ("مصر", " masr "),
+        ("دراما", " drama "),
+        ("أكشن", " action "),
+        ("اكشن", " action "),
+        ("سينما", " cinema "),
+        ("كوميديا", " comedy "),
+        ("كوميدي", " comedy "),
+        ("الرياضية", " sports "),
+        ("رياضية", " sports "),
+        ("سبورت", " sports "),
+        ("الإخبارية", " news "),
+        ("الاخبارية", " news "),
+        ("مباشر", " mubasher "),
+        ("الوثائقية", " documentary "),
+        ("أطفال", " kids "),
+        ("اطفال", " kids ")
+    ]
+
+    private static let droppedWords: Set<String> = [
+        "tv", "channel", "ch", "network", "net", "new", "the", "قناة",
+        "hd", "fhd", "uhd", "sd", "8k", "hevc", "h265", "h264", "x265", "x264",
+        "hdr", "hdr10", "dv", "atmos", "raw", "vip", "low", "lq", "hq", "p2p",
+        "backup", "bk", "alt", "digital", "mono", "stereo", "fullhd", "full",
+        "server", "s1", "s2", "s3", "multi", "feed",
+        "uk", "gb", "gbr", "us", "usa", "ca", "can", "ar", "arab", "arabic",
+        "eg", "egypt", "sa", "ksa", "saudi", "ae", "uae", "qa", "qatar", "mena",
+        "fr", "de", "es", "tr", "en", "eng", "english", "french", "francais"
+    ]
+
+    // Pre-compiled static regexes so 40k+ catalog fingerprinting never recompiles ICU patterns
+    private static let rxPlusShift = try! NSRegularExpression(pattern: #"\+(1|2|24)\b"#)
+    private static let rxEast = try! NSRegularExpression(pattern: #"\beast\b"#)
+    private static let rxWest = try! NSRegularExpression(pattern: #"\bwest\b"#)
+    private static let rxRegionUK = try! NSRegularExpression(pattern: #"\b(?:uk|gb|gbr|british|sky\s*uk|freeview|freesat)\b"#)
+    private static let rxRegionUS = try! NSRegularExpression(pattern: #"\b(?:us|usa|american)\b"#)
+    private static let rxRegionEG = try! NSRegularExpression(pattern: #"\b(?:eg|egypt|masr|مصر)\b"#)
+    private static let rxRegionSA = try! NSRegularExpression(pattern: #"\b(?:sa|ksa|saudi|shahid|ssc|سعود|شاهد)\b"#)
+    private static let rxRegionAE = try! NSRegularExpression(pattern: #"\b(?:ae|uae|dubai|osn|abudhabi|abu\s*dhabi|إمارات|دبي)\b"#)
+    private static let rxRegionQA = try! NSRegularExpression(pattern: #"\b(?:qa|qatar|bein|alkass|قطر|الكأس)\b"#)
+    private static let rxRegionAR = try! NSRegularExpression(pattern: #"\b(?:ar|arab|arabic|mena|عرب)\b"#)
+    private static let rxRegionFR = try! NSRegularExpression(pattern: #"\b(?:fr|france|french|français)\b"#)
+    private static let rxRegionDE = try! NSRegularExpression(pattern: #"\b(?:de|germany|german|deutsch)\b"#)
+    private static let rxRegionTR = try! NSRegularExpression(pattern: #"\b(?:tr|turkey|turkish|türk)\b"#)
+    private static let rxAudioEN = try! NSRegularExpression(pattern: #"(?:^|[\s_\-\[\(\|])(?:english|eng|en)(?:$|[\s_\-\]\)\|\.])"#)
+    private static let rxAudioFR = try! NSRegularExpression(pattern: #"(?:^|[\s_\-\[\(\|])(?:french|français|francais|fr)(?:$|[\s_\-\]\)\|\.])"#)
+    private static let rxAudioAR = try! NSRegularExpression(pattern: #"(?:^|[\s_\-\[\(\|])(?:arabic|arab|ar)(?:$|[\s_\-\]\)\|\.])"#)
+    private static let rx4KToken = try! NSRegularExpression(pattern: #"\b4k\b"#)
+    private static let rx4KBein = try! NSRegularExpression(pattern: #"4k[\-_ ](?:hdr|digital)"#)
+    private static let rxTldStrip = try! NSRegularExpression(
+        pattern: #"\.(?:bein|eg|sa|ae|qa|uk|gb|us|ca|fr|de|es|tr|au|nz|ie|in|it|nl|be|pt|pl|ro|gr|ar|br|mx|za|tv|com|net|org)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let rxCamel1 = try! NSRegularExpression(pattern: #"([a-z])([A-Z])"#)
+    private static let rxCamel2 = try! NSRegularExpression(pattern: #"([A-Z]+)([A-Z][a-z])"#)
+    private static let rxPlusStrip = try! NSRegularExpression(pattern: #"\+(?:1|2|24)\b"#)
+    private static let rxMidEast = try! NSRegularExpression(pattern: #"middle\s+east"#)
+    private static let rxEastWestStrip = try! NSRegularExpression(pattern: #"\b(?:east|west)\b"#)
+    private static let rxPipeBox = try! NSRegularExpression(pattern: #"\|\|[^|]*\|\|"#)
+    private static let rxBracketBox = try! NSRegularExpression(pattern: #"[\[\(\{][^\]\)\}]*[\]\)\}]"#)
+    private static let rxLeadPrefix = try! NSRegularExpression(pattern: #"^\s*[a-z]{2,4}\s*[:|\-–—]\s*"#)
+    private static let rxTechNoise = try! NSRegularExpression(
+        pattern: #"(?:^|[\s_\-\.])(?:2160p|1080p|1080i|720p|576p|480p|360p|8k|4k|uhd|fhd|fullhd|hd|sd|hevc|h\.?265|h\.?264|x265|x264|hdr10\+?|hdr|dv|dolby\s*vision|atmos|50fps|60fps|25fps|30fps|\d{2,4}x\d{2,4}|raw|vip|low|lq|hq|p2p|backup|bk|digital|mono|stereo)(?=$|[\s_\-\.])"#
+    )
+    private static let rxLetterDigit = try! NSRegularExpression(pattern: #"([a-z\u0600-\u06FF])(\d)"#)
+    private static let rxDigitLetter = try! NSRegularExpression(pattern: #"(\d)([a-z\u0600-\u06FF])"#)
+
+    private static let phraseNormalizations: [(String, String)] = [
+        (" sky sp ", " sky sports "),
+        (" epl ", " premier league "),
+        (" pl ", " premier league "),
+        (" f1 ", " formula 1 "),
+        (" nat geo ", " national geographic "),
+        (" bbc one ", " bbc 1 "),
+        (" bbc two ", " bbc 2 "),
+        (" bbc three ", " bbc 3 "),
+        (" bbc four ", " bbc 4 "),
+        (" be in ", " bein "),
+        (" al jazeera ", " aljazeera "),
+        (" al arabiya ", " alarabiya "),
+        (" al araby ", " alaraby "),
+        (" al nahar ", " alnahar "),
+        (" al hayat ", " alhayat "),
+        (" al kahera ", " alkahera "),
+        (" abu dhabi ", " abudhabi "),
+        (" el ", " al ")
+    ]
+
+    @inline(__always)
+    private static func matches(_ rx: NSRegularExpression, in text: String) -> Bool {
+        rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    @inline(__always)
+    private static func replace(_ rx: NSRegularExpression, in text: String, with template: String) -> String {
+        rx.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+    }
+
+    static func regionsAreCompatible(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let l = lhs, let r = rhs else { return true }
+        if l == r { return true }
+        if menaRegions.contains(l) && menaRegions.contains(r) { return true }
+        return false
+    }
+
+    static func build(rawName: String, categoryName: String? = nil, channelIDHint: String? = nil) -> ChannelFingerprint {
+        let idLower = (channelIDHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let catLower = (categoryName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawTrimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawNameLower = rawTrimmed.lowercased()
+        let lowerAll = "\(catLower) \(rawNameLower) \(idLower)"
+        let hasArabic = MediaInfoParser.containsArabic(rawTrimmed)
+
+        // 1. Detect timeshift (+1, +2, +24, East, West) before stripping punctuation
+        var timeshift: String? = nil
+        if rawTrimmed.contains("+"),
+           let m = rxPlusShift.firstMatch(in: rawTrimmed, range: NSRange(rawTrimmed.startIndex..., in: rawTrimmed)),
+           let r = Range(m.range, in: rawTrimmed) {
+            timeshift = "+\(rawTrimmed[r].dropFirst())"
+        } else if idLower.contains("+"),
+                  let m = rxPlusShift.firstMatch(in: idLower, range: NSRange(idLower.startIndex..., in: idLower)),
+                  let r = Range(m.range, in: idLower) {
+            timeshift = "+\(idLower[r].dropFirst())"
+        } else if rawNameLower.contains("east") || rawNameLower.contains("west") {
+            let withoutMiddleEast = rawNameLower.replacingOccurrences(of: "middle east", with: " ")
+            if matches(rxEast, in: withoutMiddleEast) {
+                timeshift = "east"
+            } else if matches(rxWest, in: withoutMiddleEast) {
+                timeshift = "west"
+            }
+        }
+
+        // 2. Detect region & audio language before stripping tags
+        var region: String? = nil
+        for (tld, reg) in tldRegionMap {
+            if idLower.hasSuffix(tld) || rawNameLower.hasSuffix(tld) {
+                region = reg
+                break
+            }
+        }
+        if region == nil {
+            if matches(rxRegionUK, in: lowerAll) { region = "uk" }
+            else if matches(rxRegionUS, in: lowerAll) { region = "us" }
+            else if matches(rxRegionEG, in: lowerAll) { region = "eg" }
+            else if matches(rxRegionSA, in: lowerAll) { region = "sa" }
+            else if matches(rxRegionAE, in: lowerAll) { region = "ae" }
+            else if matches(rxRegionQA, in: lowerAll) { region = "qa" }
+            else if hasArabic || matches(rxRegionAR, in: lowerAll) { region = "ar" }
+            else if matches(rxRegionFR, in: lowerAll) { region = "fr" }
+            else if matches(rxRegionDE, in: lowerAll) { region = "de" }
+            else if matches(rxRegionTR, in: lowerAll) { region = "tr" }
+        }
+
+        var audioLang: String? = nil
+        let rawLower = "\(rawNameLower) \(idLower)"
+        if matches(rxAudioEN, in: rawLower) {
+            audioLang = "en"
+        } else if matches(rxAudioFR, in: rawLower) {
+            audioLang = "fr"
+        } else if hasArabic || matches(rxAudioAR, in: rawLower) {
+            audioLang = "ar"
+        }
+
+        // 3. Handle epgshare01 beIN 4K scraper IDs ("4K-HDR-200x200-1_AR.bein" / "4k_DIGITAL_Mono_EN.bein")
+        var working = rawTrimmed
+        let had4KToken = rawLower.contains("4k") && matches(rx4KToken, in: rawLower)
+        if (idLower.hasSuffix(".bein") || rawNameLower.hasSuffix(".bein")),
+           had4KToken,
+           matches(rx4KBein, in: rawLower) {
+            working = "beIN Sports 4K"
+        }
+
+        // 4. Strip TLD suffixes (.eg, .uk, .bein, etc.) and CamelCase boundaries BEFORE lowercasing
+        if working.contains(".") {
+            working = replace(rxTldStrip, in: working, with: " ")
+        }
+        working = replace(rxCamel1, in: working, with: "$1 $2")
+        working = replace(rxCamel2, in: working, with: "$1 $2")
+
+        var s = working.lowercased()
+
+        // Remove timeshift marker so "+1" isn't confused with channel number "1"
+        if s.contains("+") {
+            s = replace(rxPlusStrip, in: s, with: " ")
+        }
+        if s.contains("east") || s.contains("west") {
+            s = replace(rxMidEast, in: s, with: " mena ")
+            s = replace(rxEastWestStrip, in: s, with: " ")
+        }
+
+        // Strip decorative brackets & leading country prefix ("UK | ", "AR - ", "|| VIP ||")
+        if s.contains("||") {
+            s = replace(rxPipeBox, in: s, with: " ")
+        }
+        if s.contains("[") || s.contains("(") || s.contains("{") {
+            s = replace(rxBracketBox, in: s, with: " ")
+        }
+        s = replace(rxLeadPrefix, in: s, with: " ")
+
+        // Strip technical/resolution/codec tokens BEFORE letter-digit splitting so "1080p"/"h265"/"200x200"/"50fps" never leak numbers
+        s = replace(rxTechNoise, in: s, with: " ")
+
+        // Apply Arabic brand transliterations only when Arabic characters are present
+        if hasArabic {
+            for (ar, lat) in arabicBrandReplacements {
+                if s.contains(ar) {
+                    s = s.replacingOccurrences(of: ar, with: lat)
+                }
+            }
+        }
+
+        // Replace non-alphanumerics with spaces and split letter <-> digit boundaries ("sports1" -> "sports 1", "mbc3" -> "mbc 3")
+        let alnumChars = s.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        s = String(alnumChars)
+        s = replace(rxLetterDigit, in: s, with: "$1 $2")
+        s = replace(rxDigitLetter, in: s, with: "$1 $2")
+
+        // Expand common broadcast abbreviations & number words
+        s = " \(s) "
+        for (src, dst) in phraseNormalizations {
+            if s.contains(src) {
+                s = s.replacingOccurrences(of: src, with: dst)
+            }
+        }
+
+        var rawTokens = s.split(separator: " ").map(String.init)
+        // Normalize "sport" -> "sports", strip leading zeros on numbers ("05" -> "5"), drop filler words
+        var finalTokens: [String] = []
+        var numbers: [String] = []
+        for tok in rawTokens {
+            var clean = tok
+            if clean == "sport" { clean = "sports" }
+            if clean.allSatisfy(\.isNumber) {
+                let stripped = String(clean.drop(while: { $0 == "0" }))
+                clean = stripped.isEmpty ? "0" : stripped
+                finalTokens.append(clean)
+                numbers.append(clean)
+                continue
+            }
+            if droppedWords.contains(clean) { continue }
+            finalTokens.append(clean)
+        }
+
+        // Preserve dedicated "4K" channel identity when no number exists (e.g. "beIN 4K" / "beIN Sports 4K")
+        if had4KToken && numbers.isEmpty && (finalTokens == ["bein"] || finalTokens == ["bein", "sports"] || finalTokens == ["sky", "sports"]) {
+            if finalTokens == ["bein", "sports"] { finalTokens = ["bein"] }
+            finalTokens.append("4k")
+            numbers.append("4k")
+        }
+
+        rawTokens.removeAll(keepingCapacity: false)
+        let coreKey = finalTokens.joined(separator: " ")
+        let compactKey = finalTokens.joined()
+        return ChannelFingerprint(
+            tokens: finalTokens,
+            numbers: numbers,
+            coreKey: coreKey,
+            compactKey: compactKey,
+            region: region,
+            timeshift: timeshift,
+            audioLang: audioLang
+        )
+    }
+}
+
+nonisolated struct PublicEPGPack: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let url: URL
+}
+
+nonisolated enum PublicEPGPackCatalog {
+    static let allPacks: [PublicEPGPack] = [
+        PublicEPGPack(id: "bein-sports", title: "beIN Sports & Alkass", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_BEIN1.xml.gz")!),
+        PublicEPGPack(id: "aljazeera", title: "Al Jazeera Network", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_ALJAZEERA1.xml.gz")!),
+        PublicEPGPack(id: "saudi-mbc", title: "Saudi · MBC · Shahid", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_SA2.xml.gz")!),
+        PublicEPGPack(id: "egypt-mena", title: "Egypt & MENA", url: URL(string: "https://www.open-epg.com/files/egypt.xml.gz")!),
+        PublicEPGPack(id: "uae-osn", title: "UAE · OSN · Dubai", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_AE1.xml.gz")!),
+        PublicEPGPack(id: "qatar", title: "Qatar TV", url: URL(string: "https://www.open-epg.com/files/qatar.xml.gz")!),
+        PublicEPGPack(id: "uk", title: "UK · Sky · TNT · BBC", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_UK1.xml.gz")!),
+        PublicEPGPack(id: "us-sports", title: "US Sports", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_US_SPORTS1.xml.gz")!),
+        PublicEPGPack(id: "us-main", title: "US Networks", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_US2.xml.gz")!),
+        PublicEPGPack(id: "france", title: "France TV", url: URL(string: "https://epg.pw/xmltv/epg_FR.xml.gz")!),
+        PublicEPGPack(id: "germany", title: "Germany TV", url: URL(string: "https://epg.pw/xmltv/epg_DE.xml.gz")!),
+        PublicEPGPack(id: "turkey", title: "Turkey TV", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_TR1.xml.gz")!)
+    ]
+
+    /// Extracts one or more custom XMLTV URLs (supporting comma, semicolon, or whitespace separation).
+    static func parseCustomURLs(from raw: String) -> [URL] {
+        raw.components(separatedBy: CharacterSet(charactersIn: ",;\n\t "))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .compactMap(URL.init(string:))
+            .filter { ["http", "https"].contains($0.scheme?.lowercased() ?? "") }
+    }
+
+    /// Selects lightweight public regional/sports `.xml.gz` packs matching the user's Live categories & language preferences.
+    static func recommendedPacks(
+        liveCategories: [ProviderCategory],
+        sampleLiveItems: [StreamItem] = [],
+        preferredLanguages: [String] = [],
+        maxPacks: Int = 7
+    ) -> [PublicEPGPack] {
+        let catHay = (
+            liveCategories.map { $0.name.lowercased() }
+            + sampleLiveItems.prefix(250).map { $0.name.lowercased() }
+        ).joined(separator: " ")
+        let langSet = Set(preferredLanguages.map { $0.lowercased() })
+
+        var pickedIDs: [String] = []
+        func add(_ id: String) {
+            if !pickedIDs.contains(id) { pickedIDs.append(id) }
+        }
+
+        let hasArabicOrMENA = langSet.contains("ar")
+            || ["arab", "bein", "mbc", "osn", "shahid", "rotana", "egypt", "saudi", "uae", "dubai", "qatar", "alkass", "عرب", "مصر", "شاهد"].contains(where: { catHay.contains($0) })
+        let hasSports = ["sport", "bein", "espn", "sky sport", "tnt", "dazn", "premier", "football", "nba", "ufc", "رياض"].contains(where: { catHay.contains($0) })
+        let hasUK = ["uk", "british", "sky", "bbc", "itv", "tnt"].contains(where: { catHay.contains($0) })
+        let hasUS = langSet.contains("en") || ["us", "usa", "espn", "cnn", "hbo", "nbc", "cbs", "abc", "fox"].contains(where: { catHay.contains($0) })
+
+        if hasSports || hasArabicOrMENA {
+            add("bein-sports")
+        }
+        if hasArabicOrMENA {
+            add("aljazeera")
+            add("saudi-mbc")
+            add("egypt-mena")
+            add("uae-osn")
+        }
+        if hasUK || hasSports {
+            add("uk")
+        }
+        if hasSports || hasUS {
+            add("us-sports")
+        }
+        if hasUS {
+            add("us-main")
+        }
+        if langSet.contains("fr") || catHay.contains("fran") { add("france") }
+        if langSet.contains("de") || catHay.contains("german") || catHay.contains("deutsch") { add("germany") }
+        if langSet.contains("tr") || catHay.contains("turk") || catHay.contains("türk") { add("turkey") }
+
+        if pickedIDs.isEmpty {
+            pickedIDs = ["bein-sports", "uk", "us-sports", "us-main"]
+        }
+
+        let byID = Dictionary(uniqueKeysWithValues: allPacks.map { ($0.id, $0) })
+        return Array(pickedIDs.compactMap { byID[$0] }.prefix(maxPacks))
+    }
+
+    /// Resolves explicit user-selected packs when configured, otherwise falls back to `recommendedPacks`.
+    static func effectivePacks(
+        liveCategories: [ProviderCategory],
+        sampleLiveItems: [StreamItem] = [],
+        preferredLanguages: [String] = [],
+        selectedPackIDs: Set<String> = PublicEPGPackSelectionStore.loadSelectedIDs()
+    ) -> [PublicEPGPack] {
+        if !selectedPackIDs.isEmpty {
+            let explicit = allPacks.filter { selectedPackIDs.contains($0.id) }
+            if !explicit.isEmpty { return explicit }
+        }
+        return recommendedPacks(
+            liveCategories: liveCategories,
+            sampleLiveItems: sampleLiveItems,
+            preferredLanguages: preferredLanguages
+        )
+    }
+}
+
+nonisolated enum PublicEPGPackSelectionStore {
+    private static let key = "ozotv.selectedEPGPacks.v1"
+
+    /// Empty set means "Auto-Detect from catalog & language".
+    static func loadSelectedIDs(
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) -> Set<String> {
+        if let cloudArr = cloud?.array(forKey: key) as? [String], !cloudArr.isEmpty {
+            defaults.set(cloudArr, forKey: key)
+            return Set(cloudArr)
+        }
+        let local = (defaults.array(forKey: key) as? [String]) ?? []
+        return Set(local)
+    }
+
+    static func saveSelectedIDs(
+        _ ids: Set<String>,
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) {
+        let sorted = ids.sorted()
+        defaults.set(sorted, forKey: key)
+        cloud?.set(sorted, forKey: key)
+        cloud?.synchronize()
+    }
+}
+
+nonisolated enum ManualEPGOverrideStore {
+    private static let key = "ozotv.manualEPGOverrides.v1"
+    private static let offsetsKey = "ozotv.channelEPGOffsets.v1"
+
+    /// Builds a fingerprint key shared by `4K`/`UHD`/`FHD`/`HD`/`SD`/`Backup` sibling streams of the exact same channel, region, audio track, and timeshift.
+    static func siblingGroupKey(for item: StreamItem, categoryName: String? = nil) -> String? {
+        guard !LiveChannelCleaner.isSeparatorOrPlaceholder(item.name) else { return nil }
+        let fp = ChannelFingerprint.build(rawName: item.name, categoryName: categoryName, channelIDHint: nil)
+        guard !fp.compactKey.isEmpty else { return nil }
+        return "grp:\(fp.compactKey)|\(fp.numbers.joined(separator: ","))|\(fp.region ?? "")|\(fp.timeshift ?? "")|\(fp.audioLang ?? "")"
+    }
+
+    static func load(
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) -> [String: String] {
+        var merged: [String: String] = [:]
+        if let cloudData = cloud?.data(forKey: key),
+           let cloudDecoded = try? JSONDecoder().decode([String: String].self, from: cloudData) {
+            merged.merge(cloudDecoded) { _, new in new }
+        }
+        if let localData = defaults.data(forKey: key),
+           let localDecoded = try? JSONDecoder().decode([String: String].self, from: localData) {
+            merged.merge(localDecoded) { _, local in local }
+        }
+        return merged
+    }
+
+    static func save(
+        _ overrides: [String: String],
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) {
+        guard let data = try? JSONEncoder().encode(overrides) else { return }
+        defaults.set(data, forKey: key)
+        cloud?.set(data, forKey: key)
+        cloud?.synchronize()
+    }
+
+    static func setOverride(
+        streamID: String,
+        siblingKey: String? = nil,
+        epgChannelID: String?,
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) -> [String: String] {
+        var map = load(defaults: defaults, cloud: cloud)
+        if let epgChannelID, !epgChannelID.isEmpty {
+            map[streamID] = epgChannelID
+            if let siblingKey, !siblingKey.isEmpty {
+                map[siblingKey] = epgChannelID
+            }
+        } else {
+            map.removeValue(forKey: streamID)
+            if let siblingKey, !siblingKey.isEmpty {
+                map.removeValue(forKey: siblingKey)
+            }
+        }
+        save(map, defaults: defaults, cloud: cloud)
+        return map
+    }
+
+    static func resolveOverride(
+        for item: StreamItem,
+        categoryName: String? = nil,
+        in overrides: [String: String]
+    ) -> String? {
+        guard !overrides.isEmpty else { return nil }
+        if let direct = overrides[item.id], !direct.isEmpty {
+            return direct
+        }
+        guard overrides.keys.contains(where: { $0.hasPrefix("grp:") }) else { return nil }
+        if let sibKey = siblingGroupKey(for: item, categoryName: categoryName),
+           let sib = overrides[sibKey], !sib.isEmpty {
+            return sib
+        }
+        return nil
+    }
+
+    // MARK: Per-Channel / Sibling-Group Time-Shift Offsets (in minutes)
+
+    static func loadOffsets(
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) -> [String: Int] {
+        var merged: [String: Int] = [:]
+        if let cloudData = cloud?.data(forKey: offsetsKey),
+           let cloudDecoded = try? JSONDecoder().decode([String: Int].self, from: cloudData) {
+            merged.merge(cloudDecoded) { _, new in new }
+        }
+        if let localData = defaults.data(forKey: offsetsKey),
+           let localDecoded = try? JSONDecoder().decode([String: Int].self, from: localData) {
+            merged.merge(localDecoded) { _, local in local }
+        }
+        return merged
+    }
+
+    static func saveOffsets(
+        _ offsets: [String: Int],
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) {
+        guard let data = try? JSONEncoder().encode(offsets) else { return }
+        defaults.set(data, forKey: offsetsKey)
+        cloud?.set(data, forKey: offsetsKey)
+        cloud?.synchronize()
+    }
+
+    static func setChannelOffset(
+        streamID: String,
+        siblingKey: String? = nil,
+        minutes: Int,
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) -> [String: Int] {
+        var map = loadOffsets(defaults: defaults, cloud: cloud)
+        if minutes != 0 {
+            map[streamID] = minutes
+            if let siblingKey, !siblingKey.isEmpty {
+                map[siblingKey] = minutes
+            }
+        } else {
+            map.removeValue(forKey: streamID)
+            if let siblingKey, !siblingKey.isEmpty {
+                map.removeValue(forKey: siblingKey)
+            }
+        }
+        saveOffsets(map, defaults: defaults, cloud: cloud)
+        return map
+    }
+
+    static func resolveOffset(
+        for item: StreamItem,
+        categoryName: String? = nil,
+        in offsets: [String: Int]
+    ) -> Int {
+        guard !offsets.isEmpty else { return 0 }
+        if let direct = offsets[item.id] { return direct }
+        guard offsets.keys.contains(where: { $0.hasPrefix("grp:") }) else { return 0 }
+        if let sibKey = siblingGroupKey(for: item, categoryName: categoryName),
+           let sib = offsets[sibKey] {
+            return sib
+        }
+        return 0
+    }
+}
+
+nonisolated struct SmartEPGDiskSnapshot: Codable, Sendable {
+    var savedAt: Date
+    var packSignature: String
+    var feed: ParsedXMLTVFeed
+}
+
+nonisolated enum SmartEPGDiskCache {
+    private static let fileName = "ozotv-smart-epg-v2.json"
+    static let ttlSeconds: TimeInterval = 12 * 3600
+
+    static func loadWithMetadata(
+        expectedSignature: String,
+        directory: URL? = nil,
+        now: Date = .now
+    ) -> (feed: ParsedXMLTVFeed, savedAt: Date)? {
+        let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        guard let url = base?.appendingPathComponent(fileName),
+              let data = try? Data(contentsOf: url),
+              let snap = try? JSONDecoder().decode(SmartEPGDiskSnapshot.self, from: data),
+              snap.packSignature == expectedSignature,
+              now.timeIntervalSince(snap.savedAt) < ttlSeconds,
+              !snap.feed.isEmpty else {
+            return nil
+        }
+        return (snap.feed, snap.savedAt)
+    }
+
+    static func load(expectedSignature: String, directory: URL? = nil, now: Date = .now) -> ParsedXMLTVFeed? {
+        loadWithMetadata(expectedSignature: expectedSignature, directory: directory, now: now)?.feed
+    }
+
+    static func save(feed: ParsedXMLTVFeed, signature: String, directory: URL? = nil, now: Date = .now) {
+        guard !feed.isEmpty else { return }
+        let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        guard let url = base?.appendingPathComponent(fileName) else { return }
+        // Prune cached window to [-12h, +36h] and max 36 entries/channel so disk cache stays compact (~1-3 MB)
+        let minEnd = now.addingTimeInterval(-12 * 3600)
+        let maxStart = now.addingTimeInterval(36 * 3600)
+        var prunedPrograms: [String: [EPGProgram]] = [:]
+        prunedPrograms.reserveCapacity(feed.programsByChannelID.count)
+        for (cid, progs) in feed.programsByChannelID {
+            let kept = Array(progs.filter { $0.end >= minEnd && $0.start <= maxStart }.prefix(36))
+            if !kept.isEmpty {
+                prunedPrograms[cid] = kept
+            }
+        }
+        let prunedChannels = feed.channels.filter { prunedPrograms[$0.id] != nil }
+        let snapshot = SmartEPGDiskSnapshot(
+            savedAt: now,
+            packSignature: signature,
+            feed: ParsedXMLTVFeed(programsByChannelID: prunedPrograms, channels: prunedChannels)
+        )
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+}
+
+nonisolated enum SmartEPGLinker {
+    private struct IndexedCandidate: Sendable {
+        let epgID: String
+        let baseID: String
+        let fingerprint: ChannelFingerprint
+    }
+
+    /// Merges multiple `ParsedXMLTVFeed` packs, preferring the feed with richer schedule coverage on ID collisions.
+    static func mergeFeeds(_ feeds: [ParsedXMLTVFeed]) -> ParsedXMLTVFeed {
+        var mergedPrograms: [String: [EPGProgram]] = [:]
+        var descriptorsByID: [String: XMLTVChannelDescriptor] = [:]
+        var order: [String] = []
+
+        for feed in feeds {
+            for (cid, progs) in feed.programsByChannelID where !progs.isEmpty {
+                if let existing = mergedPrograms[cid] {
+                    if progs.count > existing.count {
+                        mergedPrograms[cid] = progs
+                    }
+                } else {
+                    mergedPrograms[cid] = progs
+                }
+            }
+            for ch in feed.channels {
+                if var existing = descriptorsByID[ch.id] {
+                    for dn in ch.displayNames where !existing.displayNames.contains(dn) {
+                        existing.displayNames.append(dn)
+                    }
+                    if existing.iconURLString == nil { existing.iconURLString = ch.iconURLString }
+                    descriptorsByID[ch.id] = existing
+                } else {
+                    descriptorsByID[ch.id] = ch
+                    order.append(ch.id)
+                }
+            }
+        }
+        let finalChannels = order.compactMap { id -> XMLTVChannelDescriptor? in
+            guard mergedPrograms[id] != nil else { return nil }
+            return descriptorsByID[id]
+        }
+        return ParsedXMLTVFeed(programsByChannelID: mergedPrograms, channels: finalChannels)
+    }
+
+    /// Links an entire Live TV catalog (`stream.id -> epgChannelID`) in a single fast background pass.
+    static func linkCatalog(
+        streams: [StreamItem],
+        categories: [ProviderCategory],
+        feed: ParsedXMLTVFeed,
+        iptvOrgAliases: [String: String] = [:],
+        manualOverrides: [String: String] = [:]
+    ) -> [String: String] {
+        guard !streams.isEmpty, !feed.programsByChannelID.isEmpty else { return manualOverrides }
+
+        let catMap = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.name) })
+        let exactIDSet = Set(feed.programsByChannelID.keys)
+        var byBaseID: [String: [String]] = [:]
+        var byCompactKey: [String: [IndexedCandidate]] = [:]
+        var byToken: [String: [Int]] = [:]
+        var allCandidates: [IndexedCandidate] = []
+        allCandidates.reserveCapacity(feed.channels.count * 2)
+
+        func registerCandidate(epgID: String, rawLabel: String) {
+            let fp = ChannelFingerprint.build(rawName: rawLabel, categoryName: nil, channelIDHint: epgID)
+            guard !fp.compactKey.isEmpty else { return }
+            let baseID = epgID.split(separator: ".").first.map(String.init) ?? epgID
+            let cand = IndexedCandidate(epgID: epgID, baseID: baseID, fingerprint: fp)
+            let idx = allCandidates.count
+            allCandidates.append(cand)
+            byCompactKey[fp.compactKey, default: []].append(cand)
+            for tok in Set(fp.tokens) where tok.count >= 3 && !tok.allSatisfy(\.isNumber) {
+                byToken[tok, default: []].append(idx)
+            }
+        }
+
+        for ch in feed.channels where exactIDSet.contains(ch.id) {
+            let baseID = ch.id.split(separator: ".").first.map(String.init) ?? ch.id
+            byBaseID[baseID, default: []].append(ch.id)
+            registerCandidate(epgID: ch.id, rawLabel: ch.id)
+            for dn in ch.displayNames {
+                registerCandidate(epgID: ch.id, rawLabel: dn)
+            }
+        }
+        // Also index any programme channel keys that had no <channel> header
+        let coveredIDs = Set(feed.channels.map(\.id))
+        for orphanID in exactIDSet where !coveredIDs.contains(orphanID) {
+            let baseID = orphanID.split(separator: ".").first.map(String.init) ?? orphanID
+            byBaseID[baseID, default: []].append(orphanID)
+            registerCandidate(epgID: orphanID, rawLabel: orphanID)
+        }
+
+        func scoreCompatibility(streamFP: ChannelFingerprint, cand: IndexedCandidate, aliasTargetID: String?) -> Int {
+            // Hard locks: channel numbers and timeshift (+1/+2/East/West) must NEVER mismatch
+            guard streamFP.numbers == cand.fingerprint.numbers else { return Int.min }
+            guard streamFP.timeshift == cand.fingerprint.timeshift else { return Int.min }
+
+            var score = 100
+            if let aliasTargetID {
+                if cand.epgID == aliasTargetID {
+                    score += 55
+                } else {
+                    let aliasBase = aliasTargetID.split(separator: ".").first.map(String.init) ?? aliasTargetID
+                    if cand.baseID == aliasBase { score += 35 }
+                }
+            }
+            if let sReg = streamFP.region, let cReg = cand.fingerprint.region {
+                if sReg == cReg {
+                    score += 35
+                } else if ChannelFingerprint.regionsAreCompatible(sReg, cReg) {
+                    score += 18
+                } else {
+                    score -= 30
+                }
+            }
+            if let sLang = streamFP.audioLang, let cLang = cand.fingerprint.audioLang {
+                score += (sLang == cLang) ? 24 : -18
+            } else if streamFP.audioLang == nil, cand.fingerprint.audioLang == "ar", streamFP.region == "ar" {
+                score += 10
+            }
+            return score
+        }
+
+        var linked: [String: String] = [:]
+        linked.reserveCapacity(streams.count)
+
+        for stream in streams {
+            let catName = stream.categoryID.flatMap { catMap[$0] }
+            if let manual = ManualEPGOverrideStore.resolveOverride(for: stream, categoryName: catName, in: manualOverrides),
+               exactIDSet.contains(manual) {
+                linked[stream.id] = manual
+                continue
+            }
+            guard !LiveChannelCleaner.isSeparatorOrPlaceholder(stream.name) else { continue }
+
+            // Pass 1: Direct provider epg_channel_id
+            if let rawEpgID = stream.epgChannelID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawEpgID.isEmpty {
+                if exactIDSet.contains(rawEpgID) {
+                    linked[stream.id] = rawEpgID
+                    continue
+                }
+                let base = rawEpgID.split(separator: ".").first.map(String.init) ?? rawEpgID
+                if let baseHits = byBaseID[base], baseHits.count == 1 {
+                    linked[stream.id] = baseHits[0]
+                    continue
+                }
+            }
+
+            let streamFP = ChannelFingerprint.build(
+                rawName: stream.name,
+                categoryName: catName,
+                channelIDHint: stream.epgChannelID
+            )
+            guard !streamFP.compactKey.isEmpty else { continue }
+
+            // Resolve iptv-org alias target ID if available (bridges Arabic <-> English & brand synonyms)
+            let aliasTargetID: String? = iptvOrgAliases[streamFP.coreKey]
+                ?? iptvOrgAliases[streamFP.compactKey]
+                ?? iptvOrgAliases[ChannelLogoCatalog.normalize(stream.name)]
+
+            if let aliasTargetID, exactIDSet.contains(aliasTargetID), streamFP.timeshift == nil {
+                linked[stream.id] = aliasTargetID
+                continue
+            }
+
+            // Pass 2: Exact compactKey match (+ alias-bridged compactKey) with region/timeshift/language scoring
+            var pool = byCompactKey[streamFP.compactKey] ?? []
+            if let aliasTargetID {
+                let aliasFP = ChannelFingerprint.build(rawName: aliasTargetID, channelIDHint: aliasTargetID)
+                if !aliasFP.compactKey.isEmpty, aliasFP.compactKey != streamFP.compactKey {
+                    pool.append(contentsOf: byCompactKey[aliasFP.compactKey] ?? [])
+                }
+            }
+
+            if !pool.isEmpty {
+                var bestID: String?
+                var bestScore = Int.min
+                for cand in pool {
+                    let sc = scoreCompatibility(streamFP: streamFP, cand: cand, aliasTargetID: aliasTargetID)
+                    if sc > bestScore {
+                        bestScore = sc
+                        bestID = cand.epgID
+                    }
+                }
+                if let bestID, bestScore >= 75 {
+                    linked[stream.id] = bestID
+                    continue
+                }
+            }
+
+            // Pass 3: High-confidence token-Jaccard match with strict number + timeshift + compatible-region lock
+            guard streamFP.tokens.count >= 2 else { continue }
+            var candidateCounts: [Int: Int] = [:]
+            let nonNumStreamTokens = Set(streamFP.tokens.filter { !$0.allSatisfy(\.isNumber) && $0 != "sports" })
+            guard !nonNumStreamTokens.isEmpty else { continue }
+
+            for tok in nonNumStreamTokens {
+                if let postings = byToken[tok], postings.count <= 80 {
+                    for idx in postings {
+                        candidateCounts[idx, default: 0] += 1
+                    }
+                }
+            }
+
+            let streamTokenSet = Set(streamFP.tokens)
+            var bestFuzzyID: String?
+            var bestFuzzyScore = Int.min
+            for (candIdx, _) in candidateCounts {
+                let cand = allCandidates[candIdx]
+                guard streamFP.numbers == cand.fingerprint.numbers,
+                      streamFP.timeshift == cand.fingerprint.timeshift,
+                      ChannelFingerprint.regionsAreCompatible(streamFP.region, cand.fingerprint.region) else {
+                    continue
+                }
+                let candSet = Set(cand.fingerprint.tokens)
+                let inter = streamTokenSet.intersection(candSet).count
+                let union = streamTokenSet.union(candSet).count
+                guard union > 0 else { continue }
+                let jaccard = Double(inter) / Double(union)
+                guard jaccard >= 0.72 else { continue }
+                let baseScore = scoreCompatibility(streamFP: streamFP, cand: cand, aliasTargetID: aliasTargetID)
+                guard baseScore > Int.min else { continue }
+                let total = baseScore + Int(jaccard * 40.0)
+                if total > bestFuzzyScore {
+                    bestFuzzyScore = total
+                    bestFuzzyID = cand.epgID
+                }
+            }
+            if let bestFuzzyID, bestFuzzyScore >= 105 {
+                linked[stream.id] = bestFuzzyID
+            }
+        }
+
+        return linked
+    }
+}
+
+nonisolated enum EPGChannelMatcher {
+    /// Builds the standard Xtream Codes `xmltv.php` feed URL when no custom XMLTV URL is configured.
+    static func xtreamXMLTVURL(for credentials: ProviderCredentials) -> URL? {
+        let clean = credentials.normalized
+        guard !clean.isM3U,
+              !clean.username.isEmpty,
+              !clean.password.isEmpty,
+              let base = URL(string: clean.server),
+              var comps = URLComponents(url: base.appendingPathComponent("xmltv.php"), resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "username", value: clean.username),
+            URLQueryItem(name: "password", value: clean.password)
+        ]
+        return comps.url
+    }
+
+    /// Resolves XMLTV EPG listings for a stream using pre-linked SmartEPGLinker map first, then fallback normalized keys.
+    static func matchPrograms(
+        for item: StreamItem,
+        in xmltvMap: [String: [EPGProgram]],
+        linkedChannelID: String? = nil
+    ) -> [EPGProgram]? {
+        guard !xmltvMap.isEmpty else { return nil }
+        if let linked = linkedChannelID, let hit = xmltvMap[linked], !hit.isEmpty {
+            return hit
+        }
+        if let rawID = item.epgChannelID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawID.isEmpty {
+            if let hit = xmltvMap[rawID], !hit.isEmpty { return hit }
+            let baseID = rawID.split(separator: ".").first.map(String.init) ?? rawID
+            if !baseID.isEmpty, let hit = xmltvMap[baseID], !hit.isEmpty { return hit }
+            let normID = ChannelLogoCatalog.normalize(rawID)
+            if !normID.isEmpty, let hit = xmltvMap[normID], !hit.isEmpty { return hit }
+        }
+        let lowerName = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let hit = xmltvMap[lowerName], !hit.isEmpty { return hit }
+
+        let canonical = TitleDeduplicator.canonicalKey(for: item.name)
+        if !canonical.isEmpty {
+            if let hit = xmltvMap[canonical], !hit.isEmpty { return hit }
+            let normCanon = ChannelLogoCatalog.normalize(canonical)
+            if !normCanon.isEmpty, let hit = xmltvMap[normCanon], !hit.isEmpty { return hit }
+        }
+
+        let normalized = ChannelLogoCatalog.normalize(item.name)
+        if !normalized.isEmpty, let hit = xmltvMap[normalized], !hit.isEmpty {
+            return hit
+        }
+        return nil
+    }
+}
 
 nonisolated enum CatchUpURLBuilder {
     static func isEligible(_ program: EPGProgram, for item: StreamItem, now: Date = .now) -> Bool {
@@ -713,24 +1927,34 @@ nonisolated struct HandoffPlaybackPayload: Codable, Equatable, Sendable {
 nonisolated enum NearbySyncMessage: Equatable, Sendable {
     case credentials(ProviderCredentials)
     case handoff(HandoffPlaybackPayload)
+    case companionCommand(CompanionCommand)
+    case companionStatus(CompanionNowPlayingState)
 }
 
 nonisolated struct NearbySyncEnvelope: Codable, Sendable {
     enum Kind: String, Codable, Sendable {
         case credentials
         case handoff
+        case companionCommand
+        case companionStatus
     }
 
     var kind: Kind
     var credentials: ProviderCredentials?
     var handoff: HandoffPlaybackPayload?
+    var companionCommand: CompanionCommand?
+    var companionStatus: CompanionNowPlayingState?
 
     static func encode(_ message: NearbySyncMessage) -> Data? {
         switch message {
         case .credentials(let creds):
-            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .credentials, credentials: creds.normalized, handoff: nil))
+            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .credentials, credentials: creds.normalized))
         case .handoff(let payload):
-            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .handoff, credentials: nil, handoff: payload))
+            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .handoff, handoff: payload))
+        case .companionCommand(let cmd):
+            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .companionCommand, companionCommand: cmd))
+        case .companionStatus(let status):
+            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .companionStatus, companionStatus: status))
         }
     }
 
@@ -744,6 +1968,14 @@ nonisolated struct NearbySyncEnvelope: Codable, Sendable {
             case .handoff:
                 if let handoff = envelope.handoff {
                     return .handoff(handoff)
+                }
+            case .companionCommand:
+                if let cmd = envelope.companionCommand {
+                    return .companionCommand(cmd)
+                }
+            case .companionStatus:
+                if let status = envelope.companionStatus {
+                    return .companionStatus(status)
                 }
             }
         }
@@ -848,6 +2080,11 @@ nonisolated enum MultiViewLayout: String, CaseIterable, Identifiable, Codable, S
 
     var id: String { rawValue }
 
+    static func forChannelCount(_ count: Int) -> Self {
+        if count >= 4 { return .quad }
+        return count == 3 ? .mainPlusTwo : .sideBySide
+    }
+
     var slotCount: Int {
         switch self {
         case .sideBySide: return 2
@@ -877,7 +2114,9 @@ nonisolated enum SubtitleSearchService {
         let SubDownloadLink: String?
     }
 
-    static func search(query: String, imdbID: String? = nil, languageCode: String = "all") async -> [ExternalSubtitleResult] {
+    static func search(
+        query: String, imdbID: String? = nil, languageCode: String = "all", session: URLSession = .shared
+    ) async -> [ExternalSubtitleResult] {
         let cleanedQuery = MediaInfoParser.cleanTitleForLookup(query)
         let iso3 = iso6392Code(for: languageCode)
 
@@ -902,7 +2141,7 @@ nonisolated enum SubtitleSearchService {
         request.setValue("OzOTVPlayer v1.1", forHTTPHeaderField: "User-Agent")
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
             let rows = try JSONDecoder().decode([OSResult].self, from: data)
             return rows.prefix(20).compactMap { row in
@@ -924,10 +2163,12 @@ nonisolated enum SubtitleSearchService {
         }
     }
 
-    static func downloadToTempFile(from url: URL, preferredExtension: String = "srt") async throws -> URL {
+    static func downloadToTempFile(
+        from url: URL, preferredExtension: String = "srt", session: URLSession = .shared
+    ) async throws -> URL {
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("OzOTVPlayer v1.1", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw URLError(.badServerResponse)
         }
@@ -1068,8 +2309,25 @@ nonisolated enum TraktScrobbler {
         progressPercent: Double,
         config: TraktConfig
     ) async {
-        guard config.isReady else { return }
-        guard let url = URL(string: "https://api.trakt.tv/scrobble/\(action.rawValue)") else { return }
+        guard let request = request(
+            action: action, title: title, imdbID: imdbID, isEpisode: isEpisode, season: season, episode: episode,
+            progressPercent: progressPercent, config: config
+        ) else { return }
+        _ = try? await URLSession.shared.data(for: request)
+    }
+
+    static func request(
+        action: Action,
+        title: String,
+        imdbID: String?,
+        isEpisode: Bool,
+        season: Int?,
+        episode: Int?,
+        progressPercent: Double,
+        config: TraktConfig
+    ) -> URLRequest? {
+        guard config.isReady,
+              let url = URL(string: "https://api.trakt.tv/scrobble/\(action.rawValue)") else { return nil }
 
         var payload: [String: Any] = [
             "progress": min(max(progressPercent, 0), 100)
@@ -1089,7 +2347,7 @@ nonisolated enum TraktScrobbler {
             payload["movie"] = movie
         }
 
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.httpMethod = "POST"
         req.httpBody = body
@@ -1097,7 +2355,7 @@ nonisolated enum TraktScrobbler {
         req.setValue("2", forHTTPHeaderField: "trakt-api-version")
         req.setValue(config.clientID.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "trakt-api-key")
         req.setValue("Bearer \(config.accessToken.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        _ = try? await URLSession.shared.data(for: req)
+        return req
     }
 }
 

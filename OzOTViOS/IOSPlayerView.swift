@@ -107,6 +107,7 @@ private final class IOSVLCPiPDrawableProxy: NSObject, VLCDrawable, VLCPictureInP
 
 private struct IOSVLCPlayerSurface: UIViewRepresentable {
     let player: VLCMediaPlayer
+    let onGeometryReady: (OzVLCAutoLayoutView) -> Void
     let onPiPReady: ((any VLCPictureInPictureWindowControlling)?) -> Void
 
     final class Coordinator {
@@ -115,18 +116,30 @@ private struct IOSVLCPlayerSurface: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .black
+    func makeUIView(context: Context) -> OzVLCAutoLayoutView {
+        let view = OzVLCAutoLayoutView()
+        view.onVideoSubviewAttachedOrResized = { [weak view] in
+            if let view {
+                onGeometryReady(view)
+            }
+        }
         let proxy = context.coordinator.proxy
         proxy.containerView = view
         proxy.controller.player = player
         proxy.onPiPReady = onPiPReady
         player.drawable = proxy
+        DispatchQueue.main.async {
+            onGeometryReady(view)
+        }
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: OzVLCAutoLayoutView, context: Context) {
+        uiView.onVideoSubviewAttachedOrResized = { [weak uiView] in
+            if let uiView {
+                onGeometryReady(uiView)
+            }
+        }
         let proxy = context.coordinator.proxy
         proxy.containerView = uiView
         proxy.controller.player = player
@@ -223,12 +236,19 @@ struct IOSPlayerView: View {
     @State private var audioBoostPercent: Int = 100
     @State private var deinterlaceMode: String = "auto"
     @State private var forceSoftwareDecoder: Bool = false
+    @State private var activeVariantItem: StreamItem?
+    @State private var failedVariantIDs: Set<String> = []
     @State private var isScreenLocked = false
     @State private var showUnlockButton = false
     @State private var unlockHideTask: Task<Void, Never>?
     @State private var liveEPG: [EPGProgram] = []
+    @State private var catchUpStartOverURL: URL?
     @State private var mediaInfo: MediaInfoDetails?
     @State private var isLoadingInfo = false
+    @State private var selectedInSightPerson: InSightPerson?
+    @State private var iosDrawableView: OzVLCAutoLayoutView?
+    @State private var didSyncIOSVideoGeometry = false
+    @State private var lastObservedIOSVideoSize: CGSize = .zero
 
     init(
         session: IOSPlaybackSession,
@@ -313,7 +333,19 @@ struct IOSPlayerView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                IOSVLCPlayerSurface(player: player) { controller in
+                IOSVLCPlayerSurface(
+                    player: player,
+                    onGeometryReady: { container in
+                        iosDrawableView = container
+                        if player.hasVideoOut {
+                            OzVLCPlayerConfig.syncVideoOutputGeometry(
+                                player: player,
+                                aspectRatio: aspectMode,
+                                drawableView: container
+                            )
+                        }
+                    }
+                ) { controller in
                     pipController = controller
                     controller?.stateChangeEventHandler = { started in
                         DispatchQueue.main.async {
@@ -508,6 +540,7 @@ struct IOSPlayerView: View {
             configureAudioSession()
             configureRemoteCommands()
             loadAndPlay(currentItem, initialStartOverride: session.startSecondsOverride)
+            loadInfoIfNeeded()
             startPolling()
             scheduleHUDHide()
         }
@@ -541,6 +574,22 @@ struct IOSPlayerView: View {
         .sheet(isPresented: $showChaptersSheet) { chaptersSheet }
         .sheet(isPresented: $showExternalSubtitlesSheet) { externalSubtitlesSheet }
         .sheet(isPresented: $showSendToTVSheet) { sendToTVSheet }
+        .sheet(item: $selectedInSightPerson) { person in
+            let matches = InSightEngine.relatedTitles(
+                for: person.name,
+                excludingItemID: currentItem.id,
+                items: store.items,
+                mediaInfoCache: store.mediaInfoCache,
+                hiddenCategoryKeys: userStore.hiddenCategoryKeys
+            )
+            InSightPersonCatalogSheet(person: person, matches: matches) { sec, chosen in
+                if sec == .movies {
+                    switchItem(chosen)
+                }
+            }
+            .environment(\.appLanguage, lang)
+            .environment(\.ozTheme, theme)
+        }
         .onChange(of: showTracksSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showOptionsSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showInfoSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
@@ -827,25 +876,58 @@ struct IOSPlayerView: View {
 
                 Spacer()
 
-                // Bottom Bar: Timecode / Live + Fullscreen Rotate -> Red Scrubber -> Quick Action Pills
+                // Bottom Bar: InSight Pause Strip -> Timecode / Live + Fullscreen Rotate -> Red Scrubber -> Quick Action Pills
                 VStack(spacing: 10) {
+                    if !isPlaying && !isLive && !isLoadingStream {
+                        InSightPauseStrip(
+                            info: mediaInfo,
+                            endsAtText: durationSeconds > currentSeconds
+                                ? OzMatchAndClockEngine.endsAtClockString(remainingSeconds: durationSeconds - currentSeconds)
+                                : nil,
+                            compact: true
+                        ) { person in
+                            selectedInSightPerson = person
+                        }
+                    }
+
                     HStack(alignment: .center) {
                         if isLive {
-                            Button {
-                                loadAndPlay(currentItem, initialStartOverride: nil)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(liveEdge.lagSeconds < 4 ? youtubeRed : Color.orange)
-                                        .frame(width: 8, height: 8)
-                                    Text(liveEdge.lagSeconds < 4 ? t("LIVE") : t("Go Live"))
-                                        .font(.caption.weight(.bold))
+                            HStack(spacing: 8) {
+                                Button {
+                                    catchUpStartOverURL = nil
+                                    loadAndPlay(currentItem, initialStartOverride: nil)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill((catchUpStartOverURL == nil && liveEdge.lagSeconds < 4) ? youtubeRed : Color.orange)
+                                            .frame(width: 8, height: 8)
+                                        Text(catchUpStartOverURL != nil ? "Back to Live" : (liveEdge.lagSeconds < 4 ? t("LIVE") : t("Go Live")))
+                                            .font(.caption.weight(.bold))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(.black.opacity(0.50), in: Capsule())
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(.black.opacity(0.50), in: Capsule())
+                                .foregroundStyle(.white)
+
+                                if catchUpStartOverURL == nil,
+                                   let cur = EPGNowNext.resolve(from: liveEPG).current,
+                                   Date.now.timeIntervalSince(cur.start) >= 120,
+                                   CatchUpURLBuilder.isEligible(cur, for: currentItem),
+                                   let cuURL = CatchUpURLBuilder.buildURL(for: currentItem, program: cur, credentials: credentials) {
+                                    Button {
+                                        catchUpStartOverURL = cuURL
+                                        loadAndPlay(currentItem, initialStartOverride: nil)
+                                    } label: {
+                                        Label("Start Over", systemImage: "arrow.counterclockwise")
+                                            .font(.caption.weight(.bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 4)
+                                            .background(.white.opacity(0.18), in: Capsule())
+                                    }
+                                    .foregroundStyle(.white)
+                                }
                             }
-                            .foregroundStyle(.white)
                         } else {
                             HStack(spacing: 4) {
                                 Text(PlaybackClock.format(isScrubbing ? scrubValue : currentSeconds))
@@ -1461,11 +1543,16 @@ struct IOSPlayerView: View {
                     Picker(t("Aspect Ratio"), selection: $aspectMode) {
                         Text(t("Auto (Default)")).tag("default")
                         Text("16:9").tag("16:9")
+                        Text("Fill / Crop 16:9").tag("crop16:9")
                         Text("4:3").tag("4:3")
                         Text("21:9").tag("21:9")
                     }
                     .onChange(of: aspectMode) { _, newValue in
-                        player.videoAspectRatio = newValue == "default" ? nil : newValue
+                        OzVLCPlayerConfig.syncVideoOutputGeometry(
+                            player: player,
+                            aspectRatio: newValue,
+                            drawableView: iosDrawableView
+                        )
                     }
                 }
 
@@ -1504,6 +1591,37 @@ struct IOSPlayerView: View {
                         .pickerStyle(.segmented)
                         .onChange(of: playbackSpeed) { _, newValue in
                             player.rate = Float(newValue)
+                        }
+                    }
+                }
+
+                let siblingVariants = store.stackedVariants(for: currentItem, in: session.section)
+                if siblingVariants.count > 1 {
+                    Section(t("Source / Quality")) {
+                        let activeID = activeVariantItem?.id ?? currentItem.id
+                        ForEach(siblingVariants) { variant in
+                            Button {
+                                activeVariantItem = variant.item
+                                failedVariantIDs = []
+                                showOptionsSheet = false
+                                loadAndPlay(
+                                    currentItem,
+                                    initialStartOverride: isLive ? nil : currentSeconds,
+                                    silentReconnect: true
+                                )
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(variant.qualityLabel).font(.subheadline.weight(.semibold))
+                                        Text(variant.item.name).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if variant.item.id == activeID {
+                                        Image(systemName: "checkmark").foregroundStyle(theme.accent)
+                                    }
+                                }
+                            }
+                            .foregroundStyle(.primary)
                         }
                     }
                 }
@@ -1677,6 +1795,8 @@ struct IOSPlayerView: View {
             subtitleDelayMs = 0
             if item.id != currentItem.id {
                 forceFullQuality = false
+                activeVariantItem = nil
+                failedVariantIDs = []
             }
         }
         player.stop()
@@ -1699,9 +1819,9 @@ struct IOSPlayerView: View {
         let directURL = urlProvider(item)
         let isLocalDownload = directURL?.isFileURL == true
         isPlayingLocalFile = isLocalDownload
-        let lowDataMatch = (!isLocalDownload && isUsingLowData) ? store.lowDataVariant(for: item, in: session.section) : nil
-        let targetPlayable = lowDataMatch?.item ?? item
-        let resolvedURL = isLocalDownload ? directURL : (urlProvider(targetPlayable) ?? directURL)
+        let lowDataMatch = (!isLocalDownload && activeVariantItem == nil && isUsingLowData) ? store.lowDataVariant(for: item, in: session.section) : nil
+        let targetPlayable = activeVariantItem ?? lowDataMatch?.item ?? item
+        let resolvedURL = catchUpStartOverURL ?? (isLocalDownload ? directURL : (urlProvider(targetPlayable) ?? directURL))
         activeLowDataQualityLabel = (lowDataMatch != nil && urlProvider(targetPlayable) != nil) ? lowDataMatch?.qualityLabel : nil
 
         guard let url = resolvedURL, let media = VLCMedia(url: url) else {
@@ -1729,8 +1849,9 @@ struct IOSPlayerView: View {
             media.addOption(":file-caching=600")
         }
 
+        didSyncIOSVideoGeometry = false
+        lastObservedIOSVideoSize = .zero
         player.media = media
-        player.videoAspectRatio = aspectMode == "default" ? nil : aspectMode
         player.rate = isLive ? 1.0 : Float(playbackSpeed)
         player.currentAudioPlaybackDelay = audioDelayMs * 1000
         if subtitleDelayMs != 0 {
@@ -1738,6 +1859,20 @@ struct IOSPlayerView: View {
         }
         player.play()
         OzVLCPlayerConfig.applyRuntimeSettings(to: player, settings: effectiveSettings, isLive: isLive)
+        Task { @MainActor in
+            for delayMs in [250, 750] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                if player.hasVideoOut {
+                    OzVLCPlayerConfig.syncVideoOutputGeometry(
+                        player: player,
+                        aspectRatio: aspectMode,
+                        drawableView: iosDrawableView
+                    )
+                    didSyncIOSVideoGeometry = true
+                    lastObservedIOSVideoSize = player.videoSize
+                }
+            }
+        }
         if isLive {
             userStore.recordLiveChannelTune(item.id)
         } else {
@@ -1768,12 +1903,7 @@ struct IOSPlayerView: View {
 
         if isLive {
             Task {
-                liveEPG = await store.fetchShortEPG(
-                    streamID: item.streamID ?? item.id,
-                    server: credentials.server,
-                    username: credentials.username,
-                    password: credentials.password
-                )
+                liveEPG = await store.fetchFullEPG(for: item, credentials: credentials)
             }
         }
         updateNowPlayingInfo()
@@ -1781,6 +1911,7 @@ struct IOSPlayerView: View {
 
     private func switchItem(_ next: StreamItem) {
         saveProgress(force: true)
+        catchUpStartOverURL = nil
         loadAndPlay(next, initialStartOverride: 0)
         scheduleHUDHide()
     }
@@ -1944,6 +2075,18 @@ struct IOSPlayerView: View {
                 loadAndPlay(currentItem, initialStartOverride: isLive ? nil : currentSeconds, silentReconnect: true)
             }
         } else {
+            // Phase B: Automatic Sibling-Feed Failover before surfacing stream error
+            let activeID = activeVariantItem?.id ?? currentItem.id
+            failedVariantIDs.insert(activeID)
+            let variants = store.stackedVariants(for: currentItem, in: session.section)
+            if let backup = variants.first(where: { !failedVariantIDs.contains($0.item.id) }) {
+                activeVariantItem = backup.item
+                reconnectAttempt = 0
+                reconnectFailed = false
+                reconnectMessage = L10n.format("Switching to {1} backup…", backup.qualityLabel, language: lang)
+                loadAndPlay(currentItem, initialStartOverride: isLive ? nil : currentSeconds, silentReconnect: true)
+                return
+            }
             reconnectTask = nil
             reconnectFailed = true
             reconnectMessage = t("Stream interrupted")
@@ -2042,6 +2185,15 @@ struct IOSPlayerView: View {
                 }
                 if playing {
                     isLoadingStream = false
+                    if player.hasVideoOut && (!didSyncIOSVideoGeometry || player.videoSize != lastObservedIOSVideoSize) {
+                        OzVLCPlayerConfig.syncVideoOutputGeometry(
+                            player: player,
+                            aspectRatio: aspectMode,
+                            drawableView: iosDrawableView
+                        )
+                        didSyncIOSVideoGeometry = true
+                        lastObservedIOSVideoSize = player.videoSize
+                    }
                     if reconnectAttempt > 0 || reconnectFailed || reconnectMessage != nil {
                         reconnectAttempt = 0
                         reconnectFailed = false
