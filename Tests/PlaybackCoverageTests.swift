@@ -12,6 +12,7 @@ enum PlaybackCoverageTests {
         try await testExternalSubtitles()
         try testSmartEPGAutoLinker()
         try await testTopShelfArtworkResolver()
+        try await testPersonFilmographyResolver()
     }
 
     private static func testCompressedGuide() {
@@ -670,6 +671,53 @@ enum PlaybackCoverageTests {
         precondition(enriched.entries[1].artworkURL?.absoluteString == "https://upload.wikimedia.org/wikipedia/ar/5/5d/hashashin.jpg",
                      "Rescue Arabic series poster via ar.wikipedia.org pageimages (pilicense=any) sorted by search rank: got \(String(describing: enriched.entries[1].artworkURL))")
     }
+
+    private static func testPersonFilmographyResolver() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FilmographyFixtureProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let resolver = PersonFilmographyResolver()
+        let titles = await resolver.fetchFilmographyTitles(for: "Pedro Pascal", session: session)
+        precondition(titles.contains("Gladiator II") && titles.contains("The Last of Us") && !titles.contains("Academy Award for Best Actor"),
+                     "Combine Wikipedia filmography links and TVMaze cast credits while filtering award noise: got \(titles)")
+    }
+}
+
+private final class FilmographyFixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let q = url.query ?? ""
+        var status = 200
+        var body = Data("{}".utf8)
+        switch (url.host ?? "", url.path) {
+        case ("en.wikipedia.org", "/w/api.php") where q.contains("list=search"):
+            body = Data(#"{"query":{"search":[{"title":"Pedro Pascal filmography"}]}}"#.utf8)
+        case ("en.wikipedia.org", "/w/api.php") where q.contains("prop=links"):
+            body = Data(#"{"parse":{"links":[{"ns":0,"*":"Gladiator II (film)"},{"ns":0,"*":"Academy Award for Best Actor"}]}}"#.utf8)
+        case ("api.tvmaze.com", "/search/people"):
+            body = Data(#"[{"person":{"id":77,"name":"Pedro Pascal"}}]"#.utf8)
+        case ("api.tvmaze.com", "/people/77/castcredits"):
+            body = Data(#"[{"_embedded":{"show":{"name":"The Last of Us"}}}]"#.utf8)
+        case ("api.tvmaze.com", "/people/77/crewcredits"):
+            body = Data("[]".utf8)
+        default:
+            status = 404
+        }
+        let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class TopShelfArtworkFixtureProtocol: URLProtocol, @unchecked Sendable {

@@ -211,6 +211,7 @@ struct IOSMovieDetailView: View {
     let credentials: ProviderCredentials
     let appSettings: AppSettings
     let onPlay: (StreamItem, [StreamItem], Double?) -> Void
+    var onSelectPerson: (InSightPerson) -> Void = { _ in }
     let onRequirePIN: (@escaping () -> Void) -> Void
 
     @State private var info: MediaInfoDetails?
@@ -264,6 +265,9 @@ struct IOSMovieDetailView: View {
                                 .foregroundStyle(.white)
                             HStack(spacing: 8) {
                                 if let year = info?.releaseYear { Text(year) }
+                                if let country = info?.country, !country.isEmpty {
+                                    Text(country).lineLimit(1)
+                                }
                                 if let rating = info?.rating ?? TopShelfEntry.formatRating(movie.rating) {
                                     Label(rating, systemImage: "star.fill").foregroundStyle(.yellow)
                                 }
@@ -408,16 +412,32 @@ struct IOSMovieDetailView: View {
                         if let plot = info.plot {
                             Text(plot).font(.body).foregroundStyle(.white.opacity(0.88))
                         }
-                        if let cast = info.cast {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(t("Cast")).font(.caption.weight(.bold)).foregroundStyle(.secondary)
-                                Text(cast).font(.footnote).foregroundStyle(.white.opacity(0.75))
-                            }
-                        }
-                        if let director = info.director {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(t("Director")).font(.caption.weight(.bold)).foregroundStyle(.secondary)
-                                Text(director).font(.footnote).foregroundStyle(.white.opacity(0.75))
+                        let creditedPeople = InSightEngine.extractPeople(from: info)
+                        if !creditedPeople.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Cast & Crew").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(creditedPeople) { person in
+                                            Button {
+                                                onSelectPerson(person)
+                                            } label: {
+                                                HStack(spacing: 6) {
+                                                    Image(systemName: person.role == .director ? "megaphone.fill" : "person.fill")
+                                                        .font(.caption2.weight(.bold))
+                                                        .foregroundStyle(theme.accent)
+                                                    Text(person.name)
+                                                        .font(.caption.weight(.semibold))
+                                                        .foregroundStyle(.white)
+                                                }
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 7)
+                                                .background(Color.white.opacity(0.09), in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
                             }
                         }
                         if let guide = info.parentsGuide, guide.hasContent {
@@ -438,6 +458,49 @@ struct IOSMovieDetailView: View {
                         }
                     }
                     .padding(.horizontal)
+                }
+
+                let relatedMovies = store.moreLikeThis(
+                    for: movie,
+                    section: .movies,
+                    anchorInfo: info,
+                    hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                    kidsMode: userStore.activeProfile.isKids,
+                    limit: 12
+                )
+                if !relatedMovies.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("More Like This")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 12) {
+                                ForEach(relatedMovies) { related in
+                                    let art = store.bestArtworkURLs(for: related, in: .movies)
+                                    NavigationLink(value: IOSMovieRoute(movie: related, queue: relatedMovies)) {
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            IOSArtworkImage(
+                                                url: art.first,
+                                                fallbackURLs: Array(art.dropFirst()),
+                                                title: related.name,
+                                                aspectRatio: 2 / 3
+                                            )
+                                            .frame(width: 112)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            Text(TopShelfEntry.cleanDisplayTitle(related.name))
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                                .frame(width: 112, alignment: .leading)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal)
+                        }
+                    }
                 }
             }
             .padding(.bottom, 28)
@@ -482,6 +545,7 @@ struct IOSSeriesDetailView: View {
     let credentials: ProviderCredentials
     let appSettings: AppSettings
     let onPlayEpisode: (StreamItem, String, [StreamItem], Double?) -> Void
+    var onSelectPerson: (InSightPerson) -> Void = { _ in }
     let onRequirePIN: (@escaping () -> Void) -> Void
 
     @State private var details: SeriesDetails?
@@ -543,6 +607,9 @@ struct IOSSeriesDetailView: View {
                                 .foregroundStyle(.white)
                             HStack(spacing: 8) {
                                 if let year = mediaInfo?.releaseYear { Text(year) }
+                                if let country = details?.info?.country ?? mediaInfo?.country, !country.isEmpty {
+                                    Text(country).lineLimit(1)
+                                }
                                 if let rating = mediaInfo?.rating ?? MediaInfoParser.cleanRating(details?.info?.rating) ?? TopShelfEntry.formatRating(series.rating) {
                                     Label(rating, systemImage: "star.fill").foregroundStyle(.yellow)
                                 }
@@ -832,6 +899,82 @@ struct IOSSeriesDetailView: View {
                         }
                     }
                     .padding(.horizontal)
+                }
+
+                let creditedPeople = InSightEngine.extractPeople(from: mediaInfo)
+                if !creditedPeople.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Cast & Crew")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(creditedPeople) { person in
+                                    Button {
+                                        onSelectPerson(person)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: person.role == .director ? "megaphone.fill" : "person.fill")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(theme.accent)
+                                            Text(person.name)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(Color.white.opacity(0.09), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal)
+                        }
+                    }
+                }
+
+                let relatedSeries = store.moreLikeThis(
+                    for: series,
+                    section: .series,
+                    anchorInfo: mediaInfo,
+                    hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                    kidsMode: userStore.activeProfile.isKids,
+                    limit: 12
+                )
+                if !relatedSeries.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("More Like This")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 12) {
+                                ForEach(relatedSeries) { related in
+                                    let art = store.bestArtworkURLs(for: related, in: .series)
+                                    NavigationLink(value: IOSSeriesRoute(series: related)) {
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            IOSArtworkImage(
+                                                url: art.first,
+                                                fallbackURLs: Array(art.dropFirst()),
+                                                title: related.name,
+                                                aspectRatio: 2 / 3
+                                            )
+                                            .frame(width: 112)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            Text(TopShelfEntry.cleanDisplayTitle(related.name))
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                                .frame(width: 112, alignment: .leading)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal)
+                        }
+                    }
                 }
             }
             .padding(.bottom, 28)
@@ -1821,9 +1964,17 @@ struct IOSTasteOnboardingSheet: View {
     @State private var step = 1
     @State private var draft: TasteProfile
     @State private var studioBuckets: [RecommendationEngine.ProviderStudioBucket] = []
-    @State private var seedCandidates: [RecommendationItem] = []
+    @State private var calibrationRounds: [RecommendationEngine.CalibrationRound] = []
+    @State private var calibrationRoundIndex: Int = 0
+    @State private var isLoadingCalibrationRound = false
+    @State private var calibrationTouchupNote: String? = nil
 
+    private let totalCalibrationRounds = 3
     private var totalSteps: Int { isKidsProfile ? 2 : 5 }
+    private var currentCalibrationRound: RecommendationEngine.CalibrationRound? {
+        guard calibrationRounds.indices.contains(calibrationRoundIndex) else { return nil }
+        return calibrationRounds[calibrationRoundIndex]
+    }
 
     init(
         profileName: String = "Main",
@@ -1895,9 +2046,6 @@ struct IOSTasteOnboardingSheet: View {
             draft.seedItemIDs.removeAll { $0 == entryID }
             if !draft.dislikedItemIDs.contains(entryID) { draft.dislikedItemIDs.append(entryID) }
             if !draft.dismissedItemIDs.contains(entryID) { draft.dismissedItemIDs.append(entryID) }
-            if let cid = rec.item.categoryID {
-                draft.downvotedCategoryKeys["\(rec.section.id)-\(cid)", default: 0] += 1
-            }
         } else if draft.dislikedItemIDs.contains(entryID) {
             draft.dislikedItemIDs.removeAll { $0 == entryID }
             draft.dismissedItemIDs.removeAll { $0 == entryID }
@@ -1907,23 +2055,81 @@ struct IOSTasteOnboardingSheet: View {
             draft.dislikedItemIDs.removeAll { $0 == entryID }
             draft.dismissedItemIDs.removeAll { $0 == entryID }
         }
-        var catKeys: [String] = []
-        for selectedID in draft.lovedItemIDs {
-            if let match = seedCandidates.first(where: { $0.id == selectedID }),
-               let catID = match.item.categoryID {
-                let key = "\(match.section.id)-\(catID)"
-                if !catKeys.contains(key) { catKeys.append(key) }
+    }
+
+    private func loadCalibrationRound(number roundNumber: Int) {
+        let draftCopy = draft
+        let items = libraryItems
+        let cats = categories
+        let hidden = hiddenCategoryKeys
+        let excludedIDs = Set(calibrationRounds.prefix(max(0, roundNumber - 1)).flatMap(\.items).map(\.id))
+        let total = totalCalibrationRounds
+        isLoadingCalibrationRound = true
+        Task {
+            let batch = await Task.detached(priority: .userInitiated) {
+                RecommendationEngine.calibrationBatch(
+                    for: draftCopy,
+                    roundIndex: roundNumber,
+                    totalRounds: total,
+                    excludingIDs: excludedIDs,
+                    libraryItems: items,
+                    categories: cats,
+                    hiddenCategoryKeys: hidden,
+                    limit: 12
+                )
+            }.value
+            isLoadingCalibrationRound = false
+            if batch.items.isEmpty && roundNumber > 1 {
+                finishAndSave()
+                return
+            }
+            if roundNumber - 1 < calibrationRounds.count {
+                calibrationRounds[roundNumber - 1] = batch
+            } else {
+                calibrationRounds.append(batch)
+            }
+            calibrationRoundIndex = roundNumber - 1
+            if step != 5 {
+                withAnimation { step = 5 }
             }
         }
-        draft.seedCategoryKeys = catKeys
+    }
+
+    private func advanceCalibrationRound() {
+        guard !isLoadingCalibrationRound else { return }
+        if let current = currentCalibrationRound {
+            let note = RecommendationEngine.applyCalibrationRoundFeedback(
+                to: &draft,
+                roundItems: current.items,
+                categories: categories
+            )
+            if !note.isEmpty {
+                calibrationTouchupNote = "Round \(current.index): \(note)"
+            }
+        }
+        let nextRoundNumber = calibrationRoundIndex + 2
+        if nextRoundNumber <= totalCalibrationRounds {
+            loadCalibrationRound(number: nextRoundNumber)
+        } else {
+            finishAndSave()
+        }
     }
 
     private func finishAndSave() {
+        if !isKidsProfile, step == 5, let current = currentCalibrationRound {
+            _ = RecommendationEngine.applyCalibrationRoundFeedback(
+                to: &draft,
+                roundItems: current.items,
+                categories: categories
+            )
+        }
         var finalProfile = draft
         finalProfile.hasCompletedOnboarding = true
         finalProfile.dismissedOnboardingBanner = true
-        let lovedItems: [(section: LibrarySection, item: StreamItem)] = seedCandidates
-            .filter { finalProfile.lovedItemIDs.contains($0.id) }
+        var seenLoved: Set<String> = []
+        let allShown = calibrationRounds.flatMap(\.items)
+        let lovedItems: [(section: LibrarySection, item: StreamItem)] = allShown
+            .filter { finalProfile.lovedItemIDs.contains($0.id) && seenLoved.insert($0.id).inserted }
             .map { ($0.section, $0.item) }
         onSave(finalProfile, lovedItems)
         dismiss()
@@ -1983,7 +2189,13 @@ struct IOSTasteOnboardingSheet: View {
                 HStack(spacing: 12) {
                     if step > 1 {
                         Button(t("Back")) {
-                            withAnimation { step -= 1 }
+                            if !isKidsProfile && step == 5 && calibrationRoundIndex > 0 {
+                                withAnimation {
+                                    calibrationRoundIndex -= 1
+                                }
+                            } else {
+                                withAnimation { step -= 1 }
+                            }
                         }
                         .buttonStyle(.bordered)
                     }
@@ -2010,23 +2222,10 @@ struct IOSTasteOnboardingSheet: View {
                                     withAnimation { step = 4 }
                                 }
                             } else if !isKidsProfile && step == 4 {
-                                let draftCopy = draft
-                                let items = libraryItems
-                                let cats = categories
-                                let hidden = hiddenCategoryKeys
-                                Task {
-                                    let picks = await Task.detached(priority: .userInitiated) {
-                                        RecommendationEngine.onboardingSeedCandidates(
-                                            for: draftCopy,
-                                            libraryItems: items,
-                                            categories: cats,
-                                            hiddenCategoryKeys: hidden,
-                                            limit: 12
-                                        )
-                                    }.value
-                                    seedCandidates = picks
-                                    withAnimation { step = 5 }
-                                }
+                                calibrationRounds = []
+                                calibrationRoundIndex = 0
+                                calibrationTouchupNote = nil
+                                loadCalibrationRound(number: 1)
                             } else {
                                 withAnimation { step += 1 }
                             }
@@ -2034,6 +2233,21 @@ struct IOSTasteOnboardingSheet: View {
                         .buttonStyle(.borderedProminent)
                         .tint(theme.accent)
                         .foregroundStyle(.black)
+                    } else if !isKidsProfile && step == 5 {
+                        if calibrationRoundIndex + 1 < totalCalibrationRounds {
+                            Button(t("Skip & Approve")) {
+                                finishAndSave()
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isLoadingCalibrationRound)
+                        }
+                        Button(t(calibrationRoundIndex + 1 < totalCalibrationRounds ? "Next Mix" : "Approve & Finish")) {
+                            advanceCalibrationRound()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                        .foregroundStyle(.black)
+                        .disabled(isLoadingCalibrationRound)
                     } else {
                         Button(t("Finish")) {
                             finishAndSave()
@@ -2081,6 +2295,33 @@ struct IOSTasteOnboardingSheet: View {
                         .foregroundStyle(selected ? .black : .primary)
                     }
                     .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(t("Countries & Regions")).font(.headline)
+                Text(t("Optional · prioritizes matching countries & hides others when tagged"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 10)], spacing: 10) {
+                    ForEach(RecommendationEngine.countryOptions) { opt in
+                        let selected = draft.preferredCountries.contains(opt.id)
+                        Button {
+                            toggleValue(opt.id, in: &draft.preferredCountries)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: selected ? "checkmark.circle.fill" : "mappin.and.ellipse")
+                                Text(t(opt.titleKey)).lineLimit(1)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .padding(.horizontal, 10)
+                            .background(selected ? theme.accent : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .foregroundStyle(selected ? .black : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
 
@@ -2260,16 +2501,41 @@ struct IOSTasteOnboardingSheet: View {
     }
 
     private var stepCalibrateTitles: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(t("Calibrate Your Taste")).font(.title3.bold())
-                Text(t("Tap once to Love ❤️ · Tap again for Not for Me 👎"))
+        let round = currentCalibrationRound
+        let roundItems = round?.items ?? []
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(t(round?.title ?? "Calibrate Your Taste")).font(.title3.bold())
+                    Text("Round \(round?.index ?? 1)/\(totalCalibrationRounds)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(theme.accent, in: Capsule())
+                }
+                Text("\(t(round?.subtitle ?? "Check if these match your taste")) · \(t("❤️ Love · 👎 Not for Me · Skip = Approve"))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let note = calibrationTouchupNote, !note.isEmpty {
+                    Text(note)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                }
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 10)], spacing: 12) {
-                ForEach(seedCandidates.prefix(12)) { rec in
+            if isLoadingCalibrationRound {
+                HStack(spacing: 10) {
+                    ProgressView().tint(theme.accent)
+                    Text(t("Tuning next mix from your feedback…"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 48)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 10)], spacing: 12) {
+                    ForEach(roundItems.prefix(12)) { rec in
                     let isLoved = draft.lovedItemIDs.contains(rec.id)
                     let isDisliked = draft.dislikedItemIDs.contains(rec.id)
                     Button {
@@ -2313,6 +2579,7 @@ struct IOSTasteOnboardingSheet: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    }
                 }
             }
         }

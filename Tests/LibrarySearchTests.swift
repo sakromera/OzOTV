@@ -1410,8 +1410,18 @@ enum LibrarySearchTests {
             StreamItem(id: "ch-1", name: "beIN Sports 1 4K", streamID: "101", categoryID: "l-sp"),
             StreamItem(id: "ch-2", name: "BBC World News HD", streamID: "102", categoryID: "l-nw")
         ]
-        let deskPills = LiveBroadcastDeskEngine.buildPills(liveCategories: liveCats, favourites: [], customLists: [], hiddenCategoryKeys: [], kidsMode: false)
-        precondition(deskPills.map(\.kind) == [.recentlyPlayed, .favourites, .categories])
+        let deskPills = LiveBroadcastDeskEngine.buildPills(allLive: liveChs, liveCategories: liveCats, favourites: [], customLists: [], recentChannelIDs: [], hiddenCategoryKeys: [], kidsMode: false)
+        precondition(deskPills.map(\.kind) == [.categories], "Empty Recently Played & Favourites must stay hidden until populated")
+        let deskPillsPopulated = LiveBroadcastDeskEngine.buildPills(
+            allLive: liveChs,
+            liveCategories: liveCats,
+            favourites: [FavouriteEntry(section: .live, item: liveChs[0], addedAt: .now)],
+            customLists: [],
+            recentChannelIDs: ["ch-1"],
+            hiddenCategoryKeys: [],
+            kidsMode: false
+        )
+        precondition(deskPillsPopulated.map(\.kind) == [.recentlyPlayed, .favourites, .categories])
         let catChs = LiveBroadcastDeskEngine.channelsInCategory("l-sp", allLive: liveChs, liveCategories: liveCats, hiddenCategoryKeys: [], kidsMode: false)
         precondition(catChs.count == 1 && catChs.first?.id == "ch-1")
 

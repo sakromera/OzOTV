@@ -8,6 +8,7 @@ enum DiscoveryCoverageTests {
         testLiveDesk()
         testInSightAndSearch()
         testPlaybackEstimates()
+        testOzRecV2EraAndLanguageBalance()
     }
 
     private static func testHiddenCategoriesAcrossDiscovery() {
@@ -107,6 +108,41 @@ enum DiscoveryCoverageTests {
         )
         precondition(mixed.map(\.item.id) == ["hd", "series"],
                      "Collapse duplicate streams, but keep a movie and a series with the same title")
+
+        // Inline Storefront Categories pill + pinning/hiding/kids filter + More Like This ranking
+        let storePills = OzStorefrontEngine.filterPills(
+            for: .movies, categories: categories, items: films, hiddenCategoryKeys: [], kidsMode: false
+        )
+        precondition(storePills.last?.kind == .allFolders && storePills.last?.title == "Categories",
+                     "Storefront Categories pill must match Live TV terminology")
+
+        let pinnedDrama = Set([HiddenCategories.key(section: .movies, categoryID: "drama")])
+        let visCats = OzStorefrontEngine.visibleCategories(
+            for: .movies, from: categories + [ProviderCategory(id: "xxx", name: "18+ Adult")],
+            pinnedCategoryKeys: pinnedDrama, hiddenCategoryKeys: [], kidsMode: false
+        )
+        precondition(visCats.first?.id == "drama" && !visCats.contains(where: { $0.id == "xxx" }),
+                     "Inline Storefront Categories must pin starred folders first and exclude adult categories")
+
+        let anchor = StreamItem(id: "anchor", name: "Dune Part Two (2024) 4K", categoryID: "scifi", rating: 8.8)
+        let dupAnchor = StreamItem(id: "anchor-hd", name: "Dune Part Two (2024) HD", categoryID: "scifi", rating: 8.5)
+        let sameDir = StreamItem(id: "arrival", name: "Arrival (2016)", categoryID: "scifi", rating: 8.1)
+        let sameCat = StreamItem(id: "blade", name: "Blade Runner 2049 (2017)", categoryID: "scifi", rating: 8.0)
+        let unrelated = StreamItem(id: "baking", name: "Holiday Baking Show", categoryID: "other", rating: 7.0)
+        let sciFiCats = [ProviderCategory(id: "scifi", name: "Sci-Fi"), ProviderCategory(id: "other", name: "Food")]
+        let anchorInfo = MediaInfoDetails(title: "Dune: Part Two", director: "Denis Villeneuve", genre: "Sci-Fi, Adventure", releaseYear: "2024", sources: ["Fixture"])
+        let moreLike = OzStorefrontEngine.moreLikeThis(
+            for: anchor,
+            section: .movies,
+            anchorInfo: anchorInfo,
+            items: [anchor, dupAnchor, sameDir, sameCat, unrelated],
+            categories: sciFiCats,
+            mediaInfoCache: ["Movies-arrival": MediaInfoDetails(title: "Arrival", director: "Denis Villeneuve", genre: "Sci-Fi", sources: ["Fixture"])],
+            hiddenCategoryKeys: [],
+            kidsMode: false
+        )
+        precondition(moreLike.map(\.id) == ["arrival", "blade"],
+                     "More Like This must rank shared-director/genre/category matches first, exclude self/duplicates, and drop unrelated titles: got \(moreLike.map(\.id))")
     }
 
     private static func testConcierge() {
@@ -175,10 +211,26 @@ enum DiscoveryCoverageTests {
         let hidden = Set([HiddenCategories.key(section: .live, categoryID: "hidden")])
         let pinned = Set([HiddenCategories.key(section: .live, categoryID: "kids")])
         let pills = LiveBroadcastDeskEngine.buildPills(
-            liveCategories: categories, favourites: saved, customLists: [list], hiddenCategoryKeys: hidden, kidsMode: false
+            allLive: channels, liveCategories: categories, favourites: saved, customLists: [list],
+            recentChannelIDs: ["42", "hidden", "kids"], hiddenCategoryKeys: hidden, kidsMode: false
         )
         precondition(pills.map(\.kind) == [.recentlyPlayed, .favourites, .categories, .customList(id: list.id)],
-                     "Keep only Recently Played, Favourites, Categories, and user Custom Lists — no duplicate All Channels tab")
+                     "Show Recently Played, Favourites, Categories, and user Custom Lists when both are populated")
+
+        let dayOnePills = LiveBroadcastDeskEngine.buildPills(
+            allLive: channels, liveCategories: categories, favourites: [], customLists: [],
+            recentChannelIDs: [], hiddenCategoryKeys: hidden, kidsMode: false
+        )
+        precondition(dayOnePills.map(\.kind) == [.categories],
+                     "Hide empty Recently Played and Favourites on Day 1 so Live TV opens straight into Categories")
+
+        let hiddenOnlyPills = LiveBroadcastDeskEngine.buildPills(
+            allLive: channels, liveCategories: categories,
+            favourites: [FavouriteEntry(section: .live, item: hiddenChannel, addedAt: .distantPast)],
+            customLists: [], recentChannelIDs: ["hidden"], hiddenCategoryKeys: hidden, kidsMode: false
+        )
+        precondition(hiddenOnlyPills.map(\.kind) == [.categories],
+                     "Hide Recently Played and Favourites when their only channels belong to hidden categories")
 
         func resolve(_ kind: LiveDeskPill.Kind, recent: [String] = ["42", "hidden", "kids"], favs: [FavouriteEntry] = saved, kidsOnly: Bool = false) -> [String] {
             LiveBroadcastDeskEngine.channels(
@@ -244,6 +296,31 @@ enum DiscoveryCoverageTests {
         )
         precondition(related.map(\.item.id) == [series.id],
                      "Cast discovery must use actual credits, including series, not unrelated title text or hidden items")
+
+        // Live Filmography intersection: matches un-cached Movies & Series across the full catalog and excludes self + quality duplicates
+        precondition(PersonFilmographyResolver.cleanWikipediaLinkTitle("Dune (2021 film)", personName: "Denis Villeneuve") == "Dune")
+        precondition(PersonFilmographyResolver.cleanWikipediaLinkTitle("الفيل الأزرق (فيلم)", personName: "كريم عبد العزيز") == "الفيل الأزرق")
+        precondition(PersonFilmographyResolver.cleanWikipediaLinkTitle("Academy Award for Best Actor", personName: "Russell Crowe") == nil)
+        precondition(PersonFilmographyResolver.cleanWikipediaLinkTitle("2024", personName: "Russell Crowe") == nil)
+
+        let glad4K = StreamItem(id: "g4k", name: "EN | Gladiator (2000) [4K]")
+        let gladHD = StreamItem(id: "ghd", name: "Gladiator (2000) HD")
+        let mindMovie = StreamItem(id: "mind", name: "A Beautiful Mind (2001) FHD")
+        let arkSeries = StreamItem(id: "ark", name: "Ark: The Animated Series")
+        let fullCatalog: [LibrarySection: [StreamItem]] = [
+            .movies: [glad4K, gladHD, mindMovie, hidden],
+            .series: [arkSeries]
+        ]
+        let filmographyHits = InSightEngine.relatedTitles(
+            for: "Russell Crowe",
+            excludingItemID: glad4K.id,
+            items: fullCatalog,
+            mediaInfoCache: [:],
+            filmographyTitles: ["Gladiator", "A Beautiful Mind", "Ark: The Animated Series", "United States"],
+            hiddenCategoryKeys: hiddenKeys
+        )
+        precondition(Set(filmographyHits.map(\.item.id)) == ["mind", "ark"],
+                     "Filmography intersection must surface un-cached movies & series while excluding open movie and its HD sibling: got \(filmographyHits.map(\.item.id))")
         let global = LibrarySearchScope.library.results(matching: "  ana diaz ", items: items, mediaInfoCache: cache)
         let movieOnly = LibrarySearchScope.section(.movies).results(
             matching: "Maya Chen", items: items, hiddenCategoryKeys: hiddenKeys, mediaInfoCache: cache
@@ -293,5 +370,400 @@ enum DiscoveryCoverageTests {
         let matched = OzMatchAndClockEngine.matchPercentage(for: item, section: .movies, mediaInfo: info, tasteProfile: taste)
         let neutral = OzMatchAndClockEngine.matchPercentage(for: item, section: .movies, mediaInfo: info, tasteProfile: .default)
         precondition(matched > neutral, "The personal match score should reflect actual liked cast and directors")
+    }
+
+    private static func testOzRecV2EraAndLanguageBalance() {
+        // 1. Real-world IPTV language classifier (Arabic vs Arabic-labeled foreign/subtitled vs studios)
+        precondition(RecommendationEngine.detectLanguage(title: "Dune: Part Two (2024)", categoryName: "افلام اجنبي 2024") == "en",
+                     "Arabic-labeled foreign category with Latin title must classify as English")
+        precondition(RecommendationEngine.detectLanguage(title: "ولاد رزق 3 (2024)", categoryName: "افلام عربي 2024") == "ar",
+                     "Arabic movie in Arabic category must classify as Arabic")
+        precondition(RecommendationEngine.detectLanguage(title: "The Exchange (2023)", categoryName: "Netflix Arabic") == "ar",
+                     "Netflix Arabic must classify as Arabic, not English")
+        precondition(RecommendationEngine.detectLanguage(title: "بيت الروبي (2023)", categoryName: "TOP MOVIES 2024") == "ar",
+                     "Arabic script title in generic category must classify as Arabic")
+        precondition(RecommendationEngine.detectLanguage(title: "Jawan (2023)", categoryName: "افلام هندي مترجمة") == "hi",
+                     "Hindi category labeled in Arabic must classify as Hindi")
+        precondition(RecommendationEngine.detectLanguage(title: "Yali Capkini (2023)", categoryName: "مسلسلات تركية") == "tr",
+                     "Turkish series labeled in Arabic must classify as Turkish")
+        precondition(RecommendationEngine.detectLanguage(title: "Rebel Ridge (2024)", categoryName: "Netflix Movies 4K") == "en",
+                     "Netflix Movies with Latin title must classify as English")
+
+        // 2. Xtream JSON decoding for year / releaseDate / genre
+        let xtreamJSON = """
+        {"stream_id": 701, "name": "Desert Storm", "category_id": "c1", "release_date": "2024-05-10", "genre": "Action, Thriller", "rating": "8.1"}
+        """.data(using: .utf8)!
+        let decoded = try! JSONDecoder().decode(StreamItem.self, from: xtreamJSON)
+        precondition(decoded.releaseYear == 2024 && decoded.genreText == "Action, Thriller",
+                     "StreamItem must decode Xtream release_date/year and genre fields")
+
+        // 3. Strict Era 2021+ & strict equal English/Arabic split across Movies, Series, Top 10 & Editorial Shelves
+        let now = Date(timeIntervalSince1970: 1_767_225_600) // 2026-01-01
+        let recentAdded = Int(now.timeIntervalSince1970) - 3600
+
+        let catEnNetflix = ProviderCategory(id: "en-nf", name: "EN - Netflix 4K")
+        let catEnHBO = ProviderCategory(id: "en-hbo", name: "EN - HBO Action")
+        let catEnDrama = ProviderCategory(id: "en-dr", name: "EN - Drama")
+        let catArMovies = ProviderCategory(id: "ar-mov", name: "افلام عربي") // single Arabic folder with no year in folder name
+        let catEnSeries = ProviderCategory(id: "en-ser", name: "EN - Netflix Series")
+        let catArSeries = ProviderCategory(id: "ar-ser", name: "مسلسلات شاهد عربي")
+
+        let enOldClassic = StreamItem(id: "en-old-1994", name: "Shawshank Classic (1994) 4K", categoryID: "en-nf", artwork: URL(string: "https://ex.com/a.jpg"), rating: 9.5, addedTimestamp: recentAdded)
+        let enOld2019 = StreamItem(id: "en-old-2019", name: "Almost Recent (2019) 4K", categoryID: "en-hbo", artwork: URL(string: "https://ex.com/b.jpg"), rating: 9.1, addedTimestamp: recentAdded)
+        let enNoYear = StreamItem(id: "en-noyear", name: "Mystery Reupload 4K", categoryID: "en-nf", artwork: URL(string: "https://ex.com/c.jpg"), rating: 9.4, addedTimestamp: recentAdded)
+        let arNoYear = StreamItem(id: "ar-noyear", name: "فيلم قديم بدون سنة", categoryID: "ar-mov", artwork: URL(string: "https://ex.com/d.jpg"), rating: 9.0, addedTimestamp: recentAdded)
+        let enWatched4K = StreamItem(id: "en-dune-4k", name: "Dune Part Two (2024) 4K", categoryID: "en-nf", artwork: URL(string: "https://ex.com/e.jpg"), rating: 8.9)
+        let enWatchedDupFHD = StreamItem(id: "en-dune-fhd", name: "Dune Part Two (2024) FHD", categoryID: "en-hbo", artwork: URL(string: "https://ex.com/e2.jpg"), rating: 8.9)
+
+        let enMovies2024: [StreamItem] = [
+            StreamItem(id: "en-m1", name: "Alpha Horizon (2024) 4K", categoryID: "en-nf", artwork: URL(string: "https://ex.com/m1.jpg"), rating: 8.8, addedTimestamp: recentAdded - 10),
+            StreamItem(id: "en-m2", name: "Beta Storm (2025) 4K", categoryID: "en-hbo", artwork: URL(string: "https://ex.com/m2.jpg"), rating: 8.6, addedTimestamp: recentAdded - 20),
+            StreamItem(id: "en-m3", name: "Gamma Pulse (2023) 4K", categoryID: "en-dr", artwork: URL(string: "https://ex.com/m3.jpg"), rating: 8.5, addedTimestamp: recentAdded - 30),
+            StreamItem(id: "en-m4", name: "Delta Echo (2024) 4K", categoryID: "en-nf", artwork: URL(string: "https://ex.com/m4.jpg"), rating: 8.4, addedTimestamp: recentAdded - 40),
+            StreamItem(id: "en-m5", name: "Epsilon Ridge (2022) 4K", categoryID: "en-hbo", artwork: URL(string: "https://ex.com/m5.jpg"), rating: 8.3, addedTimestamp: recentAdded - 50),
+            StreamItem(id: "en-m6", name: "Zeta Dawn (2025) 4K", categoryID: "en-dr", artwork: URL(string: "https://ex.com/m6.jpg"), rating: 8.2, addedTimestamp: recentAdded - 60)
+        ]
+        // Arabic movies intentionally unrated (like real IPTV catalogs) & all inside one category
+        let arMovies2024: [StreamItem] = [
+            StreamItem(id: "ar-m1", name: "ولاد رزق 3 (2024) 4K", categoryID: "ar-mov", artwork: URL(string: "https://ex.com/am1.jpg"), rating: nil, addedTimestamp: recentAdded - 15),
+            StreamItem(id: "ar-m2", name: "بيت الروبي (2023) 4K", categoryID: "ar-mov", artwork: URL(string: "https://ex.com/am2.jpg"), rating: nil, addedTimestamp: recentAdded - 25),
+            StreamItem(id: "ar-m3", name: "وش في وش (2023) 4K", categoryID: "ar-mov", artwork: URL(string: "https://ex.com/am3.jpg"), rating: nil, addedTimestamp: recentAdded - 35),
+            StreamItem(id: "ar-m4", name: "شقو (2024) 4K", categoryID: "ar-mov", artwork: URL(string: "https://ex.com/am4.jpg"), rating: nil, addedTimestamp: recentAdded - 45),
+            StreamItem(id: "ar-m5", name: "رحلة 404 (2024) 4K", categoryID: "ar-mov", artwork: URL(string: "https://ex.com/am5.jpg"), rating: nil, addedTimestamp: recentAdded - 55),
+            StreamItem(id: "ar-m6", name: "الحريفة 4K", categoryID: "ar-mov", artwork: URL(string: "https://ex.com/am6.jpg"), rating: nil, addedTimestamp: recentAdded - 65, releaseYear: 2024)
+        ]
+        let enSeries2024: [StreamItem] = [
+            StreamItem(id: "en-s1", name: "Severance Return (2025)", categoryID: "en-ser", artwork: URL(string: "https://ex.com/s1.jpg"), rating: 8.9),
+            StreamItem(id: "en-s2", name: "Silo Depths (2024)", categoryID: "en-ser", artwork: URL(string: "https://ex.com/s2.jpg"), rating: 8.5),
+            StreamItem(id: "en-s3", name: "Fallout Vault (2024)", categoryID: "en-ser", artwork: URL(string: "https://ex.com/s3.jpg"), rating: 8.6),
+            StreamItem(id: "en-s4", name: "Shogun Era (2024)", categoryID: "en-ser", artwork: URL(string: "https://ex.com/s4.jpg"), rating: 8.8)
+        ]
+        let arSeries2024: [StreamItem] = [
+            StreamItem(id: "ar-s1", name: "الحشاشين (2024)", categoryID: "ar-ser", artwork: URL(string: "https://ex.com/as1.jpg"), rating: nil),
+            StreamItem(id: "ar-s2", name: "جعفر العمدة (2023)", categoryID: "ar-ser", artwork: URL(string: "https://ex.com/as2.jpg"), rating: nil),
+            StreamItem(id: "ar-s3", name: "أشغال شقة (2024)", categoryID: "ar-ser", artwork: URL(string: "https://ex.com/as3.jpg"), rating: nil),
+            StreamItem(id: "ar-s4", name: "لام شمسية (2025)", categoryID: "ar-ser", artwork: URL(string: "https://ex.com/as4.jpg"), rating: nil)
+        ]
+
+        var taste = TasteProfile.default
+        taste.contentLanguages = ["en", "ar"]
+        taste.preferredEra = "recent" // 2021+
+        taste.boostedCategoryKeys = ["Movies-en-nf"]
+
+        let allMovies = [enOldClassic, enOld2019, enNoYear, arNoYear, enWatched4K, enWatchedDupFHD] + enMovies2024 + arMovies2024
+        let allSeries = enSeries2024 + arSeries2024
+        let cats: [LibrarySection: [ProviderCategory]] = [
+            .movies: [catEnNetflix, catEnHBO, catEnDrama, catArMovies],
+            .series: [catEnSeries, catArSeries]
+        ]
+        let history = [WatchHistoryEntry(section: .movies, item: enWatched4K, episode: nil, seasonNumber: nil, positionSeconds: 6000, durationSeconds: 6200, watchedAt: now)]
+
+        let curated = RecommendationEngine.curate(
+            profile: taste,
+            watchHistory: history,
+            favourites: [],
+            libraryItems: [.movies: allMovies, .series: allSeries],
+            categories: cats,
+            hiddenCategoryKeys: [],
+            pickedLimit: 12,
+            now: now
+        )
+        let pickedIDs = Set(curated.pickedForYou.map(\.item.id))
+        precondition(!pickedIDs.contains("en-old-1994") && !pickedIDs.contains("en-old-2019"),
+                     "Era 2021+ must strictly exclude pre-2021 movies")
+        precondition(!pickedIDs.contains("en-noyear") && !pickedIDs.contains("ar-noyear"),
+                     "Era 2021+ must strictly exclude unknown-year movies even when recently added")
+        precondition(!pickedIDs.contains("en-dune-4k") && !pickedIDs.contains("en-dune-fhd"),
+                     "Canonical-title exclusion must drop duplicate FHD copy of already-watched 4K movie")
+
+        let pickedMovies = curated.pickedForYou.filter { $0.section == .movies }
+        let pickedSeries = curated.pickedForYou.filter { $0.section == .series }
+        let enMovieCount = pickedMovies.filter { $0.item.id.hasPrefix("en-") }.count
+        let arMovieCount = pickedMovies.filter { $0.item.id.hasPrefix("ar-") }.count
+        let enSeriesCount = pickedSeries.filter { $0.item.id.hasPrefix("en-") }.count
+        let arSeriesCount = pickedSeries.filter { $0.item.id.hasPrefix("ar-") }.count
+        precondition(enMovieCount == 3 && arMovieCount == 3,
+                     "Picked Movies must strictly split 50/50 EN/AR (got \(enMovieCount) EN / \(arMovieCount) AR)")
+        precondition(enSeriesCount == 3 && arSeriesCount == 3,
+                     "Picked Series must strictly split 50/50 EN/AR (got \(enSeriesCount) EN / \(arSeriesCount) AR)")
+
+        // Top 10 & Editorial Shelves must also strictly enforce Era 2021+ and equal EN/AR split
+        let topTen = OzStorefrontEngine.buildTopTen(
+            sections: [.movies],
+            items: [.movies: allMovies],
+            categories: [.movies: cats[.movies]!],
+            hiddenCategoryKeys: [],
+            kidsMode: false,
+            tasteProfile: taste
+        )
+        let topIDs = Set(topTen.map(\.item.id))
+        precondition(!topIDs.contains("en-old-1994") && !topIDs.contains("en-old-2019") && !topIDs.contains("en-noyear") && !topIDs.contains("ar-noyear"),
+                     "Top 10 must strictly exclude pre-2021 and unknown-year titles under Era 2021+")
+        let topEN = topTen.filter { $0.item.id.hasPrefix("en-") }.count
+        let topAR = topTen.filter { $0.item.id.hasPrefix("ar-") }.count
+        precondition(topEN == 5 && topAR == 5,
+                     "Top 10 must strictly balance 5 EN / 5 AR (got \(topEN) EN / \(topAR) AR)")
+
+        let shelves = OzStorefrontEngine.buildEditorialShelves(
+            sections: [.movies],
+            items: [.movies: allMovies],
+            categories: [.movies: cats[.movies]!],
+            hiddenCategoryKeys: [],
+            kidsMode: false,
+            tasteProfile: taste,
+            maxPerShelf: 8
+        )
+        let uhdShelf = shelves.first(where: { $0.id == "ultra-hd" })?.items ?? []
+        precondition(!uhdShelf.contains(where: { $0.item.id == "en-old-1994" || $0.item.id == "en-noyear" }),
+                     "4K Editorial Shelf must strictly exclude pre-2021 and unknown-year titles")
+        let uhdEN = uhdShelf.filter { $0.item.id.hasPrefix("en-") }.count
+        let uhdAR = uhdShelf.filter { $0.item.id.hasPrefix("ar-") }.count
+        precondition(uhdEN == 4 && uhdAR == 4,
+                     "4K Editorial Shelf must strictly balance 4 EN / 4 AR (got \(uhdEN) EN / \(uhdAR) AR)")
+
+        // Match % must penalize out-of-era titles under 2021+
+        let pct2024 = OzMatchAndClockEngine.matchPercentage(for: enMovies2024[0], section: .movies, categoryName: catEnNetflix.name, tasteProfile: taste)
+        let pct1994 = OzMatchAndClockEngine.matchPercentage(for: enOldClassic, section: .movies, categoryName: catEnNetflix.name, tasteProfile: taste)
+        precondition(pct2024 - pct1994 >= 12, "Match % must strongly favor 2024 over 1994 when Era is 2021+ (got \(pct2024)% vs \(pct1994)%)")
+
+        // 4. Country decoding (Xtream StreamItem, VOD info, Series metadata, Wikipedia) & recommendation ingestion
+        let countryItemJSON = """
+        {"stream_id": 801, "name": "Cairo Express (2024)", "category_id": "c1", "country": "Egypt"}
+        """.data(using: .utf8)!
+        let decodedCountryItem = try! JSONDecoder().decode(StreamItem.self, from: countryItemJSON)
+        precondition(decodedCountryItem.country == "Egypt", "StreamItem must decode country field")
+
+        let vodInfoJSON = """
+        {"info": {"name": "Welad Rizk 3", "country": "Egypt", "releasedate": "2024-06-12", "plot": "Action sequel"}}
+        """.data(using: .utf8)!
+        let decodedVOD = MediaInfoParser.decodeVODInfo(from: vodInfoJSON, fallbackTitle: "Welad Rizk 3", fallbackArtwork: nil)
+        precondition(decodedVOD?.country == "Egypt", "VODInfo must decode country field")
+
+        let wikiJSON = """
+        {"title": "Beit El Ruby", "description": "2023 Egyptian comedy film", "extract": "Beit El Ruby is a 2023 Egyptian comedy film directed by Peter Mimi."}
+        """.data(using: .utf8)!
+        let decodedWiki = MediaInfoParser.decodeWikipediaSummary(from: wikiJSON, fallbackTitle: "Beit El Ruby")
+        precondition(decodedWiki?.country == "Egypt", "Wikipedia summary must infer country from demonym")
+
+        precondition(RecommendationEngine.detectCountry(title: "ولاد رزق 3 (2024)", categoryName: "افلام مصري 2024") == "eg")
+        precondition(RecommendationEngine.detectCountry(title: "شباب البومب (2024)", categoryName: "مسلسلات خليجي 2024") == "gulf")
+        precondition(RecommendationEngine.detectCountry(title: "الهيبة (2024)", categoryName: "مسلسلات سوري لبناني") == "levant")
+        precondition(RecommendationEngine.detectCountry(title: "Generic Movie (2024)", categoryName: "افلام عربي 2024") == nil)
+
+        var countryTaste = TasteProfile.default
+        countryTaste.contentLanguages = ["en", "ar"]
+        countryTaste.preferredCountries = ["eg", "us"]
+        countryTaste.preferredEra = "recent"
+        let encodedCountryTaste = try! JSONEncoder().encode(countryTaste)
+        let decodedCountryTaste = try! JSONDecoder().decode(TasteProfile.self, from: encodedCountryTaste)
+        precondition(decodedCountryTaste.preferredCountries == ["eg", "us"])
+
+        let catEg = ProviderCategory(id: "c-eg", name: "افلام مصري 2024")
+        let catGulf = ProviderCategory(id: "c-gulf", name: "افلام خليجي 2024")
+        let catUS = ProviderCategory(id: "c-us", name: "US Hollywood 2024")
+        let catUK = ProviderCategory(id: "c-uk", name: "UK British Cinema")
+        let mEg = StreamItem(id: "eg-1", name: "ولاد رزق 3 (2024)", categoryID: "c-eg", artwork: URL(string: "https://ex.com/eg.jpg"), rating: 7.5, country: "Egypt")
+        let mGulf = StreamItem(id: "gulf-1", name: "شباب البومب (2024)", categoryID: "c-gulf", artwork: URL(string: "https://ex.com/g.jpg"), rating: 8.8, country: "Saudi Arabia")
+        let mUS = StreamItem(id: "us-1", name: "Dune Two (2024)", categoryID: "c-us", artwork: URL(string: "https://ex.com/us.jpg"), rating: 8.4, country: "United States")
+        let mUK = StreamItem(id: "uk-1", name: "London Heist (2024)", categoryID: "c-uk", artwork: URL(string: "https://ex.com/uk.jpg"), rating: 9.0, country: "United Kingdom")
+        let countryRecs = RecommendationEngine.curate(
+            profile: countryTaste,
+            watchHistory: [],
+            favourites: [],
+            libraryItems: [.movies: [mEg, mGulf, mUS, mUK]],
+            categories: [.movies: [catEg, catGulf, catUS, catUK]],
+            hiddenCategoryKeys: [],
+            pickedLimit: 6,
+            now: now
+        )
+        let countryPickedIDs = Set(countryRecs.pickedForYou.map(\.item.id))
+        precondition(countryPickedIDs == ["eg-1", "us-1"],
+                     "Country preference [eg, us] must keep Egypt & US and exclude Gulf & UK (got \(countryPickedIDs))")
+
+        let countryTopTen = OzStorefrontEngine.buildTopTen(
+            sections: [.movies],
+            items: [.movies: [mEg, mGulf, mUS, mUK]],
+            categories: [.movies: [catEg, catGulf, catUS, catUK]],
+            hiddenCategoryKeys: [],
+            kidsMode: false,
+            tasteProfile: countryTaste
+        )
+        precondition(Set(countryTopTen.map(\.item.id)) == ["eg-1", "us-1"],
+                     "Top 10 must also filter out mismatched countries when preferredCountries is set")
+
+        let pctEg = OzMatchAndClockEngine.matchPercentage(for: mEg, section: .movies, categoryName: catEg.name, tasteProfile: countryTaste)
+        let pctGulf = OzMatchAndClockEngine.matchPercentage(for: mGulf, section: .movies, categoryName: catGulf.name, tasteProfile: countryTaste)
+        precondition(pctEg > pctGulf, "Match % must favor preferred country (got Egypt \(pctEg)% vs Gulf \(pctGulf)%)")
+
+        // 5. Multi-round adaptive taste calibration: distinct rounds, skip=approval, and ❤️/👎 touchups
+        var calTaste = TasteProfile.default
+        calTaste.contentLanguages = ["en", "ar"]
+        calTaste.preferredEra = "recent"
+        let r1 = RecommendationEngine.calibrationBatch(
+            for: calTaste,
+            roundIndex: 1,
+            totalRounds: 3,
+            excludingIDs: [],
+            libraryItems: [.movies: allMovies, .series: allSeries],
+            categories: cats,
+            hiddenCategoryKeys: [],
+            limit: 6,
+            now: now
+        )
+        precondition(r1.items.count == 6 && r1.index == 1 && r1.total == 3, "Round 1 must produce 6 balanced calibration picks")
+
+        // Skipping Round 1 with zero dislikes approves the mix and softly seeds categories without marking unseen titles loved
+        var skipTaste = calTaste
+        let skipNote = RecommendationEngine.applyCalibrationRoundFeedback(to: &skipTaste, roundItems: r1.items, categories: cats)
+        precondition(skipNote == "Approved mix" && !skipTaste.seedCategoryKeys.isEmpty && skipTaste.lovedItemIDs.isEmpty,
+                     "Skipping a round must approve & seed categories without excluding unseen titles as loved")
+
+        // Loving 2 items in a category boosts it; disliking 2 items in another category mutes it for Round 2
+        var tunedTaste = calTaste
+        let loveTargets = enMovies2024.filter { $0.categoryID == "en-nf" }.prefix(2)
+        let dislikeTargets = enMovies2024.filter { $0.categoryID == "en-dr" }.prefix(2)
+        for item in loveTargets { tunedTaste.lovedItemIDs.append("Movies-\(item.id)") }
+        for item in dislikeTargets {
+            tunedTaste.dislikedItemIDs.append("Movies-\(item.id)")
+            tunedTaste.dismissedItemIDs.append("Movies-\(item.id)")
+        }
+        let feedbackItems = (Array(loveTargets) + Array(dislikeTargets)).map {
+            RecommendationItem(section: .movies, item: $0, reason: "", score: 50)
+        }
+        let tuneNote = RecommendationEngine.applyCalibrationRoundFeedback(to: &tunedTaste, roundItems: feedbackItems, categories: cats)
+        precondition(tunedTaste.boostedCategoryKeys.contains("Movies-en-nf"), "2 loved items in a category must boost that category")
+        precondition(tunedTaste.excludedCategoryKeys.contains("Movies-en-dr"), "2 disliked items in a category must mute that category")
+        precondition(tuneNote.contains("Engine tuned"), "Expected engine-tuned confirmation note, got \(tuneNote)")
+
+        let r2 = RecommendationEngine.calibrationBatch(
+            for: tunedTaste,
+            roundIndex: 2,
+            totalRounds: 3,
+            excludingIDs: Set(r1.items.map(\.id)),
+            libraryItems: [.movies: allMovies, .series: allSeries],
+            categories: cats,
+            hiddenCategoryKeys: [],
+            limit: 6,
+            now: now
+        )
+        let r1IDs = Set(r1.items.map(\.id))
+        let r2IDs = Set(r2.items.map(\.id))
+        precondition(r1IDs.isDisjoint(with: r2IDs), "Round 2 must present fresh titles that did not appear in Round 1")
+        precondition(!r2.items.contains(where: { $0.item.categoryID == "en-dr" }), "Round 2 must honor category muted by Round 1 dislikes")
+
+        // 6. MediaInfoDiskCache persistence (country, director, cast, genre, year)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ozotv-mi-test-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sampleMI = MediaInfoDetails(
+            title: "Welad Rizk 3",
+            plot: "Action sequel",
+            cast: "Ahmed Ezz, Amr Youssef",
+            director: "Tarek Alarian",
+            genre: "Action",
+            country: "Egypt",
+            releaseYear: "2024",
+            rating: "7.8",
+            imdbVotes: 12000,
+            rottenTomatoesScore: nil,
+            duration: "120 min",
+            artwork: nil,
+            imdbID: "tt30000001",
+            parentsGuide: nil,
+            sources: ["Provider", "Wikipedia"]
+        )
+        MediaInfoDiskCache.save(["Movies-eg-1": sampleMI], directory: tmpDir)
+        let reloadedMI = MediaInfoDiskCache.load(directory: tmpDir)
+        precondition(reloadedMI["Movies-eg-1"] == sampleMI && reloadedMI["Movies-eg-1"]?.country == "Egypt",
+                     "MediaInfoDiskCache must persist and reload full metadata including country")
+
+        // 7. Recency decay + completion vs abandonment signals
+        precondition(RecommendationEngine.recencyMultiplier(ageSeconds: 2 * 86_400) == 1.0)
+        precondition(RecommendationEngine.recencyMultiplier(ageSeconds: 30 * 86_400) == 0.60)
+        precondition(RecommendationEngine.recencyMultiplier(ageSeconds: 120 * 86_400) == 0.25)
+
+        let abandonedCat = ProviderCategory(id: "cat-ab", name: "EN - Abandoned Folder")
+        let freshCat = ProviderCategory(id: "cat-fr", name: "EN - Fresh Folder")
+        let abandonedWatched = StreamItem(id: "ab-0", name: "Quit Early (2024)", categoryID: "cat-ab", rating: 7.5)
+        let abandonedSib = StreamItem(id: "ab-1", name: "Sibling Abandoned (2024)", categoryID: "cat-ab", artwork: URL(string: "https://ex.com/ab.jpg"), rating: 7.5)
+        let freshWatched = StreamItem(id: "fr-0", name: "Finished Tonight (2024)", categoryID: "cat-fr", rating: 7.5)
+        let freshSib = StreamItem(id: "fr-1", name: "Sibling Fresh (2024)", categoryID: "cat-fr", artwork: URL(string: "https://ex.com/fr.jpg"), rating: 7.5)
+        let decayHistory = [
+            WatchHistoryEntry(section: .movies, item: freshWatched, episode: nil, seasonNumber: nil, positionSeconds: 5800, durationSeconds: 6000, watchedAt: now.addingTimeInterval(-3600)),
+            WatchHistoryEntry(section: .movies, item: abandonedWatched, episode: nil, seasonNumber: nil, positionSeconds: 900, durationSeconds: 6000, watchedAt: now.addingTimeInterval(-2 * 86_400))
+        ]
+        var decayTaste = TasteProfile.default
+        decayTaste.contentLanguages = ["en"]
+        decayTaste.preferredEra = "recent"
+        let decayCurated = RecommendationEngine.curate(
+            profile: decayTaste,
+            watchHistory: decayHistory,
+            favourites: [],
+            libraryItems: [.movies: [abandonedWatched, abandonedSib, freshWatched, freshSib]],
+            categories: [.movies: [abandonedCat, freshCat]],
+            hiddenCategoryKeys: [],
+            pickedLimit: 4,
+            now: now
+        )
+        precondition(decayCurated.pickedForYou.first?.item.id == "fr-1",
+                     "Recently completed category must outrank recently abandoned (15%) category")
+
+        // 8. Upgraded "Because You Watched" franchise/sequel & shared-director matching
+        precondition(RecommendationEngine.franchiseBaseKey(for: "Dune: Part Two (2024)") == "dune")
+        precondition(RecommendationEngine.franchiseBaseKey(for: "ولاد رزق 3 (2024)") == "ولاد رزق")
+        let dune1 = StreamItem(id: "dune-1", name: "Dune (2021)", categoryID: "en-nf", rating: 8.1)
+        let dune2 = StreamItem(id: "dune-2", name: "Dune: Part Two (2024)", categoryID: "en-hbo", artwork: URL(string: "https://ex.com/d2.jpg"), rating: 8.6)
+        let otherSameCat = StreamItem(id: "other-nf", name: "Unrelated Comedy (2024)", categoryID: "en-nf", artwork: URL(string: "https://ex.com/oc.jpg"), rating: 8.0)
+        let bywRes = RecommendationEngine.curate(
+            profile: decayTaste,
+            watchHistory: [WatchHistoryEntry(section: .movies, item: dune1, episode: nil, seasonNumber: nil, positionSeconds: 8000, durationSeconds: 8200, watchedAt: now)],
+            favourites: [],
+            libraryItems: [.movies: [dune1, dune2, otherSameCat]],
+            categories: [.movies: [catEnNetflix, catEnHBO]],
+            hiddenCategoryKeys: [],
+            pickedLimit: 1,
+            becauseLimit: 4,
+            now: now
+        )
+        precondition(bywRes.becauseYouWatched.first?.item.id == "dune-2" || bywRes.pickedForYou.first?.item.id == "dune-2",
+                     "Franchise sequel Dune: Part Two must be linked to Dune (2021)")
+
+        // 9. SmartHubCatalog unified with OzRec v2 (Era 2021+ + country + equal EN/AR balance)
+        let hubMatches = SmartHubCatalog.buildMatches(
+            items: [.movies: allMovies],
+            categories: [.movies: cats[.movies]!],
+            hiddenCategoryKeys: [],
+            kidsMode: false,
+            tasteProfile: taste,
+            maxPerHub: 8
+        )
+        let hub4K = hubMatches.first(where: { $0.hub.id == "cinema-4k" })?.items ?? []
+        precondition(!hub4K.contains(where: { $0.item.id == "en-old-1994" || $0.item.id == "en-noyear" }),
+                     "SmartHubCatalog must enforce Era 2021+ and exclude old/unknown-year items")
+        let hub4KEN = hub4K.filter { $0.item.id.hasPrefix("en-") }.count
+        let hub4KAR = hub4K.filter { $0.item.id.hasPrefix("ar-") }.count
+        precondition(hub4KEN == 4 && hub4KAR == 4,
+                     "SmartHubCatalog 4K hub must strictly balance 4 EN / 4 AR (got \(hub4KEN) EN / \(hub4KAR) AR)")
+
+        // 10. RecommendationFatigueStore & unclicked impression rotation
+        let fatigueDefaults = UserDefaults(suiteName: "com.sakromera.ozotv.tests.fatigue.\(UUID().uuidString)")!
+        _ = RecommendationFatigueStore.recordShown(ids: ["Movies-en-m1"], defaults: fatigueDefaults, now: now)
+        _ = RecommendationFatigueStore.recordShown(ids: ["Movies-en-m1"], defaults: fatigueDefaults, now: now.addingTimeInterval(86_400))
+        let countsAfter2Days = RecommendationFatigueStore.recordShown(ids: ["Movies-en-m1"], defaults: fatigueDefaults, now: now.addingTimeInterval(2 * 86_400))
+        precondition(countsAfter2Days["Movies-en-m1"] == 3, "Fatigue store must count distinct days shown")
+        let freshScoreRec = RecommendationEngine.curate(
+            profile: decayTaste, watchHistory: [], favourites: [],
+            libraryItems: [.movies: [enMovies2024[0]]], categories: [.movies: [catEnNetflix]],
+            hiddenCategoryKeys: [], impressionCounts: [:], now: now
+        ).pickedForYou.first?.score ?? 0
+        let fatiguedScoreRec = RecommendationEngine.curate(
+            profile: decayTaste, watchHistory: [], favourites: [],
+            libraryItems: [.movies: [enMovies2024[0]]], categories: [.movies: [catEnNetflix]],
+            hiddenCategoryKeys: [], impressionCounts: ["Movies-en-m1": 4], now: now
+        ).pickedForYou.first?.score ?? 0
+        precondition(fatiguedScoreRec <= freshScoreRec - 20,
+                     "Repeatedly unclicked picks must incur fatigue penalty (\(fatiguedScoreRec) vs \(freshScoreRec))")
+        RecommendationFatigueStore.clear(entryID: "Movies-en-m1", defaults: fatigueDefaults)
+        precondition(RecommendationFatigueStore.loadCounts(defaults: fatigueDefaults, now: now)["Movies-en-m1"] == nil)
     }
 }

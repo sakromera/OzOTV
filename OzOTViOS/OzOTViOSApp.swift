@@ -58,13 +58,25 @@ private struct IOSCategoryRoute: Hashable {
     let category: ProviderCategory
 }
 
-private struct IOSMovieRoute: Hashable {
+struct IOSMovieRoute: Hashable {
     let movie: StreamItem
     let queue: [StreamItem]
 }
 
-private struct IOSSeriesRoute: Hashable {
+struct IOSSeriesRoute: Hashable {
     let series: StreamItem
+}
+
+private struct IOSInSightQuery: Identifiable {
+    let person: InSightPerson
+    let excludingItemID: String?
+    var id: String { "\(person.id)|\(excludingItemID ?? "")" }
+}
+
+private struct IOSQuickDetailSelection: Identifiable {
+    let section: LibrarySection
+    let item: StreamItem
+    var id: String { "\(section.id)-\(item.id)" }
 }
 
 @MainActor
@@ -96,6 +108,8 @@ private struct IOSRootView: View {
     @State private var showingNoConciergeMatch = false
     @State private var browseRawFoldersBySection: [LibrarySection: Bool] = [:]
     @State private var selectedSmartHub: SmartHubMatch?
+    @State private var selectedInSightQuery: IOSInSightQuery?
+    @State private var quickDetailSelection: IOSQuickDetailSelection?
     @State private var activePlayback: IOSPlaybackSession?
     @State private var pinMode: IOSPINPromptSheet.Mode?
     @State private var pendingUnlockedAction: (() -> Void)?
@@ -236,6 +250,7 @@ private struct IOSRootView: View {
                         onPlay: { item, queue, override in
                             launchPlayback(section: .movies, item: item, queue: queue, startOverride: override)
                         },
+                        onSelectPerson: { selectedInSightQuery = IOSInSightQuery(person: $0, excludingItemID: route.movie.id) },
                         onRequirePIN: requireParentalPIN
                     )
                 }
@@ -257,6 +272,7 @@ private struct IOSRootView: View {
                                 startOverride: override
                             )
                         },
+                        onSelectPerson: { selectedInSightQuery = IOSInSightQuery(person: $0, excludingItemID: route.series.id) },
                         onRequirePIN: requireParentalPIN
                     )
                 }
@@ -321,7 +337,8 @@ private struct IOSRootView: View {
         }
     }
 
-    var body: some View {
+    private var rootShellWithPrimarySheets: AnyView {
+        AnyView(
         mainNavigationShell
         .tint(activeTheme.accent)
         .environment(\.appLanguage, activeLanguage)
@@ -393,6 +410,12 @@ private struct IOSRootView: View {
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
         }
+        )
+    }
+
+    private var rootShellWithSheets: AnyView {
+        AnyView(
+        rootShellWithPrimarySheets
         .fullScreenCover(isPresented: $showingMultiView) {
             MultiViewScreen(
                 store: store,
@@ -478,6 +501,12 @@ private struct IOSRootView: View {
                 isLowDataActive: isLowDataActive,
                 urlProvider: { item in
                     resolvePlaybackURL(for: item, section: session.section)
+                },
+                onOpenRelatedItem: { sec, chosen in
+                    activePlayback = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        quickDetailSelection = IOSQuickDetailSelection(section: sec, item: chosen)
+                    }
                 }
             )
             .environment(\.appLanguage, activeLanguage)
@@ -512,6 +541,156 @@ private struct IOSRootView: View {
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
         }
+        .sheet(item: $selectedInSightQuery) { query in
+            let initialMatches = InSightEngine.relatedTitles(
+                for: query.person.name,
+                excludingItemID: query.excludingItemID,
+                items: store.items,
+                categories: store.categories,
+                mediaInfoCache: store.mediaInfoCache,
+                hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                kidsMode: userStore.activeProfile.isKids
+            )
+            InSightPersonCatalogSheet(
+                person: query.person,
+                matches: initialMatches,
+                loadMore: {
+                    await store.resolveRelatedTitles(
+                        for: query.person.name,
+                        excludingItemID: query.excludingItemID,
+                        hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                        kidsMode: userStore.activeProfile.isKids
+                    )
+                }
+            ) { sec, item in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    if sec == .movies && !appSettings.showMovieDetailsScreen {
+                        launchPlayback(section: .movies, item: item, queue: [item], startOverride: nil)
+                    } else {
+                        quickDetailSelection = IOSQuickDetailSelection(section: sec, item: item)
+                    }
+                }
+            }
+            .environment(\.appLanguage, activeLanguage)
+            .environment(\.ozTheme, activeTheme)
+        }
+        .sheet(item: $quickDetailSelection) { picked in
+            NavigationStack {
+                Group {
+                    if picked.section == .series {
+                        IOSSeriesDetailView(
+                            series: picked.item,
+                            store: store,
+                            userStore: userStore,
+                            downloadManager: downloadManager,
+                            credentials: credentials,
+                            appSettings: appSettings,
+                            onPlayEpisode: { episode, season, queue, override in
+                                quickDetailSelection = nil
+                                launchPlayback(
+                                    section: .series,
+                                    item: episode,
+                                    parentSeries: picked.item,
+                                    seasonNumber: season,
+                                    queue: queue,
+                                    startOverride: override
+                                )
+                            },
+                            onSelectPerson: { person in
+                                quickDetailSelection = nil
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                    selectedInSightQuery = IOSInSightQuery(person: person, excludingItemID: picked.item.id)
+                                }
+                            },
+                            onRequirePIN: requireParentalPIN
+                        )
+                    } else {
+                        IOSMovieDetailView(
+                            movie: picked.item,
+                            queue: [picked.item],
+                            store: store,
+                            userStore: userStore,
+                            downloadManager: downloadManager,
+                            credentials: credentials,
+                            appSettings: appSettings,
+                            onPlay: { item, queue, override in
+                                quickDetailSelection = nil
+                                launchPlayback(section: .movies, item: item, queue: queue, startOverride: override)
+                            },
+                            onSelectPerson: { person in
+                                quickDetailSelection = nil
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                    selectedInSightQuery = IOSInSightQuery(person: person, excludingItemID: picked.item.id)
+                                }
+                            },
+                            onRequirePIN: requireParentalPIN
+                        )
+                    }
+                }
+                .navigationDestination(for: IOSMovieRoute.self) { route in
+                    IOSMovieDetailView(
+                        movie: route.movie,
+                        queue: route.queue,
+                        store: store,
+                        userStore: userStore,
+                        downloadManager: downloadManager,
+                        credentials: credentials,
+                        appSettings: appSettings,
+                        onPlay: { item, queue, override in
+                            quickDetailSelection = nil
+                            launchPlayback(section: .movies, item: item, queue: queue, startOverride: override)
+                        },
+                        onSelectPerson: { person in
+                            quickDetailSelection = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                selectedInSightQuery = IOSInSightQuery(person: person, excludingItemID: route.movie.id)
+                            }
+                        },
+                        onRequirePIN: requireParentalPIN
+                    )
+                }
+                .navigationDestination(for: IOSSeriesRoute.self) { route in
+                    IOSSeriesDetailView(
+                        series: route.series,
+                        store: store,
+                        userStore: userStore,
+                        downloadManager: downloadManager,
+                        credentials: credentials,
+                        appSettings: appSettings,
+                        onPlayEpisode: { episode, season, queue, override in
+                            quickDetailSelection = nil
+                            launchPlayback(
+                                section: .series,
+                                item: episode,
+                                parentSeries: route.series,
+                                seasonNumber: season,
+                                queue: queue,
+                                startOverride: override
+                            )
+                        },
+                        onSelectPerson: { person in
+                            quickDetailSelection = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                selectedInSightQuery = IOSInSightQuery(person: person, excludingItemID: route.series.id)
+                            }
+                        },
+                        onRequirePIN: requireParentalPIN
+                    )
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(t("Close")) { quickDetailSelection = nil }
+                    }
+                }
+            }
+            .environment(\.appLanguage, activeLanguage)
+            .environment(\.ozTheme, activeTheme)
+        }
+        )
+    }
+
+    var body: some View {
+        rootShellWithSheets
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
                 if activePlayback == nil && !showingDownloadsSheet {
@@ -660,13 +839,8 @@ private struct IOSRootView: View {
                             .background(activeTheme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
                             .padding(.horizontal)
                         }
-                        // Quick Library Overview Cards at top
-                        HStack(spacing: 10) {
-                            sectionQuickTile(.live, icon: "dot.radiowaves.left.and.right", tab: .live)
-                            sectionQuickTile(.movies, icon: "film.fill", tab: .movies)
-                            sectionQuickTile(.series, icon: "tv.fill", tab: .series)
-                        }
-                        .padding(.horizontal)
+                        // Featured 16:9 Cinema Hero Card (replaces tab-duplicate Live/Movies/Series tiles)
+                        iosFeaturedHeroCard
 
                         // Phase B & C: Play Something + Disney+-Style Smart Visual Hubs
                         let hubs = store.smartHubs(
@@ -1035,28 +1209,149 @@ private struct IOSRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func sectionQuickTile(_ section: LibrarySection, icon: String, tab: IOSTab) -> some View {
-        let count = store.items[section]?.count ?? 0
-        return Button {
-            selectedTab = tab
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                Image(systemName: icon)
-                    .font(.headline)
-                    .foregroundStyle(activeTheme.accent)
-                Text(section.localizedName(in: activeLanguage))
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text("\(count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+    @ViewBuilder
+    private var iosFeaturedHeroCard: some View {
+        let heroCandidate: (section: LibrarySection, item: StreamItem, subtitle: String, resumeEntry: WatchHistoryEntry?)? = {
+            if let topPicked = userStore.recommendations.pickedForYou.first(where: { $0.section != .live }) {
+                return (topPicked.section, topPicked.item, t(topPicked.reason), userStore.historyEntry(for: topPicked.item.id, in: topPicked.section))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            if let top10 = store.topTen(
+                hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                kidsMode: userStore.activeProfile.isKids,
+                tasteProfile: userStore.tasteProfile
+            ).first {
+                return (top10.section, top10.item, t("Top 10 in Your Library"), userStore.historyEntry(for: top10.item.id, in: top10.section))
+            }
+            if let cw = userStore.continueWatching.first {
+                return (cw.section, cw.item, cw.subtitle, cw)
+            }
+            if let recent = store.homeRecentMovies(limit: 1).first?.primary {
+                return (.movies, recent, t("Movies"), nil)
+            }
+            return nil
+        }()
+
+        if let hero = heroCandidate {
+            let artURLs = store.bestArtworkURLs(for: hero.item, in: hero.section, preferBackdrop: true)
+            let matchPct = OzMatchAndClockEngine.matchPercentage(
+                for: hero.item,
+                section: hero.section,
+                categoryName: store.categoryName(for: hero.item, in: hero.section),
+                mediaInfo: store.mediaInfoCache["\(hero.section.id)-\(hero.item.id)"],
+                tasteProfile: userStore.tasteProfile
+            )
+            let saved = userStore.isWatchLater(hero.item, in: hero.section)
+            let cleanTitle = TopShelfEntry.cleanDisplayTitle(hero.item.name)
+
+            ZStack(alignment: .bottomLeading) {
+                IOSArtworkImage(
+                    url: artURLs.first,
+                    fallbackURLs: Array(artURLs.dropFirst()),
+                    title: hero.item.name,
+                    aspectRatio: 16 / 9
+                )
+
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.15),
+                        .init(color: Color(red: 0.04, green: 0.05, blue: 0.08).opacity(0.75), location: 0.62),
+                        .init(color: Color(red: 0.04, green: 0.05, blue: 0.08).opacity(0.96), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("\(matchPct)% \(t("Match"))")
+                            .font(.caption2.weight(.heavy))
+                            .foregroundStyle(Color(red: 0.24, green: 0.94, blue: 0.56))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.black.opacity(0.60), in: Capsule())
+
+                        if let rating = TopShelfEntry.formatRating(hero.item.rating) {
+                            Text(rating)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.yellow)
+                        }
+
+                        if !hero.subtitle.isEmpty {
+                            Text(hero.subtitle)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.76))
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Text(cleanTitle)
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+
+                    HStack(spacing: 10) {
+                        if hero.section == .series {
+                            NavigationLink(value: IOSSeriesRoute(series: hero.item)) {
+                                Label(hero.resumeEntry != nil ? t("Resume") : t("Watch"), systemImage: "play.fill")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 8)
+                                    .background(activeTheme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button {
+                                launchPlayback(
+                                    section: .movies,
+                                    item: hero.item,
+                                    queue: [hero.item],
+                                    startOverride: hero.resumeEntry?.resumeSeconds
+                                )
+                            } label: {
+                                Label(hero.resumeEntry != nil ? t("Resume") : t("Play"), systemImage: "play.fill")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 8)
+                                    .background(activeTheme.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Button {
+                            userStore.toggleWatchLater(hero.item, in: hero.section, playbackURLProvider: resolvePlaybackURL)
+                        } label: {
+                            Label(t(saved ? "Saved" : "Watch Later"), systemImage: saved ? "bookmark.fill" : "bookmark")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(saved ? activeTheme.accent : .white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.white.opacity(0.16), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer(minLength: 0)
+
+                        if hero.section == .movies {
+                            NavigationLink(value: IOSMovieRoute(movie: hero.item, queue: [hero.item])) {
+                                Image(systemName: "info.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+            )
+            .padding(.horizontal)
         }
-        .buttonStyle(.plain)
     }
 
     private var continueWatchingShelf: some View {
@@ -1634,6 +1929,7 @@ private struct IOSRootView: View {
                         onPlay: { item, queue, override in
                             launchPlayback(section: .movies, item: item, queue: queue, startOverride: override)
                         },
+                        onSelectPerson: { selectedInSightQuery = IOSInSightQuery(person: $0, excludingItemID: route.movie.id) },
                         onRequirePIN: requireParentalPIN
                     )
                 }
@@ -1655,6 +1951,7 @@ private struct IOSRootView: View {
                                 startOverride: override
                             )
                         },
+                        onSelectPerson: { selectedInSightQuery = IOSInSightQuery(person: $0, excludingItemID: route.series.id) },
                         onRequirePIN: requireParentalPIN
                     )
                 }
@@ -1726,7 +2023,7 @@ private struct IOSRootView: View {
                                 Button {
                                     browseRawFoldersBySection[section] = true
                                 } label: {
-                                    Label("All Folders (\(visibleCategories.count))", systemImage: "folder.fill")
+                                    Label("\(t("Categories")) (\(visibleCategories.count))", systemImage: "square.grid.2x2.fill")
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(isRaw ? .black : .white)
                                         .padding(.horizontal, 14)
@@ -1753,7 +2050,23 @@ private struct IOSRootView: View {
                                     tasteProfile: userStore.tasteProfile
                                 )
                                 let secPicked = userStore.recommendations.pickedForYou.filter { $0.section == section }
+                                let secLoading = store.isDiscoveryLoading(
+                                    sections: [section],
+                                    hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                                    kidsMode: userStore.activeProfile.isKids,
+                                    tasteProfile: userStore.tasteProfile
+                                )
 
+                                if secTop10.isEmpty && secPicked.isEmpty && secEditorial.isEmpty && (secLoading || userStore.isRefreshingRecommendations) {
+                                    HStack(spacing: 10) {
+                                        ProgressView().tint(activeTheme.accent)
+                                        Text(L10n.format("Loading {1}…", section.localizedName(in: activeLanguage), language: activeLanguage))
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 48)
+                                }
                                 if !secTop10.isEmpty {
                                     iosTopTenShelf(title: "\(t("Top 10")) \(section.localizedName(in: activeLanguage))", entries: secTop10)
                                 }

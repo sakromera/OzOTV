@@ -114,6 +114,9 @@ final class IPTVStore {
     @ObservationIgnored private var epgCache: [String: (fetchedAt: Date, programs: [EPGProgram])] = [:]
     @ObservationIgnored private var fullEPGCache: [String: (fetchedAt: Date, programs: [EPGProgram])] = [:]
     private(set) var mediaInfoCache: [String: MediaInfoDetails] = [:]
+    @ObservationIgnored private var mediaInfoLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var mediaInfoSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundEnrichTask: Task<Void, Never>?
     @ObservationIgnored private var liveLogoIndex: [String: String] = [:]
     @ObservationIgnored private var liveLogoLoadTask: Task<Void, Never>?
     @ObservationIgnored private var xmltvLoadTask: Task<Void, Never>?
@@ -121,6 +124,16 @@ final class IPTVStore {
     @ObservationIgnored private var activeEPGRequests = 0
 
     init() {
+        // Hydrate persisted MediaInfo cache (country, genre, director, cast, releaseYear) off the main thread
+        mediaInfoLoadTask = Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                MediaInfoDiskCache.load()
+            }.value
+            guard let self, !loaded.isEmpty else { return }
+            var merged = loaded
+            for (k, v) in self.mediaInfoCache { merged[k] = v }
+            self.mediaInfoCache = merged
+        }
         NotificationCenter.default.addObserver(
             forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
             object: NSUbiquitousKeyValueStore.default,
@@ -147,6 +160,10 @@ final class IPTVStore {
         }
     }
 
+    func awaitMediaInfoHydration() async {
+        await mediaInfoLoadTask?.value
+    }
+
     func clearLibrary() {
         items = [:]
         categories = [:]
@@ -156,6 +173,8 @@ final class IPTVStore {
         accountInfo = nil
         xmltvLoadTask?.cancel()
         epgLinkTask?.cancel()
+        backgroundEnrichTask?.cancel()
+        mediaInfoSaveTask?.cancel()
         xmltvPrograms = [:]
         xmltvChannelDescriptors = []
         linkedEPGChannelByStreamID = [:]
@@ -262,6 +281,7 @@ final class IPTVStore {
                 }
             }
             if loadedAccountKey != accountKey || items.isEmpty {
+                isLoading = true
                 let loadedCache: (
                     snapshot: CachedLibrarySnapshot,
                     items: [LibrarySection: [StreamItem]],
@@ -304,6 +324,7 @@ final class IPTVStore {
                         ensureSmartEPGReady(credentials: m3uCreds, forceRefresh: false)
                     }
                     if total > 0 && (lowDataActive || LibraryCacheStore.isFresh(savedAt: loadedCache.snapshot.savedAt, refreshIntervalHours: refreshIntervalHours)) {
+                        isLoading = false
                         return
                     }
                 }
@@ -749,6 +770,7 @@ final class IPTVStore {
             }
 
             if loadedAccountKey != accountKey || items.isEmpty {
+                isLoading = true
                 let loadedCache: (
                     snapshot: CachedLibrarySnapshot,
                     items: [LibrarySection: [StreamItem]],
@@ -784,6 +806,7 @@ final class IPTVStore {
                     }
 
                     if total > 0 && (lowDataActive || LibraryCacheStore.isFresh(savedAt: loadedCache.snapshot.savedAt, refreshIntervalHours: refreshIntervalHours)) {
+                        isLoading = false
                         return
                     }
                 }
@@ -1343,7 +1366,55 @@ final class IPTVStore {
         }
 
         mediaInfoCache[cacheKey] = merged
+        scheduleMediaInfoDiskSave()
         return merged
+    }
+
+    private func scheduleMediaInfoDiskSave() {
+        mediaInfoSaveTask?.cancel()
+        mediaInfoSaveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled, let self else { return }
+            let snapshot = self.mediaInfoCache
+            await Task.detached(priority: .utility) {
+                MediaInfoDiskCache.save(snapshot)
+            }.value
+        }
+    }
+
+    /// Gently enriches up to `limit` uncached top Movies/Series in the background so country, genre,
+    /// director, cast, and IMDb metadata build up persistently without blocking UI or hammering servers.
+    func enrichTopCandidatesInBackground(
+        items: [(section: LibrarySection, item: StreamItem)],
+        credentials: ProviderCredentials,
+        lowDataActive: Bool = false,
+        limit: Int = 18
+    ) {
+        guard !lowDataActive, !isDemoMode, credentials.isComplete, !credentials.isM3U else { return }
+        let uncached = items.filter { entry in
+            entry.section != .live && mediaInfoCache["\(entry.section.id)-\(entry.item.id)"] == nil
+        }.prefix(limit)
+        guard !uncached.isEmpty else { return }
+
+        backgroundEnrichTask?.cancel()
+        let batch = Array(uncached)
+        let server = credentials.server
+        let username = credentials.username
+        let password = credentials.password
+        backgroundEnrichTask = Task(priority: .background) { [weak self] in
+            for entry in batch {
+                guard !Task.isCancelled, let self else { return }
+                _ = await self.fetchMediaInfo(
+                    item: entry.item,
+                    section: entry.section,
+                    seriesDetails: nil,
+                    server: server,
+                    username: username,
+                    password: password
+                )
+                try? await Task.sleep(for: .milliseconds(450))
+            }
+        }
     }
 
     private func fetchScreenwiseDetails(
@@ -1463,12 +1534,17 @@ final class IPTVStore {
 
     // MARK: OzOTV 2.0 — One Title, One Card & Smart Visual Hubs
 
+    var discoveryRevision: Int = 0
     @ObservationIgnored private var dedupCache: [String: [StackedStreamGroup]] = [:]
     @ObservationIgnored private var variantIndexBySection: [LibrarySection: [String: [StreamVariant]]] = [:]
     @ObservationIgnored private var categoryNameBySection: [LibrarySection: [String: String]] = [:]
     @ObservationIgnored private var smartHubsCache: [String: [SmartHubMatch]] = [:]
     @ObservationIgnored private var topTenCache: [String: [TopTenEntry]] = [:]
     @ObservationIgnored private var editorialShelvesCache: [String: [EditorialShelf]] = [:]
+    @ObservationIgnored private var pillItemsCache: [String: [StreamItem]] = [:]
+    @ObservationIgnored private var moreLikeThisCache: [String: [StreamItem]] = [:]
+    @ObservationIgnored private var inFlightDiscoveryKeys: Set<String> = []
+    @ObservationIgnored private var discoveryEpoch: Int = 0
     @ObservationIgnored private var homeMoviesCache: [StackedStreamGroup]?
     @ObservationIgnored private var v2CacheStamp: Date?
 
@@ -1479,6 +1555,10 @@ final class IPTVStore {
         smartHubsCache = [:]
         topTenCache = [:]
         editorialShelvesCache = [:]
+        pillItemsCache = [:]
+        moreLikeThisCache = [:]
+        inFlightDiscoveryKeys = []
+        discoveryEpoch += 1
         homeMoviesCache = nil
         v2CacheStamp = nil
     }
@@ -1491,6 +1571,10 @@ final class IPTVStore {
             smartHubsCache = [:]
             topTenCache = [:]
             editorialShelvesCache = [:]
+            pillItemsCache = [:]
+            moreLikeThisCache = [:]
+            inFlightDiscoveryKeys = []
+            discoveryEpoch += 1
             homeMoviesCache = nil
             v2CacheStamp = lastLibrarySyncDate
         }
@@ -1593,26 +1677,86 @@ final class IPTVStore {
         return result
     }
 
+    private func tasteCacheSignature(_ t: TasteProfile) -> String {
+        "\(t.updatedAt.timeIntervalSince1970)|\(t.contentLanguages.joined(separator: ","))|\(t.preferredCountries.joined(separator: ","))|\(t.genres.joined(separator: ","))|\(t.excludedGenres.joined(separator: ","))|\(t.preferredEra)|\(t.minRating)|\(t.boostedCategoryKeys.count)|\(t.excludedCategoryKeys.count)|\(t.dismissedItemIDs.count)"
+    }
+
+    private func topTenCacheKey(
+        sections: [LibrarySection],
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        tasteProfile: TasteProfile
+    ) -> String {
+        let secKey = sections.map(\.id).joined(separator: ",")
+        return "\(secKey)|\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
+    }
+
+    private func editorialCacheKey(
+        sections: [LibrarySection],
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        tasteProfile: TasteProfile
+    ) -> String {
+        let secKey = sections.map(\.id).joined(separator: ",")
+        return "\(secKey)|\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
+    }
+
+    private func pillCacheKey(
+        pillID: String,
+        section: LibrarySection,
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        tasteProfile: TasteProfile
+    ) -> String {
+        "pill|\(section.id)|\(pillID)|\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
+    }
+
     func smartHubs(
         hiddenCategoryKeys: Set<String>,
         kidsMode: Bool,
-        tasteProfile: TasteProfile = .default
+        tasteProfile: TasteProfile = .default,
+        allowSynchronousBuild: Bool = false
     ) -> [SmartHubMatch] {
+        _ = discoveryRevision
         ensureV2CachesFresh()
-        let tasteStamp = "\(tasteProfile.updatedAt.timeIntervalSince1970)|\(tasteProfile.contentLanguages.joined(separator: ","))|\(tasteProfile.excludedGenres.joined(separator: ","))|\(tasteProfile.minRating)"
-        let cacheKey = "\(kidsMode ? 1 : 0)|\(tasteStamp)|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
+        let cacheKey = "\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
         if let cached = smartHubsCache[cacheKey] {
             return cached
         }
-        let built = SmartHubCatalog.buildMatches(
-            items: items,
-            categories: categories,
-            hiddenCategoryKeys: hiddenCategoryKeys,
-            kidsMode: kidsMode,
-            tasteProfile: tasteProfile
-        )
-        smartHubsCache[cacheKey] = built
-        return built
+        guard !items.values.allSatisfy(\.isEmpty) else { return [] }
+        if allowSynchronousBuild {
+            let built = SmartHubCatalog.buildMatches(
+                items: items,
+                categories: categories,
+                hiddenCategoryKeys: hiddenCategoryKeys,
+                kidsMode: kidsMode,
+                tasteProfile: tasteProfile
+            )
+            smartHubsCache[cacheKey] = built
+            return built
+        }
+        let flightKey = "hubs|\(cacheKey)"
+        if inFlightDiscoveryKeys.insert(flightKey).inserted {
+            let itemsSnap = items
+            let catsSnap = categories
+            let epoch = discoveryEpoch
+            Task { [weak self] in
+                let built = await Task.detached(priority: .userInitiated) {
+                    SmartHubCatalog.buildMatches(
+                        items: itemsSnap,
+                        categories: catsSnap,
+                        hiddenCategoryKeys: hiddenCategoryKeys,
+                        kidsMode: kidsMode,
+                        tasteProfile: tasteProfile
+                    )
+                }.value
+                guard let self, self.discoveryEpoch == epoch else { return }
+                self.smartHubsCache[cacheKey] = built
+                self.inFlightDiscoveryKeys.remove(flightKey)
+                self.discoveryRevision += 1
+            }
+        }
+        return []
     }
 
     func topTen(
@@ -1621,23 +1765,36 @@ final class IPTVStore {
         kidsMode: Bool,
         tasteProfile: TasteProfile = .default
     ) -> [TopTenEntry] {
+        _ = discoveryRevision
         ensureV2CachesFresh()
-        let secKey = sections.map(\.id).joined(separator: ",")
-        let tasteStamp = "\(tasteProfile.updatedAt.timeIntervalSince1970)|\(tasteProfile.contentLanguages.joined(separator: ","))|\(tasteProfile.genres.joined(separator: ","))|\(tasteProfile.excludedGenres.joined(separator: ","))"
-        let cacheKey = "\(secKey)|\(kidsMode ? 1 : 0)|\(tasteStamp)|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
+        let cacheKey = topTenCacheKey(sections: sections, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
         if let cached = topTenCache[cacheKey] {
             return cached
         }
-        let built = OzStorefrontEngine.buildTopTen(
-            sections: sections,
-            items: items,
-            categories: categories,
-            hiddenCategoryKeys: hiddenCategoryKeys,
-            kidsMode: kidsMode,
-            tasteProfile: tasteProfile
-        )
-        topTenCache[cacheKey] = built
-        return built
+        guard sections.contains(where: { !(items[$0] ?? []).isEmpty }) else { return [] }
+        let flightKey = "top10|\(cacheKey)"
+        if inFlightDiscoveryKeys.insert(flightKey).inserted {
+            let itemsSnap = items
+            let catsSnap = categories
+            let epoch = discoveryEpoch
+            Task { [weak self] in
+                let built = await Task.detached(priority: .userInitiated) {
+                    OzStorefrontEngine.buildTopTen(
+                        sections: sections,
+                        items: itemsSnap,
+                        categories: catsSnap,
+                        hiddenCategoryKeys: hiddenCategoryKeys,
+                        kidsMode: kidsMode,
+                        tasteProfile: tasteProfile
+                    )
+                }.value
+                guard let self, self.discoveryEpoch == epoch else { return }
+                self.topTenCache[cacheKey] = built
+                self.inFlightDiscoveryKeys.remove(flightKey)
+                self.discoveryRevision += 1
+            }
+        }
+        return []
     }
 
     func editorialShelves(
@@ -1646,22 +1803,151 @@ final class IPTVStore {
         kidsMode: Bool,
         tasteProfile: TasteProfile = .default
     ) -> [EditorialShelf] {
+        _ = discoveryRevision
         ensureV2CachesFresh()
-        let secKey = sections.map(\.id).joined(separator: ",")
-        let tasteStamp = "\(tasteProfile.updatedAt.timeIntervalSince1970)|\(tasteProfile.contentLanguages.joined(separator: ","))|\(tasteProfile.excludedGenres.joined(separator: ","))"
-        let cacheKey = "\(secKey)|\(kidsMode ? 1 : 0)|\(tasteStamp)|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
+        let cacheKey = editorialCacheKey(sections: sections, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
         if let cached = editorialShelvesCache[cacheKey] {
             return cached
         }
-        let built = OzStorefrontEngine.buildEditorialShelves(
-            sections: sections,
-            items: items,
-            categories: categories,
+        guard sections.contains(where: { !(items[$0] ?? []).isEmpty }) else { return [] }
+        let flightKey = "ed|\(cacheKey)"
+        if inFlightDiscoveryKeys.insert(flightKey).inserted {
+            let itemsSnap = items
+            let catsSnap = categories
+            let epoch = discoveryEpoch
+            Task { [weak self] in
+                let built = await Task.detached(priority: .userInitiated) {
+                    OzStorefrontEngine.buildEditorialShelves(
+                        sections: sections,
+                        items: itemsSnap,
+                        categories: catsSnap,
+                        hiddenCategoryKeys: hiddenCategoryKeys,
+                        kidsMode: kidsMode,
+                        tasteProfile: tasteProfile
+                    )
+                }.value
+                guard let self, self.discoveryEpoch == epoch else { return }
+                self.editorialShelvesCache[cacheKey] = built
+                self.inFlightDiscoveryKeys.remove(flightKey)
+                self.discoveryRevision += 1
+            }
+        }
+        return []
+    }
+
+    func storefrontPillItems(
+        _ pill: StorefrontFilterPill,
+        section: LibrarySection,
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        tasteProfile: TasteProfile = .default
+    ) -> [StreamItem] {
+        _ = discoveryRevision
+        ensureV2CachesFresh()
+        let cacheKey = pillCacheKey(pillID: pill.id, section: section, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        if let cached = pillItemsCache[cacheKey] {
+            return cached
+        }
+        let secItems = items[section] ?? []
+        guard !secItems.isEmpty else { return [] }
+        if inFlightDiscoveryKeys.insert(cacheKey).inserted {
+            let secCats = categories[section] ?? []
+            let epoch = discoveryEpoch
+            Task { [weak self] in
+                let built = await Task.detached(priority: .userInitiated) {
+                    OzStorefrontEngine.itemsMatchingPill(
+                        pill,
+                        section: section,
+                        items: secItems,
+                        categories: secCats,
+                        hiddenCategoryKeys: hiddenCategoryKeys,
+                        kidsMode: kidsMode,
+                        tasteProfile: tasteProfile
+                    )
+                }.value
+                guard let self, self.discoveryEpoch == epoch else { return }
+                self.pillItemsCache[cacheKey] = built
+                self.inFlightDiscoveryKeys.remove(cacheKey)
+                self.discoveryRevision += 1
+            }
+        }
+        return []
+    }
+
+    func isDiscoveryLoading(
+        sections: [LibrarySection] = [.movies, .series],
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        tasteProfile: TasteProfile = .default
+    ) -> Bool {
+        _ = discoveryRevision
+        ensureV2CachesFresh()
+        if isLoading { return true }
+        guard sections.contains(where: { !(items[$0] ?? []).isEmpty }) else { return false }
+        let tKey = topTenCacheKey(sections: sections, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        let eKey = editorialCacheKey(sections: sections, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        return topTenCache[tKey] == nil || editorialShelvesCache[eKey] == nil
+    }
+
+    func isPillLoading(
+        _ pill: StorefrontFilterPill,
+        section: LibrarySection,
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        tasteProfile: TasteProfile = .default
+    ) -> Bool {
+        _ = discoveryRevision
+        ensureV2CachesFresh()
+        guard !(items[section] ?? []).isEmpty else { return isLoading }
+        let key = pillCacheKey(pillID: pill.id, section: section, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        return pillItemsCache[key] == nil
+    }
+
+    /// Warms Home, Movies, Series, and Smart Hubs off the main thread so tab switches are instant.
+    func prewarmDiscovery(
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        tasteProfile: TasteProfile
+    ) {
+        _ = topTen(sections: [.movies, .series], hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        _ = editorialShelves(sections: [.movies, .series], hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        _ = smartHubs(hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        _ = topTen(sections: [.movies], hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        _ = editorialShelves(sections: [.movies], hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        _ = topTen(sections: [.series], hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        _ = editorialShelves(sections: [.series], hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+    }
+
+    /// Cached "More Like This" lookup so Movie/Series Details don't re-scan the catalog on every focus tick.
+    func moreLikeThis(
+        for anchor: StreamItem,
+        section: LibrarySection,
+        anchorInfo: MediaInfoDetails? = nil,
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        limit: Int = 14
+    ) -> [StreamItem] {
+        ensureV2CachesFresh()
+        let infoSig = "\(anchorInfo?.genre ?? "")|\(anchorInfo?.director ?? "")|\(anchorInfo?.releaseYear ?? "")"
+        let cacheKey = "\(section.id)|\(anchor.id)|\(kidsMode ? 1 : 0)|\(limit)|\(infoSig)|\(hiddenCategoryKeys.count)"
+        if let cached = moreLikeThisCache[cacheKey] {
+            return cached
+        }
+        let built = OzStorefrontEngine.moreLikeThis(
+            for: anchor,
+            section: section,
+            anchorInfo: anchorInfo,
+            items: items[section] ?? [],
+            categories: categories[section] ?? [],
+            mediaInfoCache: mediaInfoCache,
             hiddenCategoryKeys: hiddenCategoryKeys,
             kidsMode: kidsMode,
-            tasteProfile: tasteProfile
+            limit: limit
         )
-        editorialShelvesCache[cacheKey] = built
+        if moreLikeThisCache.count > 40 {
+            moreLikeThisCache = [:]
+        }
+        moreLikeThisCache[cacheKey] = built
         return built
     }
 
@@ -1675,6 +1961,31 @@ final class IPTVStore {
         let map = Dictionary(list.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         categoryNameBySection[section] = map
         return map[cid]
+    }
+
+    /// Fetches the actor/director's filmography via Wikipedia + TVMaze and intersects it against the full Movies & Series catalog off the main thread.
+    func resolveRelatedTitles(
+        for personName: String,
+        excludingItemID: String?,
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool
+    ) async -> [(section: LibrarySection, item: StreamItem)] {
+        let filmography = await PersonFilmographyResolver.shared.fetchFilmographyTitles(for: personName)
+        let itemsSnapshot = items
+        let catsSnapshot = categories
+        let cacheSnapshot = mediaInfoCache
+        return await Task.detached(priority: .userInitiated) {
+            InSightEngine.relatedTitles(
+                for: personName,
+                excludingItemID: excludingItemID,
+                items: itemsSnapshot,
+                categories: catsSnapshot,
+                mediaInfoCache: cacheSnapshot,
+                filmographyTitles: filmography,
+                hiddenCategoryKeys: hiddenCategoryKeys,
+                kidsMode: kidsMode
+            )
+        }.value
     }
 
 }
@@ -1718,6 +2029,7 @@ final class UserLibraryStore {
     var programReminders: [ProgramReminder]
     var newEpisodeAlerts: [NewEpisodeAlert]
     var recommendations: RecommendationResult = .empty
+    var isRefreshingRecommendations: Bool = false
 
     @ObservationIgnored private var knownSeriesEpisodeCounts: [String: Int]
     @ObservationIgnored private var newEpisodeScanTask: Task<Void, Never>?
@@ -2299,6 +2611,8 @@ final class UserLibraryStore {
         let items = store.items
         let cats = store.categories
         guard !items.values.allSatisfy(\.isEmpty) else {
+            recommendationTask?.cancel()
+            isRefreshingRecommendations = false
             recommendations = .empty
             return
         }
@@ -2308,10 +2622,22 @@ final class UserLibraryStore {
         let savedWatchLater = watchLater
         let hidden = hiddenCategoryKeys
         let familySafe = (settings.hasParentalPIN && settings.maxMovieRating != "all") || activeProfile.isKids
-        let cachedMediaInfo = store.mediaInfoCache
+        let profilePrefix = activeProfile.storagePrefix
+        let impressionCounts = RecommendationFatigueStore.loadCounts(profilePrefix: profilePrefix)
+
+        store.prewarmDiscovery(
+            hiddenCategoryKeys: hidden,
+            kidsMode: activeProfile.isKids,
+            tasteProfile: profile
+        )
 
         recommendationTask?.cancel()
+        isRefreshingRecommendations = true
         recommendationTask = Task { [weak self] in
+            // Ensure disk-persisted MediaInfo cache has finished hydrating on cold launch before scoring
+            await store.awaitMediaInfoHydration()
+            guard !Task.isCancelled else { return }
+            let cachedMediaInfo = store.mediaInfoCache
             let curated = await Task.detached(priority: .userInitiated) {
                 RecommendationEngine.curate(
                     profile: profile,
@@ -2322,11 +2648,25 @@ final class UserLibraryStore {
                     categories: cats,
                     hiddenCategoryKeys: hidden,
                     restrictToFamilySafe: familySafe,
-                    mediaInfoCache: cachedMediaInfo
+                    mediaInfoCache: cachedMediaInfo,
+                    impressionCounts: impressionCounts
                 )
             }.value
             guard !Task.isCancelled, let self else { return }
             self.recommendations = curated
+            self.isRefreshingRecommendations = false
+            RecommendationFatigueStore.recordShown(
+                ids: curated.pickedForYou.map(\.id),
+                profilePrefix: profilePrefix
+            )
+            // Quietly enrich top uncached recommendations with provider/IMDb/Wikipedia metadata on disk
+            let savedCreds = ProviderCredentialsStore.load()
+            let topToEnrich = curated.pickedForYou.map { ($0.section, $0.item) }
+            store.enrichTopCandidatesInBackground(
+                items: topToEnrich,
+                credentials: savedCreds,
+                lowDataActive: settings.lowDataMode == "on"
+            )
         }
     }
 
@@ -2356,6 +2696,7 @@ final class UserLibraryStore {
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
         favourites = FavouriteList.toggling(in: favourites, section: section, item: item)
+        RecommendationFatigueStore.clear(entryID: "\(section.id)-\(item.id)", profilePrefix: activeProfile.storagePrefix)
         favouritesUpdatedAt = .now
         saveFavourites(syncCloud: true)
         syncTopShelf(playbackURLProvider: playbackURLProvider)
@@ -2375,6 +2716,7 @@ final class UserLibraryStore {
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
         if section == .movies || section == .series {
+            RecommendationFatigueStore.clear(entryID: "\(section.id)-\(item.id)", profilePrefix: activeProfile.storagePrefix)
             watchHistory = WatchHistory.recordingStart(
                 in: watchHistory,
                 section: section,

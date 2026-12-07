@@ -245,9 +245,11 @@ struct StreamDiagnosticsOverlay: View {
 struct ExternalSubtitleSheet: View {
     let initialQuery: String
     let imdbID: String?
+    var onClose: (() -> Void)? = nil
     let onAttachSubtitle: (URL, String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.ozTheme) private var theme
     @State private var query: String = ""
     @State private var languageCode: String = "all"
     @State private var results: [ExternalSubtitleResult] = []
@@ -264,7 +266,155 @@ struct ExternalSubtitleSheet: View {
         ("fr", "French"), ("es", "Spanish"), ("de", "German"), ("tr", "Turkish")
     ]
 
+    private func closeSheet() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
+        #if os(tvOS)
+        OzTVModalShell(
+            style: .inspector(width: 620),
+            title: "External Subtitles",
+            subtitle: "OpenSubtitles & Direct URL",
+            onClose: { closeSheet() }
+        ) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("SEARCH OPENSUBTITLES")
+                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .tracking(1.1)
+                            .foregroundStyle(theme.accent)
+
+                        TextField("Movie or Series title", text: $query)
+                            .font(.system(size: 19, weight: .medium))
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(languages, id: \.code) { item in
+                                    let active = languageCode == item.code
+                                    Button {
+                                        languageCode = item.code
+                                    } label: {
+                                        Text(item.label)
+                                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                                            .foregroundStyle(active ? .black : .white.opacity(0.88))
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 7)
+                                            .background(active ? theme.accent : Color.white.opacity(0.10), in: Capsule())
+                                    }
+                                    .buttonStyle(OzPillButtonStyle())
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+
+                        Button {
+                            Task { await performSearch() }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "magnifyingglass")
+                                Text(isSearching ? "Searching…" : "Search Subtitles")
+                                if isSearching {
+                                    Spacer()
+                                    ProgressView().tint(.black)
+                                }
+                            }
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .padding(.horizontal, 16)
+                            .background(theme.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.02))
+                        .disabled(isSearching)
+                    }
+
+                    if !results.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("RESULTS (\(results.count))")
+                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                .tracking(1.1)
+                                .foregroundStyle(theme.accent)
+
+                            ForEach(results) { sub in
+                                Button {
+                                    Task { await downloadAndAttach(sub) }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(sub.title)
+                                                .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                            Text("\(sub.language) · .\(sub.format.uppercased())")
+                                                .font(.system(size: 14, weight: .medium, design: .rounded))
+                                                .foregroundStyle(.white.opacity(0.58))
+                                        }
+                                        Spacer()
+                                        if isDownloadingID == sub.id {
+                                            ProgressView().tint(theme.accent)
+                                        } else {
+                                            Image(systemName: "arrow.down.circle.fill")
+                                                .font(.system(size: 20))
+                                                .foregroundStyle(theme.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 12)
+                                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                }
+                                .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.015, fillOnFocus: true))
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("DIRECT URL (.SRT / .VTT)")
+                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .tracking(1.1)
+                            .foregroundStyle(.white.opacity(0.65))
+
+                        TextField("https://example.com/subtitles.srt", text: $directURLText)
+                            .font(.system(size: 18))
+                            .autocorrectionDisabled()
+
+                        Button {
+                            Task { await loadDirectURL() }
+                        } label: {
+                            Label("Load Subtitle URL", systemImage: "link")
+                                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.02, fillOnFocus: true))
+                        .disabled(directURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if let statusMessage {
+                        Text(statusMessage)
+                            .font(.system(size: 15, weight: .medium, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .task {
+            if query.isEmpty {
+                query = MediaInfoParser.cleanTitleForLookup(initialQuery)
+            }
+            await performSearch()
+        }
+        #else
         NavigationStack {
             List {
                 Section("Search OpenSubtitles") {
@@ -336,9 +486,10 @@ struct ExternalSubtitleSheet: View {
                 }
             }
             .navigationTitle("External Subtitles")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
+                    Button("Close") { closeSheet() }
                 }
             }
             #if os(iOS)
@@ -355,7 +506,7 @@ struct ExternalSubtitleSheet: View {
                         .appendingPathComponent("ozotv-local-\(UUID().uuidString).\(ext)")
                     if (try? Data(contentsOf: picked).write(to: tempURL)) != nil {
                         onAttachSubtitle(tempURL, picked.lastPathComponent)
-                        dismiss()
+                        closeSheet()
                     } else {
                         statusMessage = "Could not read selected subtitle file."
                     }
@@ -369,6 +520,7 @@ struct ExternalSubtitleSheet: View {
                 await performSearch()
             }
         }
+        #endif
     }
 
     private func performSearch() async {
@@ -389,7 +541,7 @@ struct ExternalSubtitleSheet: View {
         do {
             let localURL = try await SubtitleSearchService.downloadToTempFile(from: sub.downloadURL, preferredExtension: sub.format)
             onAttachSubtitle(localURL, "\(sub.language) (\(sub.title))")
-            dismiss()
+            closeSheet()
         } catch {
             statusMessage = "Failed to download subtitle: \(error.localizedDescription)"
         }
@@ -406,7 +558,7 @@ struct ExternalSubtitleSheet: View {
             let ext = url.pathExtension.isEmpty ? "srt" : url.pathExtension
             let localURL = try await SubtitleSearchService.downloadToTempFile(from: url, preferredExtension: ext)
             onAttachSubtitle(localURL, url.lastPathComponent)
-            dismiss()
+            closeSheet()
         } catch {
             statusMessage = "Could not load subtitle URL: \(error.localizedDescription)"
         }
@@ -1493,6 +1645,181 @@ struct EPGChannelOverrideSheet: View {
     }
 
     var body: some View {
+        #if os(tvOS)
+        let subtitleLine = siblingCount > 1
+            ? "\(channel.name) · Syncs \(siblingCount) quality streams"
+            : channel.name
+        OzTVModalShell(
+            style: .inspector(width: 720),
+            title: "Match EPG Schedule",
+            subtitle: subtitleLine,
+            onClose: { dismiss() },
+            trailingHeader: {
+                if currentOverrideID != nil {
+                    Button {
+                        store.setManualEPGOverride(for: channel, epgChannelID: nil)
+                        onApplied()
+                        dismiss()
+                    } label: {
+                        Label("Auto", systemImage: "arrow.counterclockwise")
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(OzPillButtonStyle())
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Label("Time Shift: \(EPGOffsetFormatter.label(forMinutes: channelOffsetMinutes))", systemImage: "clock.badge.checkmark")
+                        .font(.system(size: 16, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.88))
+                    Spacer()
+                    Button {
+                        store.setChannelEPGOffset(for: channel, minutes: max(-720, channelOffsetMinutes - 30))
+                        onApplied()
+                    } label: {
+                        Text("−30m")
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(OzPillButtonStyle())
+
+                    Button {
+                        store.setChannelEPGOffset(for: channel, minutes: min(720, channelOffsetMinutes + 30))
+                        onApplied()
+                    } label: {
+                        Text("+30m")
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(OzPillButtonStyle())
+
+                    if channelOffsetMinutes != 0 {
+                        Button {
+                            store.setChannelEPGOffset(for: channel, minutes: 0)
+                            onApplied()
+                        } label: {
+                            Text("0m")
+                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(theme.accent, in: Capsule())
+                        }
+                        .buttonStyle(OzPillButtonStyle())
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.white.opacity(0.60))
+                    TextField("Search EPG channels (e.g. beIN Sports 1, Sky Sports)…", text: $searchText)
+                        .font(.system(size: 18))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if candidateDescriptors.isEmpty {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: "calendar.badge.exclamationmark")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.white.opacity(0.45))
+                        Text(store.xmltvChannelDescriptors.isEmpty
+                             ? "Loading Regional EPG Pack in the background…"
+                             : "No EPG channels matched \"\(searchText)\"")
+                            .font(.system(size: 18, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.75))
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(candidateDescriptors, id: \.id) { desc in
+                                let primaryName = desc.displayNames.first ?? desc.id
+                                let key = desc.id.lowercased()
+                                let effectiveDelta = store.effectiveEPGOffsetMinutes(for: channel)
+                                let shiftedList = (store.xmltvPrograms[key] ?? []).map { $0.shifted(byMinutes: effectiveDelta) }
+                                let liveNow = EPGNowNext.resolve(from: shiftedList, at: .now).current
+                                let isSelected = currentOverrideID?.lowercased() == key
+
+                                Button {
+                                    store.setManualEPGOverride(for: channel, epgChannelID: desc.id)
+                                    onApplied()
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 14) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 8) {
+                                                Text(primaryName)
+                                                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(1)
+                                                Text(desc.id)
+                                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                                    .foregroundStyle(.white.opacity(0.48))
+                                                    .lineLimit(1)
+                                            }
+                                            if let liveNow {
+                                                Text("ON NOW: \(liveNow.title)")
+                                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                                    .foregroundStyle(theme.accent)
+                                                    .lineLimit(1)
+                                            } else {
+                                                let count = store.xmltvPrograms[key]?.count ?? 0
+                                                Text("\(count) scheduled programs")
+                                                    .font(.system(size: 14, weight: .medium, design: .rounded))
+                                                    .foregroundStyle(.white.opacity(0.50))
+                                            }
+                                        }
+                                        Spacer()
+                                        if isSelected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 20))
+                                                .foregroundStyle(theme.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 12)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(isSelected ? theme.accent.opacity(0.20) : Color.white.opacity(0.07))
+                                    )
+                                }
+                                .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.01, fillOnFocus: true))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            let fp = ChannelFingerprint.build(rawName: channel.name)
+            if !fp.coreKey.isEmpty {
+                searchText = fp.coreKey
+            }
+            siblingCount = store.siblingChannels(for: channel).count
+        }
+        #else
         ZStack {
             Color(red: 0.04, green: 0.05, blue: 0.09).ignoresSafeArea()
 
@@ -1500,15 +1827,15 @@ struct EPGChannelOverrideSheet: View {
                 HStack(spacing: 16) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Match EPG Schedule")
-                            .font(.system(size: 30, weight: .bold, design: .rounded))
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Text(channel.name)
-                                .font(.system(size: 18, weight: .medium))
+                                .font(.subheadline.weight(.medium))
                                 .foregroundStyle(theme.accent)
                                 .lineLimit(1)
                             if siblingCount > 1 {
-                                Text("· Syncs \(siblingCount) quality streams & iCloud")
+                                Text("· Syncs \(siblingCount) streams")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.white.opacity(0.62))
                                     .lineLimit(1)
@@ -1522,34 +1849,25 @@ struct EPGChannelOverrideSheet: View {
                             onApplied()
                             dismiss()
                         } label: {
-                            Label("Reset to Auto", systemImage: "arrow.counterclockwise")
-                                .font(.system(size: 17, weight: .bold, design: .rounded))
+                            Label("Auto", systemImage: "arrow.counterclockwise")
+                                .font(.subheadline.weight(.bold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 10)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
                                 .background(Color.white.opacity(0.12), in: Capsule())
                         }
-                        #if os(tvOS)
-                        .buttonStyle(OzPillButtonStyle())
-                        #else
                         .buttonStyle(.plain)
-                        #endif
                     }
                     Button {
                         dismiss()
                     } label: {
-                        Label("Close", systemImage: "xmark")
-                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(Color.white.opacity(0.12), in: Capsule())
+                            .frame(width: 34, height: 34)
+                            .background(Color.white.opacity(0.12), in: Circle())
                     }
-                    #if os(tvOS)
-                    .buttonStyle(OzPillButtonStyle())
-                    #else
                     .buttonStyle(.plain)
-                    #endif
                 }
 
                 // Per-Channel Time-Shift Offset Bar (-30m / +30m / Reset)
@@ -1569,11 +1887,7 @@ struct EPGChannelOverrideSheet: View {
                             .padding(.vertical, 7)
                             .background(Color.white.opacity(0.12), in: Capsule())
                     }
-                    #if os(tvOS)
-                    .buttonStyle(OzPillButtonStyle())
-                    #else
                     .buttonStyle(.plain)
-                    #endif
 
                     Button {
                         store.setChannelEPGOffset(for: channel, minutes: min(720, channelOffsetMinutes + 30))
@@ -1586,11 +1900,7 @@ struct EPGChannelOverrideSheet: View {
                             .padding(.vertical, 7)
                             .background(Color.white.opacity(0.12), in: Capsule())
                     }
-                    #if os(tvOS)
-                    .buttonStyle(OzPillButtonStyle())
-                    #else
                     .buttonStyle(.plain)
-                    #endif
 
                     if channelOffsetMinutes != 0 {
                         Button {
@@ -1604,11 +1914,7 @@ struct EPGChannelOverrideSheet: View {
                                 .padding(.vertical, 7)
                                 .background(theme.accent, in: Capsule())
                         }
-                        #if os(tvOS)
-                        .buttonStyle(OzPillButtonStyle())
-                        #else
                         .buttonStyle(.plain)
-                        #endif
                     }
                 }
                 .padding(.horizontal, 18)
@@ -1675,7 +1981,7 @@ struct EPGChannelOverrideSheet: View {
                                         VStack(alignment: .leading, spacing: 4) {
                                             HStack(spacing: 8) {
                                                 Text(primaryName)
-                                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                                    .font(.subheadline.weight(.bold))
                                                     .foregroundStyle(.white)
                                                     .lineLimit(1)
                                                 Text(desc.id)
@@ -1685,7 +1991,7 @@ struct EPGChannelOverrideSheet: View {
                                             }
                                             if let liveNow {
                                                 Text("ON NOW: \(liveNow.title)")
-                                                    .font(.subheadline.weight(.semibold))
+                                                    .font(.caption.weight(.semibold))
                                                     .foregroundStyle(theme.accent)
                                                     .lineLimit(1)
                                             } else {
@@ -1709,18 +2015,14 @@ struct EPGChannelOverrideSheet: View {
                                             .fill(isSelected ? theme.accent.opacity(0.20) : Color.white.opacity(0.07))
                                     )
                                 }
-                                #if os(tvOS)
-                                .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.01, fillOnFocus: true))
-                                #else
                                 .buttonStyle(.plain)
-                                #endif
                             }
                         }
                         .padding(.vertical, 6)
                     }
                 }
             }
-            .padding(32)
+            .padding(22)
         }
         .onAppear {
             let fp = ChannelFingerprint.build(rawName: channel.name)
@@ -1729,6 +2031,7 @@ struct EPGChannelOverrideSheet: View {
             }
             siblingCount = store.siblingChannels(for: channel).count
         }
+        #endif
     }
 }
 
@@ -1751,17 +2054,142 @@ struct EPGRegionalPacksSheet: View {
     }
 
     var body: some View {
+        #if os(tvOS)
+        OzTVModalShell(
+            style: .fullScreen,
+            title: "Smart EPG & Regional Packs",
+            subtitle: "\(matchedLiveCount) / \(realLiveCount) Live channels linked · \(store.xmltvChannelDescriptors.count) EPG schedules cached",
+            onClose: { dismiss() },
+            trailingHeader: {
+                Button {
+                    store.ensureSmartEPGReady(
+                        credentials: credentials,
+                        preferredLanguages: preferredLanguages,
+                        forceRefresh: true
+                    )
+                } label: {
+                    Label(store.isLoadingXMLTV ? "Syncing…" : "Refresh Now", systemImage: "arrow.clockwise")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .background(theme.accent, in: Capsule())
+                }
+                .disabled(store.isLoadingXMLTV)
+                .buttonStyle(OzPillButtonStyle())
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                if let synced = store.epgLastSyncedAt {
+                    Text("Last updated \(synced.formatted(date: .abbreviated, time: .shortened)) · Synced via iCloud")
+                        .font(.system(size: 15, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .padding(.horizontal, 54)
+                }
+
+                ScrollView {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 18), GridItem(.flexible(), spacing: 18)],
+                        spacing: 14
+                    ) {
+                        let isAuto = store.selectedEPGPackIDs.isEmpty
+                        Button {
+                            store.setSelectedEPGPackIDs([], credentials: credentials, preferredLanguages: preferredLanguages)
+                        } label: {
+                            HStack(spacing: 14) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Automatic (Recommended)")
+                                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                                        .foregroundStyle(.white)
+                                    Text("Picks regional & sports packs from your Live categories and Taste languages")
+                                        .font(.system(size: 14, weight: .medium, design: .rounded))
+                                        .foregroundStyle(.white.opacity(0.62))
+                                        .lineLimit(2)
+                                }
+                                Spacer()
+                                if isAuto {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 22))
+                                        .foregroundStyle(theme.accent)
+                                }
+                            }
+                            .padding(18)
+                            .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(isAuto ? theme.accent.opacity(0.20) : Color.white.opacity(0.07))
+                            )
+                        }
+                        .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.015, fillOnFocus: true))
+
+                        ForEach(PublicEPGPackCatalog.allPacks) { pack in
+                            let selected = store.selectedEPGPackIDs.contains(pack.id)
+                            let activeInAuto = isAuto && store.activeEPGPackNames.contains(pack.title)
+                            Button {
+                                var updated = store.selectedEPGPackIDs
+                                if isAuto {
+                                    let currentAuto = PublicEPGPackCatalog.recommendedPacks(
+                                        liveCategories: store.categories[.live] ?? [],
+                                        sampleLiveItems: Array((store.items[.live] ?? []).prefix(250)),
+                                        preferredLanguages: preferredLanguages
+                                    )
+                                    updated = Set(currentAuto.map(\.id))
+                                }
+                                if updated.contains(pack.id) {
+                                    updated.remove(pack.id)
+                                } else {
+                                    updated.insert(pack.id)
+                                }
+                                store.setSelectedEPGPackIDs(updated, credentials: credentials, preferredLanguages: preferredLanguages)
+                            } label: {
+                                HStack(spacing: 14) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(pack.title)
+                                            .font(.system(size: 19, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Text(pack.url.host ?? "XMLTV Pack")
+                                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.48))
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if selected || activeInAuto {
+                                        Text(isAuto ? "Auto" : "Active")
+                                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 4)
+                                            .background(theme.accent, in: Capsule())
+                                    }
+                                }
+                                .padding(18)
+                                .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill((selected || activeInAuto) ? theme.accent.opacity(0.16) : Color.white.opacity(0.06))
+                                )
+                            }
+                            .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.015, fillOnFocus: true))
+                        }
+                    }
+                    .padding(.horizontal, 54)
+                    .padding(.vertical, 12)
+                }
+            }
+        }
+        #else
         ZStack {
             Color(red: 0.04, green: 0.05, blue: 0.09).ignoresSafeArea()
 
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Smart EPG & Regional Packs")
-                            .font(.system(size: 28, weight: .bold, design: .rounded))
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
-                        Text("\(matchedLiveCount) / \(realLiveCount) Live channels linked · \(store.xmltvChannelDescriptors.count) EPG schedules cached")
-                            .font(.subheadline.weight(.medium))
+                        Text("\(matchedLiveCount) / \(realLiveCount) linked · \(store.xmltvChannelDescriptors.count) cached")
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(theme.accent)
                     }
                     Spacer()
@@ -1772,35 +2200,26 @@ struct EPGRegionalPacksSheet: View {
                             forceRefresh: true
                         )
                     } label: {
-                        Label(store.isLoadingXMLTV ? "Syncing…" : "Refresh Now", systemImage: "arrow.clockwise")
-                            .font(.subheadline.weight(.bold))
+                        Label(store.isLoadingXMLTV ? "Syncing…" : "Refresh", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.bold))
                             .foregroundStyle(.black)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
                             .background(theme.accent, in: Capsule())
                     }
                     .disabled(store.isLoadingXMLTV)
-                    #if os(tvOS)
-                    .buttonStyle(OzPillButtonStyle())
-                    #else
                     .buttonStyle(.plain)
-                    #endif
 
                     Button {
                         dismiss()
                     } label: {
-                        Label("Done", systemImage: "checkmark")
+                        Image(systemName: "xmark")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(Color.white.opacity(0.12), in: Capsule())
+                            .frame(width: 34, height: 34)
+                            .background(Color.white.opacity(0.12), in: Circle())
                     }
-                    #if os(tvOS)
-                    .buttonStyle(OzPillButtonStyle())
-                    #else
                     .buttonStyle(.plain)
-                    #endif
                 }
 
                 if let synced = store.epgLastSyncedAt {
@@ -1837,11 +2256,7 @@ struct EPGRegionalPacksSheet: View {
                                     .fill(isAuto ? theme.accent.opacity(0.20) : Color.white.opacity(0.07))
                             )
                         }
-                        #if os(tvOS)
-                        .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.01, fillOnFocus: true))
-                        #else
                         .buttonStyle(.plain)
-                        #endif
 
                         ForEach(PublicEPGPackCatalog.allPacks) { pack in
                             let selected = store.selectedEPGPackIDs.contains(pack.id)
@@ -1849,7 +2264,6 @@ struct EPGRegionalPacksSheet: View {
                             Button {
                                 var updated = store.selectedEPGPackIDs
                                 if isAuto {
-                                    // Seed from current auto packs so toggling one pack is intuitive
                                     let currentAuto = PublicEPGPackCatalog.recommendedPacks(
                                         liveCategories: store.categories[.live] ?? [],
                                         sampleLiveItems: Array((store.items[.live] ?? []).prefix(250)),
@@ -1889,18 +2303,15 @@ struct EPGRegionalPacksSheet: View {
                                         .fill((selected || activeInAuto) ? theme.accent.opacity(0.16) : Color.white.opacity(0.06))
                                 )
                             }
-                            #if os(tvOS)
-                            .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.01, fillOnFocus: true))
-                            #else
                             .buttonStyle(.plain)
-                            #endif
                         }
                     }
                     .padding(.vertical, 4)
                 }
             }
-            .padding(28)
+            .padding(22)
         }
+        #endif
     }
 }
 
@@ -2685,6 +3096,7 @@ struct CustomChannelListsView: View {
     let onPlayChannel: (StreamItem, URL?) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.ozTheme) private var theme
     @State private var newListName = ""
     @State private var managingListID: String?
     @State private var channelSearch = ""
@@ -2692,6 +3104,161 @@ struct CustomChannelListsView: View {
     private var allLive: [StreamItem] { store.items[.live] ?? [] }
 
     var body: some View {
+        #if os(tvOS)
+        ZStack {
+            OzTVModalShell(
+                style: .fullScreen,
+                title: "Custom Channel Lists",
+                subtitle: "\(userLibrary.customChannelLists.count) lists",
+                onClose: {
+                    if managingListID != nil {
+                        managingListID = nil
+                    } else {
+                        dismiss()
+                    }
+                }
+            ) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        HStack(spacing: 14) {
+                            TextField("New list name (e.g. Match Day, News, Kids)", text: $newListName)
+                                .font(.system(size: 19))
+                                .frame(maxWidth: 560)
+                            Button {
+                                let trimmed = newListName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !trimmed.isEmpty else { return }
+                                _ = userLibrary.createCustomChannelList(name: trimmed)
+                                newListName = ""
+                            } label: {
+                                Label("Add List", systemImage: "plus")
+                                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                                    .background(theme.accent, in: Capsule())
+                            }
+                            .buttonStyle(OzPillButtonStyle())
+                            .disabled(newListName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+
+                        if userLibrary.customChannelLists.isEmpty {
+                            Text("Create custom folders to organize and reorder your favourite live channels.")
+                                .font(.system(size: 18, weight: .medium, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.62))
+                                .padding(.top, 12)
+                        } else {
+                            ForEach(userLibrary.customChannelLists) { list in
+                                let resolved = CustomChannelListManager.resolveItems(for: list, allLiveItems: allLive)
+                                VStack(alignment: .leading, spacing: 12) {
+                                    HStack(spacing: 12) {
+                                        Text("\(list.name) (\(resolved.count))")
+                                            .font(.system(size: 20, weight: .bold, design: .rounded))
+                                            .foregroundStyle(.white)
+                                        Spacer()
+                                        Button {
+                                            channelSearch = ""
+                                            managingListID = list.id
+                                        } label: {
+                                            Label("Add Channels", systemImage: "plus.circle")
+                                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 7)
+                                                .background(Color.white.opacity(0.12), in: Capsule())
+                                        }
+                                        .buttonStyle(OzPillButtonStyle())
+
+                                        Button(role: .destructive) {
+                                            userLibrary.deleteCustomChannelList(id: list.id)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 16, weight: .semibold))
+                                                .foregroundStyle(.orange)
+                                                .frame(width: 38, height: 38)
+                                                .background(Color.orange.opacity(0.14), in: Circle())
+                                        }
+                                        .buttonStyle(OzPillButtonStyle())
+                                    }
+
+                                    ForEach(Array(resolved.enumerated()), id: \.element.id) { idx, channel in
+                                        HStack(spacing: 12) {
+                                            Button {
+                                                let url = store.playbackURL(
+                                                    for: channel,
+                                                    section: .live,
+                                                    server: credentials.server,
+                                                    username: credentials.username,
+                                                    password: credentials.password
+                                                )
+                                                dismiss()
+                                                onPlayChannel(channel, url)
+                                            } label: {
+                                                HStack {
+                                                    Text("\(idx + 1). \(channel.name)")
+                                                        .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                                        .foregroundStyle(.white)
+                                                        .lineLimit(1)
+                                                    Spacer()
+                                                }
+                                                .padding(.horizontal, 16)
+                                                .padding(.vertical, 10)
+                                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            }
+                                            .buttonStyle(OzCardButtonStyle(cornerRadius: 12, focusScale: 1.01, fillOnFocus: true))
+
+                                            if idx > 0 {
+                                                Button {
+                                                    userLibrary.moveChannel(inList: list.id, from: idx, to: idx - 1)
+                                                } label: {
+                                                    Image(systemName: "arrow.up")
+                                                        .font(.system(size: 15, weight: .bold))
+                                                        .foregroundStyle(.white)
+                                                        .frame(width: 38, height: 38)
+                                                        .background(Color.white.opacity(0.10), in: Circle())
+                                                }
+                                                .buttonStyle(OzPillButtonStyle())
+                                            }
+                                            if idx < resolved.count - 1 {
+                                                Button {
+                                                    userLibrary.moveChannel(inList: list.id, from: idx, to: idx + 1)
+                                                } label: {
+                                                    Image(systemName: "arrow.down")
+                                                        .font(.system(size: 15, weight: .bold))
+                                                        .foregroundStyle(.white)
+                                                        .frame(width: 38, height: 38)
+                                                        .background(Color.white.opacity(0.10), in: Circle())
+                                                }
+                                                .buttonStyle(OzPillButtonStyle())
+                                            }
+                                            Button(role: .destructive) {
+                                                userLibrary.toggleChannel(channel.id, inList: list.id)
+                                            } label: {
+                                                Image(systemName: "minus.circle")
+                                                    .font(.system(size: 16, weight: .semibold))
+                                                    .foregroundStyle(.orange)
+                                                    .frame(width: 38, height: 38)
+                                                    .background(Color.orange.opacity(0.12), in: Circle())
+                                            }
+                                            .buttonStyle(OzPillButtonStyle())
+                                        }
+                                    }
+                                }
+                                .padding(20)
+                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 54)
+                    .padding(.vertical, 14)
+                }
+            }
+
+            if managingListID != nil {
+                tvAddChannelsInspector
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        #else
         NavigationStack {
             List {
                 Section("Create Custom List") {
@@ -2773,6 +3340,7 @@ struct CustomChannelListsView: View {
                 }
             }
             .navigationTitle("Custom Channel Lists")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
@@ -2785,8 +3353,63 @@ struct CustomChannelListsView: View {
                 addChannelsSheet
             }
         }
+        #endif
     }
 
+    #if os(tvOS)
+    private var tvAddChannelsInspector: some View {
+        let listID = managingListID ?? ""
+        let currentIDs = Set(userLibrary.customChannelLists.first(where: { $0.id == listID })?.channelIDs ?? [])
+        let filtered: [StreamItem] = {
+            let q = channelSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if q.isEmpty { return Array(allLive.prefix(120)) }
+            return Array(allLive.filter { $0.name.lowercased().contains(q) }.prefix(120))
+        }()
+        return OzTVModalShell(
+            style: .inspector(width: 620),
+            title: "Add Channels",
+            subtitle: "\(currentIDs.count) selected",
+            onClose: { managingListID = nil }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("Search Live Channels", text: $channelSearch)
+                    .font(.system(size: 18))
+
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(filtered) { item in
+                            let selected = currentIDs.contains(item.id)
+                            Button {
+                                userLibrary.toggleChannel(item.id, inList: listID)
+                            } label: {
+                                HStack {
+                                    Text(item.name)
+                                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if selected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 19))
+                                            .foregroundStyle(theme.accent)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(selected ? theme.accent.opacity(0.18) : Color.white.opacity(0.07))
+                                )
+                            }
+                            .buttonStyle(OzCardButtonStyle(cornerRadius: 12, focusScale: 1.01, fillOnFocus: true))
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+    #else
     private var addChannelsSheet: some View {
         let listID = managingListID ?? ""
         let currentIDs = Set(userLibrary.customChannelLists.first(where: { $0.id == listID })?.channelIDs ?? [])
@@ -2811,6 +3434,7 @@ struct CustomChannelListsView: View {
             }
             .searchable(text: $channelSearch, prompt: "Search Live Channels")
             .navigationTitle("Add Channels")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { managingListID = nil }
@@ -2818,6 +3442,7 @@ struct CustomChannelListsView: View {
             }
         }
     }
+    #endif
 }
 
 // MARK: - Multi-User & Kids Profiles Sheet
@@ -3289,9 +3914,55 @@ struct SendToAppleTVSheet: View {
 
 struct TraktSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.ozTheme) private var theme
     @State private var config: TraktConfig = TraktConfigStore.load()
 
     var body: some View {
+        #if os(tvOS)
+        OzTVModalShell(
+            style: .dialog(width: 660),
+            title: "Trakt.tv Sync",
+            subtitle: "Auto-Scrobble",
+            onClose: { dismiss() }
+        ) {
+            VStack(alignment: .leading, spacing: 16) {
+                Toggle(isOn: $config.enabled) {
+                    Text("Enable Auto-Scrobble")
+                        .font(.system(size: 19, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+                .tint(theme.accent)
+
+                TextField("Trakt Client ID", text: $config.clientID)
+                    .font(.system(size: 18))
+                    .autocorrectionDisabled()
+
+                SecureField("OAuth Access Token", text: $config.accessToken)
+                    .font(.system(size: 18))
+
+                Text("Scrobbles movie and episode playback start, pause, and completion using your personal Trakt API token.")
+                    .font(.system(size: 15, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.62))
+
+                HStack(spacing: 14) {
+                    Spacer()
+                    Button {
+                        TraktConfigStore.save(config)
+                        dismiss()
+                    } label: {
+                        Text("Save")
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 11)
+                            .background(theme.accent, in: Capsule())
+                    }
+                    .buttonStyle(OzPillButtonStyle())
+                }
+                .padding(.top, 4)
+            }
+        }
+        #else
         NavigationStack {
             Form {
                 Section("Trakt.tv Scrobbling") {
@@ -3307,6 +3978,7 @@ struct TraktSettingsSheet: View {
                 }
             }
             .navigationTitle("Trakt.tv Sync")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -3319,6 +3991,7 @@ struct TraktSettingsSheet: View {
                 }
             }
         }
+        #endif
     }
 }
 

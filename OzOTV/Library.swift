@@ -28,6 +28,9 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
     var backdrop: URL?
     var rating: Double?
     var addedTimestamp: Int?
+    var releaseYear: Int?
+    var genreText: String?
+    var country: String?
     var epgChannelID: String?
     var tvArchive: Bool?
     var tvArchiveDurationDays: Int?
@@ -45,6 +48,9 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         backdrop: URL? = nil,
         rating: Double? = nil,
         addedTimestamp: Int? = nil,
+        releaseYear: Int? = nil,
+        genreText: String? = nil,
+        country: String? = nil,
         epgChannelID: String? = nil,
         tvArchive: Bool? = nil,
         tvArchiveDurationDays: Int? = nil,
@@ -61,6 +67,9 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         self.backdrop = backdrop
         self.rating = rating
         self.addedTimestamp = addedTimestamp
+        self.releaseYear = releaseYear
+        self.genreText = genreText
+        self.country = country
         self.epgChannelID = epgChannelID
         self.tvArchive = tvArchive
         self.tvArchiveDurationDays = tvArchiveDurationDays
@@ -74,10 +83,27 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         case episodeNumber = "episode_num", info
         case backdropPath = "backdrop_path", rating, rating5 = "rating_5based"
         case added, lastModified = "last_modified"
+        case year, releaseDate, releaseDateSnake = "release_date", genre
+        case country, originCountry = "origin_country"
         case epgChannelID = "epg_channel_id"
         case tvArchive = "tv_archive"
         case tvArchiveDurationDays = "tv_archive_duration"
         case catchupSourceTemplate = "catchup_source"
+    }
+
+    private static func parseReleaseYear(_ raw: String?) -> Int? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let exact = Int(trimmed), (1920...2035).contains(exact) {
+            return exact
+        }
+        // Extract leading YYYY from ISO/localized dates like "2024-03-01" or "01/05/2023"
+        let prefix4 = String(trimmed.prefix(4))
+        if let y = Int(prefix4), (1920...2035).contains(y) {
+            return y
+        }
+        return TopShelfEntry.inferReleaseYear(from: trimmed)
     }
 
     private struct EpisodeInfoArtwork: Decodable {
@@ -122,6 +148,12 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
             rating = nil
         }
         addedTimestamp = values.intValue(forKey: .added) ?? values.intValue(forKey: .lastModified)
+        releaseYear = Self.parseReleaseYear(values.stringValue(forKey: .year))
+            ?? Self.parseReleaseYear(values.stringValue(forKey: .releaseDate))
+            ?? Self.parseReleaseYear(values.stringValue(forKey: .releaseDateSnake))
+        let rawGenre = values.stringValue(forKey: .genre)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        genreText = (rawGenre?.isEmpty == false && rawGenre?.lowercased() != "n/a") ? rawGenre : nil
+        country = values.countryString(forKey: .country) ?? values.countryString(forKey: .originCountry)
         let rawEpg = values.stringValue(forKey: .epgChannelID)?.trimmingCharacters(in: .whitespacesAndNewlines)
         epgChannelID = (rawEpg?.isEmpty == false) ? rawEpg : nil
         if let archiveBool = try? values.decodeIfPresent(Bool.self, forKey: .tvArchive) {
@@ -148,6 +180,9 @@ nonisolated struct StreamItem: Identifiable, Codable, Hashable, Sendable {
         try container.encodeIfPresent(backdrop?.absoluteString, forKey: .backdropPath)
         try container.encodeIfPresent(rating, forKey: .rating)
         try container.encodeIfPresent(addedTimestamp, forKey: .added)
+        try container.encodeIfPresent(releaseYear, forKey: .year)
+        try container.encodeIfPresent(genreText, forKey: .genre)
+        try container.encodeIfPresent(country, forKey: .country)
         try container.encodeIfPresent(epgChannelID, forKey: .epgChannelID)
         try container.encodeIfPresent(tvArchive, forKey: .tvArchive)
         try container.encodeIfPresent(tvArchiveDurationDays, forKey: .tvArchiveDurationDays)
@@ -275,6 +310,127 @@ nonisolated enum LibraryCacheStore {
     }
 }
 
+/// Persistent disk cache for fetched provider/IMDb/Wikipedia `MediaInfoDetails` so country, genre,
+/// director, cast, and releaseYear survive app restarts and continuously sharpen recommendations.
+nonisolated enum MediaInfoDiskCache {
+    private static let fileName = "ozotv-mediainfo-cache-v1.json"
+
+    private struct Envelope: Codable {
+        var order: [String]
+        var entries: [String: MediaInfoDetails]
+    }
+
+    static func cacheFileURL(in directory: URL? = nil) -> URL? {
+        let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        return base?.appendingPathComponent(fileName)
+    }
+
+    static func load(directory: URL? = nil) -> [String: MediaInfoDetails] {
+        guard let url = cacheFileURL(in: directory),
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(Envelope.self, from: data) else {
+            return [:]
+        }
+        return decoded.entries
+    }
+
+    static func save(_ cache: [String: MediaInfoDetails], maxEntries: Int = 1000, directory: URL? = nil) {
+        guard let url = cacheFileURL(in: directory) else { return }
+        let keys = Array(cache.keys)
+        let keptKeys: [String]
+        if keys.count > maxEntries {
+            keptKeys = Array(keys.sorted().suffix(maxEntries))
+        } else {
+            keptKeys = keys
+        }
+        var trimmed: [String: MediaInfoDetails] = [:]
+        trimmed.reserveCapacity(keptKeys.count)
+        for k in keptKeys {
+            if let v = cache[k] { trimmed[k] = v }
+        }
+        let env = Envelope(order: keptKeys, entries: trimmed)
+        guard let data = try? JSONEncoder().encode(env) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
+/// Lightweight per-profile impression tracker that rotates ignored recommendations out after repeated unclicked days.
+nonisolated enum RecommendationFatigueStore {
+    private static let storageKey = "ozotv.recFatigue.v1"
+
+    private struct Record: Codable {
+        var lastDay: Int
+        var daysShown: Int
+    }
+
+    static func loadCounts(
+        profilePrefix: String = "",
+        defaults: UserDefaults = .standard,
+        now: Date = .now
+    ) -> [String: Int] {
+        let today = max(0, Int(now.timeIntervalSince1970 / 86_400))
+        let raw = loadRecords(profilePrefix: profilePrefix, defaults: defaults)
+        var counts: [String: Int] = [:]
+        for (id, rec) in raw where (today - rec.lastDay) <= 14 {
+            counts[id] = rec.daysShown
+        }
+        return counts
+    }
+
+    @discardableResult
+    static func recordShown(
+        ids: [String],
+        profilePrefix: String = "",
+        defaults: UserDefaults = .standard,
+        now: Date = .now
+    ) -> [String: Int] {
+        guard !ids.isEmpty else { return loadCounts(profilePrefix: profilePrefix, defaults: defaults, now: now) }
+        let today = max(0, Int(now.timeIntervalSince1970 / 86_400))
+        var records = loadRecords(profilePrefix: profilePrefix, defaults: defaults)
+            .filter { today - $0.value.lastDay <= 14 }
+        for id in ids {
+            if var existing = records[id] {
+                if existing.lastDay < today {
+                    existing.daysShown += 1
+                    existing.lastDay = today
+                    records[id] = existing
+                }
+            } else {
+                records[id] = Record(lastDay: today, daysShown: 1)
+            }
+        }
+        if records.count > 220 {
+            let trimmed = records.sorted { $0.value.lastDay > $1.value.lastDay }.prefix(220)
+            records = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
+        saveRecords(records, profilePrefix: profilePrefix, defaults: defaults)
+        return records.mapValues(\.daysShown)
+    }
+
+    static func clear(
+        entryID: String,
+        profilePrefix: String = "",
+        defaults: UserDefaults = .standard
+    ) {
+        var records = loadRecords(profilePrefix: profilePrefix, defaults: defaults)
+        guard records.removeValue(forKey: entryID) != nil else { return }
+        saveRecords(records, profilePrefix: profilePrefix, defaults: defaults)
+    }
+
+    private static func loadRecords(profilePrefix: String, defaults: UserDefaults) -> [String: Record] {
+        guard let data = defaults.data(forKey: profilePrefix + storageKey),
+              let decoded = try? JSONDecoder().decode([String: Record].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func saveRecords(_ records: [String: Record], profilePrefix: String, defaults: UserDefaults) {
+        guard let data = try? JSONEncoder().encode(records) else { return }
+        defaults.set(data, forKey: profilePrefix + storageKey)
+    }
+}
+
 private nonisolated extension KeyedDecodingContainer {
     func stringValue(forKey key: Key) -> String? {
         if let value = try? decode(String.self, forKey: key) {
@@ -284,6 +440,29 @@ private nonisolated extension KeyedDecodingContainer {
             return String(value)
         }
         return nil
+    }
+
+    func countryString(forKey key: Key) -> String? {
+        let raw: String?
+        if let str = try? decode(String.self, forKey: key) {
+            raw = str
+        } else if let list = try? decode([String].self, forKey: key) {
+            let joined = list
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
+            raw = joined.isEmpty ? nil : joined
+        } else {
+            raw = nil
+        }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.lowercased() != "n/a",
+              trimmed.lowercased() != "null",
+              trimmed != "0" else {
+            return nil
+        }
+        return trimmed
     }
 
     func intValue(forKey key: Key) -> Int? {
@@ -359,6 +538,7 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
     let episodeRunTime: String?
     let originalName: String?
     let imdbID: String?
+    let country: String?
 
     init(
         name: String? = nil,
@@ -372,7 +552,8 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
         rating: String? = nil,
         episodeRunTime: String? = nil,
         originalName: String? = nil,
-        imdbID: String? = nil
+        imdbID: String? = nil,
+        country: String? = nil
     ) {
         self.name = name
         self.plot = plot
@@ -386,6 +567,7 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
         self.episodeRunTime = episodeRunTime
         self.originalName = originalName
         self.imdbID = imdbID
+        self.country = country
     }
 
     enum CodingKeys: String, CodingKey {
@@ -397,6 +579,7 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
         case originalName = "o_name"
         case originalNameAlt = "original_name"
         case imdbID = "imdb_id"
+        case country, originCountry = "origin_country"
     }
 
     init(from decoder: Decoder) throws {
@@ -419,6 +602,7 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
         originalName = (try? c.decode(String.self, forKey: .originalName))
             ?? (try? c.decode(String.self, forKey: .originalNameAlt))
         imdbID = MediaInfoParser.validIMDbID(try? c.decode(String.self, forKey: .imdbID))
+        country = c.countryString(forKey: .country) ?? c.countryString(forKey: .originCountry)
     }
 
     private static func decodeFlexibleString(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> String? {
@@ -429,7 +613,7 @@ nonisolated struct SeriesMetadata: Decodable, Sendable {
     }
 }
 
-nonisolated struct ParentsGuideInfo: Equatable, Sendable {
+nonisolated struct ParentsGuideInfo: Codable, Equatable, Sendable {
     var ageRating: String?
     var recommendedAge: String?
     var safetyScore: Int?
@@ -442,13 +626,14 @@ nonisolated struct ParentsGuideInfo: Equatable, Sendable {
     }
 }
 
-nonisolated struct MediaInfoDetails: Equatable, Sendable {
+nonisolated struct MediaInfoDetails: Codable, Equatable, Sendable {
     var title: String
     var originalTitle: String? = nil
     var plot: String?
     var cast: String?
     var director: String?
     var genre: String?
+    var country: String? = nil
     var releaseYear: String?
     var rating: String?
     var imdbVotes: Int?
@@ -486,6 +671,7 @@ nonisolated struct MediaInfoDetails: Equatable, Sendable {
             cast: MediaInfoParser.nonEmpty(meta?.cast),
             director: MediaInfoParser.nonEmpty(meta?.director),
             genre: MediaInfoParser.nonEmpty(meta?.genre),
+            country: MediaInfoParser.nonEmpty(meta?.country),
             releaseYear: year,
             rating: MediaInfoParser.cleanRating(meta?.rating),
             imdbVotes: nil,
@@ -515,6 +701,7 @@ nonisolated enum MediaInfoParser {
         let actors: String?
         let director: String?
         let genre: String?
+        let country: String?
         let releaseDate: String?
         let rating: String?
         let duration: String?
@@ -524,6 +711,7 @@ nonisolated enum MediaInfoParser {
 
         enum CodingKeys: String, CodingKey {
             case name, plot, description, cast, actors, director, genre, rating, duration
+            case country, originCountry = "origin_country"
             case originalName = "o_name"
             case originalNameAlt = "original_name"
             case originalTitle = "original_title"
@@ -548,6 +736,7 @@ nonisolated enum MediaInfoParser {
             actors = try? c.decode(String.self, forKey: .actors)
             director = try? c.decode(String.self, forKey: .director)
             genre = try? c.decode(String.self, forKey: .genre)
+            country = c.countryString(forKey: .country) ?? c.countryString(forKey: .originCountry)
             releaseDate = (try? c.decode(String.self, forKey: .releaseDate))
                 ?? (try? c.decode(String.self, forKey: .releaseDateCamel))
             if let s = try? c.decode(String.self, forKey: .rating) {
@@ -817,6 +1006,7 @@ nonisolated enum MediaInfoParser {
             cast: nonEmpty(info.cast) ?? nonEmpty(info.actors),
             director: nonEmpty(info.director),
             genre: nonEmpty(info.genre),
+            country: nonEmpty(info.country),
             releaseYear: year,
             rating: cleanRating(info.rating),
             imdbVotes: nil,
@@ -928,17 +1118,64 @@ nonisolated enum MediaInfoParser {
         )
     }
 
+    private static let wikiDemonymMap: [(token: String, country: String)] = [
+        ("egyptian", "Egypt"),
+        ("saudi", "Saudi Arabia"),
+        ("emirati", "United Arab Emirates"),
+        ("kuwaiti", "Kuwait"),
+        ("qatari", "Qatar"),
+        ("bahraini", "Bahrain"),
+        ("omani", "Oman"),
+        ("lebanese", "Lebanon"),
+        ("syrian", "Syria"),
+        ("jordanian", "Jordan"),
+        ("moroccan", "Morocco"),
+        ("tunisian", "Tunisia"),
+        ("algerian", "Algeria"),
+        ("american", "United States"),
+        ("british", "United Kingdom"),
+        ("turkish", "Turkey"),
+        ("french", "France"),
+        ("spanish", "Spain"),
+        ("mexican", "Mexico"),
+        ("argentine", "Argentina"),
+        ("colombian", "Colombia"),
+        ("south korean", "South Korea"),
+        ("korean", "South Korea"),
+        ("japanese", "Japan"),
+        ("indian", "India"),
+        ("german", "Germany"),
+        ("italian", "Italy"),
+        ("canadian", "Canada"),
+        ("australian", "Australia")
+    ]
+
+    static func extractCountryFromDescription(_ text: String?) -> String? {
+        guard let text = nonEmpty(text)?.lowercased() else { return nil }
+        let padded = " \(text) "
+        for entry in wikiDemonymMap {
+            if padded.contains(" \(entry.token) ") || padded.contains("-\(entry.token) ") || padded.contains(" \(entry.token)-") {
+                return entry.country
+            }
+        }
+        return nil
+    }
+
     static func decodeWikipediaSummary(from data: Data, fallbackTitle: String) -> MediaInfoDetails? {
         guard let summary = try? JSONDecoder().decode(WikiSummary.self, from: data),
               let extract = nonEmpty(summary.extract) else {
             return nil
         }
+        let leadSentence = extract.split(separator: ".").first.map(String.init)
+        let inferredCountry = extractCountryFromDescription(summary.description)
+            ?? extractCountryFromDescription(leadSentence)
         return MediaInfoDetails(
             title: nonEmpty(summary.title) ?? fallbackTitle,
             plot: extract,
             cast: nil,
             director: nil,
             genre: nonEmpty(summary.description),
+            country: inferredCountry,
             releaseYear: nil,
             rating: nil,
             imdbVotes: nil,
@@ -988,6 +1225,7 @@ nonisolated enum MediaInfoParser {
             cast: nonEmpty(primary.cast) ?? fallback.cast,
             director: nonEmpty(primary.director) ?? fallback.director,
             genre: nonEmpty(primary.genre) ?? fallback.genre,
+            country: nonEmpty(primary.country) ?? fallback.country,
             releaseYear: nonEmpty(primary.releaseYear) ?? fallback.releaseYear,
             rating: cleanRating(primary.rating) ?? cleanRating(fallback.rating),
             imdbVotes: primary.imdbVotes ?? fallback.imdbVotes,
@@ -4342,6 +4580,7 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
     var hasCompletedOnboarding: Bool = false
     var dismissedOnboardingBanner: Bool = false
     var contentLanguages: [String] = []
+    var preferredCountries: [String] = []
     var genres: [String] = []
     var excludedGenres: [String] = []
     var contentMix: String = "balanced" // "balanced" | "movies" | "series"
@@ -4370,7 +4609,7 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
     static let `default` = TasteProfile()
 
     var hasAnyPreferences: Bool {
-        !contentLanguages.isEmpty || !genres.isEmpty || !excludedGenres.isEmpty || !sports.isEmpty
+        !contentLanguages.isEmpty || !preferredCountries.isEmpty || !genres.isEmpty || !excludedGenres.isEmpty || !sports.isEmpty
             || !seedCategoryKeys.isEmpty || !boostedCategoryKeys.isEmpty || !excludedCategoryKeys.isEmpty
             || !moods.isEmpty || !kidsWorlds.isEmpty || !watchedCategoryKeys.isEmpty
             || minRating > 0 || preferredEra != "all" || contentMix != "balanced" || recency != "all" || dubSubPreference != "any"
@@ -4381,6 +4620,12 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
         if !contentLanguages.isEmpty {
             let names = contentLanguages.prefix(3).compactMap { code in
                 RecommendationEngine.languageOptions.first(where: { $0.id == code }).map { L10n.t($0.titleKey, language: language) }
+            }
+            if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
+        }
+        if !preferredCountries.isEmpty {
+            let names = preferredCountries.prefix(2).compactMap { code in
+                RecommendationEngine.countryOptions.first(where: { $0.id == code }).map { L10n.t($0.titleKey, language: language) }
             }
             if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
         }
@@ -4415,7 +4660,7 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case hasCompletedOnboarding, dismissedOnboardingBanner, contentLanguages, genres, excludedGenres
+        case hasCompletedOnboarding, dismissedOnboardingBanner, contentLanguages, preferredCountries, genres, excludedGenres
         case contentMix, sports, recency, preferredEra, minRating, moods, dubSubPreference
         case seedCategoryKeys, seedItemIDs, boostedCategoryKeys, excludedCategoryKeys
         case lovedItemIDs, dislikedItemIDs, likedDirectors, likedActors
@@ -4430,6 +4675,7 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
         hasCompletedOnboarding = (try? c.decode(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
         dismissedOnboardingBanner = (try? c.decode(Bool.self, forKey: .dismissedOnboardingBanner)) ?? false
         contentLanguages = (try? c.decode([String].self, forKey: .contentLanguages)) ?? []
+        preferredCountries = (try? c.decode([String].self, forKey: .preferredCountries)) ?? []
         genres = (try? c.decode([String].self, forKey: .genres)) ?? []
         excludedGenres = (try? c.decode([String].self, forKey: .excludedGenres)) ?? []
         contentMix = (try? c.decode(String.self, forKey: .contentMix)) ?? "balanced"
@@ -4496,6 +4742,19 @@ nonisolated enum RecommendationEngine {
         Option(id: "de", titleKey: "German", icon: "globe"),
         Option(id: "ko", titleKey: "Korean & Asian", icon: "globe"),
         Option(id: "hi", titleKey: "Hindi & Bollywood", icon: "globe")
+    ]
+
+    static let countryOptions: [Option] = [
+        Option(id: "us", titleKey: "United States", icon: "mappin.and.ellipse"),
+        Option(id: "uk", titleKey: "United Kingdom", icon: "mappin.and.ellipse"),
+        Option(id: "eg", titleKey: "Egypt", icon: "mappin.and.ellipse"),
+        Option(id: "gulf", titleKey: "Saudi & Gulf", icon: "mappin.and.ellipse"),
+        Option(id: "levant", titleKey: "Syria & Lebanon", icon: "mappin.and.ellipse"),
+        Option(id: "tr", titleKey: "Turkey", icon: "mappin.and.ellipse"),
+        Option(id: "fr", titleKey: "France", icon: "mappin.and.ellipse"),
+        Option(id: "es", titleKey: "Spain & Latin", icon: "mappin.and.ellipse"),
+        Option(id: "kr", titleKey: "Korea & Japan", icon: "mappin.and.ellipse"),
+        Option(id: "in", titleKey: "India", icon: "mappin.and.ellipse")
     ]
 
     static let genreOptions: [Option] = [
@@ -4618,14 +4877,40 @@ nonisolated enum RecommendationEngine {
     ]
 
     private static let languageKeywords: [String: [String]] = [
-        "en": ["english", " usa ", " uk ", "hollywood", "netflix", "apple tv", "hbo", "amazon", "disney", " en|", "|en", " en ", " en:", " en-", "[en]", "(en)", " eng "],
-        "ar": ["arab", "arabic", "عربي", "عربى", "مصري", "خليجي", "شامي", "رمضان", "shahid", "شاهد", "osn", " ar|", "|ar", " ar ", " ar:", " ar-", "[ar]", "(ar)"],
-        "tr": ["turk", "turkish", "türk", "ترك", " tr|", "|tr", " tr ", " tr:", " tr-", "[tr]", "(tr)"],
-        "fr": ["french", "français", "francais", "vostfr", " fr|", "|fr", " fr ", " fr:", " fr-", "[fr]", "(fr)"],
-        "es": ["spanish", "español", "espanol", "latino", " es|", "|es", " es ", " es:", " es-", "[es]", "(es)"],
-        "de": ["german", "deutsch", " de|", "|de", " de ", " de:", " de-", "[de]", "(de)"],
-        "ko": ["korean", "korea", "k-drama", "kdrama", "asian", "japan", "anime", "كوري", "آسيوي", " ko|", "|ko", " jp|", "|jp"],
-        "hi": ["hindi", "bollywood", "indian", "india", "هندي", "بوليوود", " in|", "|in", " hi|", "|hi"]
+        "en": [
+            "english", " usa ", " uk ", "hollywood", "american", "british",
+            " en|", "|en", " en ", " en:", " en-", "[en]", "(en)", " eng ",
+            "اجنبي", "أجنبي", "اجنبية", "أجنبية", "انجليزي", "إنجليزي", "هوليوود", "foreign"
+        ],
+        "ar": [
+            "arab", "arabic", "عربي", "عربى", "عربية", "مصري", "مصرية",
+            "خليجي", "خليجية", "شامي", "سوري", "سورية", "لبناني", "لبنانية",
+            "مغربي", "تونس", "جزائر", "رمضان", "shahid", "شاهد", "rotana", "روتانا",
+            "watchit", "watch it", "weyak", "mbc", " ar|", "|ar", " ar ", " ar:", " ar-", "[ar]", "(ar)", " ara "
+        ],
+        "tr": ["turk", "turkish", "türk", "ترك", "trkiye", "türkiye", "dublaj", " tr|", "|tr", " tr ", " tr:", " tr-", "[tr]", "(tr)"],
+        "fr": ["french", "français", "francais", "vostfr", "فرنسي", "فرنسية", " fr|", "|fr", " fr ", " fr:", " fr-", "[fr]", "(fr)"],
+        "es": ["spanish", "español", "espanol", "latino", "castellano", "اسباني", "إسباني", " es|", "|es", " es ", " es:", " es-", "[es]", "(es)"],
+        "de": ["german", "deutsch", "ألماني", "الماني", " de|", "|de", " de ", " de:", " de-", "[de]", "(de)"],
+        "ko": ["korean", "korea", "k-drama", "kdrama", "asian", "japan", "anime", "كوري", "كورية", "آسيوي", "اسيوي", "ياباني", " ko|", "|ko", " jp|", "|jp"],
+        "hi": ["hindi", "bollywood", "indian", "india", "هندي", "هندية", "بوليوود", " in|", "|in", " hi|", "|hi"]
+    ]
+
+    /// Global studios that default to English ONLY when no non-English script or language marker is present.
+    private static let englishStudioFallbackTokens = [
+        "netflix", "apple tv", "hbo", "amazon", "prime", "disney", "pixar",
+        "marvel", "paramount", "peacock", "showtime", "starz", "a24", "box office", "oscar", "imdb", "نتفلكس", "نتفليكس"
+    ]
+
+    /// Arabic-script IPTV categories that label foreign/English movies with Arabic subtitles (e.g. "افلام اجنبي مترجمة").
+    private static let arabicForeignSubtitleTokens = [
+        "اجنبي", "أجنبي", "اجنبية", "أجنبية", "مترجم", "مترجمة", "انجليزي", "إنجليزي", "هوليوود"
+    ]
+
+    private static let nonEnglishLanguageOrder = ["ar", "tr", "fr", "es", "de", "ko", "hi"]
+
+    private static let arabicFlagshipTokens = [
+        "shahid", "شاهد", "watchit", "watch it", "osn", "mbc", "rotana", "روتانا", "رمضان", "netflix", "نتفلكس", "نتفليكس", "4k", "uhd"
     ]
 
     private static let genreKeywords: [String: [String]] = [
@@ -4654,15 +4939,319 @@ nonisolated enum RecommendationEngine {
     private static let dubbedTerms = ["dub", "dubbed", "مدبلج", "مُدبلج", "vf ", " vf", "french audio", "dublaj"]
     private static let subtitledTerms = ["sub", "subbed", "مترجم", "vostfr", "altyaz", "subtitled"]
 
+    private static func scriptLanguage(of text: String) -> String? {
+        var arabicCount = 0
+        var cjkHangulCount = 0
+        var devanagariCount = 0
+        var latinCount = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x0600...0x06FF).contains(v) || (0x0750...0x077F).contains(v)
+                || (0x08A0...0x08FF).contains(v) || (0xFB50...0xFDFF).contains(v)
+                || (0xFE70...0xFEFF).contains(v) {
+                arabicCount += 1
+            } else if (0xAC00...0xD7AF).contains(v) || (0x3040...0x30FF).contains(v) || (0x4E00...0x9FFF).contains(v) {
+                cjkHangulCount += 1
+            } else if (0x0900...0x097F).contains(v) {
+                devanagariCount += 1
+            } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
+                latinCount += 1
+            }
+        }
+        if arabicCount >= 2 && arabicCount >= latinCount / 2 { return "ar" }
+        if cjkHangulCount >= 2 { return "ko" }
+        if devanagariCount >= 2 { return "hi" }
+        return nil
+    }
+
+    /// Priority-ordered language classifier for VOD/Series items.
+    /// Correctly separates true Arabic titles ("افلام عربي", Arabic script titles, "Netflix Arabic")
+    /// from Arabic-labeled foreign/subtitled categories ("افلام اجنبي مترجمة" + Latin title -> "en").
+    static func detectLanguage(title: String, categoryName: String? = nil) -> String? {
+        let lowerTitle = title.lowercased()
+        let lowerCat = (categoryName ?? "").lowercased()
+        let paddedCat = " \(lowerCat) "
+        let paddedCombined = " \(lowerCat) \(lowerTitle) "
+
+        // 1. Explicit non-Arabic non-English markers (Hindi/Turkish/Korean/French/Spanish/German)
+        // Checked early so "افلام هندي مترجمة" -> "hi" and "مسلسلات تركية مدبلجة" -> "tr".
+        for code in ["hi", "tr", "ko", "fr", "es", "de"] {
+            if let tokens = languageKeywords[code], tokens.contains(where: { paddedCombined.contains($0) }) {
+                return code
+            }
+        }
+
+        // 2. Explicit Arabic markers (checked before English studios so "Netflix Arabic" -> "ar")
+        if let arTokens = languageKeywords["ar"], arTokens.contains(where: { paddedCombined.contains($0) }) {
+            return "ar"
+        }
+
+        // 3. Title Unicode script (Arabic title in a generic folder like "TOP 2024" -> "ar")
+        if let titleScript = scriptLanguage(of: title) {
+            return titleScript
+        }
+
+        // 4. Arabic-labeled foreign/subtitled category with Latin title ("افلام اجنبي 2024" + "Dune" -> "en")
+        if arabicForeignSubtitleTokens.contains(where: { paddedCat.contains($0) }) {
+            return "en"
+        }
+
+        // 5. Explicit English markers or English studio fallbacks
+        if let enTokens = languageKeywords["en"], enTokens.contains(where: { paddedCombined.contains($0) }) {
+            return "en"
+        }
+        if englishStudioFallbackTokens.contains(where: { paddedCombined.contains($0) }) {
+            return "en"
+        }
+
+        // 6. Category-only Arabic script fallback (e.g. "أفلام 2024" with no foreign/subtitled marker)
+        if let catScript = scriptLanguage(of: categoryName ?? "") {
+            return catScript
+        }
+
+        // 7. Unlabeled Latin-script VOD defaults to English so standard IPTV folders ("Action 4K", "Sci-Fi") match "en"
+        if title.unicodeScalars.contains(where: { (0x0041...0x005A).contains($0.value) || (0x0061...0x007A).contains($0.value) }) {
+            return "en"
+        }
+        return nil
+    }
+
     static func matchesAnyLanguage(_ lowerText: String, languages: [String]) -> Bool {
         let padded = " \(lowerText) "
         for code in languages {
-            guard let tokens = languageKeywords[code] else { continue }
-            if tokens.contains(where: { padded.contains($0) }) {
+            if let tokens = languageKeywords[code], tokens.contains(where: { padded.contains($0) }) {
                 return true
             }
+            if code == "en" {
+                let matchesOtherExplicit = nonEnglishLanguageOrder.contains { other in
+                    languageKeywords[other]?.contains(where: { padded.contains($0) }) == true
+                }
+                if !matchesOtherExplicit && englishStudioFallbackTokens.contains(where: { padded.contains($0) }) {
+                    return true
+                }
+            }
+        }
+        if let script = scriptLanguage(of: lowerText), languages.contains(script) {
+            if script == "ar" && arabicForeignSubtitleTokens.contains(where: { padded.contains($0) }) {
+                return languages.contains("en")
+            }
+            return true
         }
         return false
+    }
+
+    /// Resolves verified release year from IMDb cache -> Xtream JSON year -> title `(YYYY)` -> explicit category year.
+    /// Never treats provider `addedTimestamp` as a release year.
+    static func effectiveReleaseYear(
+        for item: StreamItem,
+        categoryName: String? = nil,
+        mediaInfo: MediaInfoDetails? = nil
+    ) -> Int? {
+        if let raw = mediaInfo?.releaseYear,
+           let parsed = Int(raw.prefix(4)),
+           (1920...2035).contains(parsed) {
+            return parsed
+        }
+        if let y = item.releaseYear, (1920...2035).contains(y) {
+            return y
+        }
+        if let y = TopShelfEntry.inferReleaseYear(from: item.name) {
+            return y
+        }
+        if let cat = categoryName, let y = TopShelfEntry.inferReleaseYear(from: cat) {
+            return y
+        }
+        return nil
+    }
+
+    /// Strictly enforces user's preferred Era. Unknown-year items are excluded whenever an explicit era is selected.
+    static func matchesEra(_ year: Int?, preferredEra: String) -> Bool {
+        switch preferredEra {
+        case "recent":
+            guard let year else { return false }
+            return year >= 2021
+        case "modern":
+            guard let year else { return false }
+            return year >= 2010
+        case "classics":
+            guard let year else { return false }
+            return year <= 2005
+        default:
+            return true
+        }
+    }
+
+    struct BalancedCandidate<Value> {
+        let language: String?
+        let categoryKey: String
+        let canonicalTitle: String
+        let value: Value
+    }
+
+    /// Selects up to `limit` items with strict equal split across `selectedLanguages` (round-robin interleaved),
+    /// canonical-title deduplication, and per-category diversity (relaxing category cap inside a language bucket
+    /// only when needed to fulfill that language's equal quota, and spilling over only if a bucket runs empty).
+    static func balanceByLanguage<Value>(
+        _ candidates: [BalancedCandidate<Value>],
+        selectedLanguages: [String],
+        limit: Int,
+        maxPerCategory: Int = 2,
+        rotationOffset: Int = 0,
+        initiallySeenTitles: Set<String> = []
+    ) -> [Value] {
+        guard limit > 0, !candidates.isEmpty else { return [] }
+        var seenTitles = initiallySeenTitles
+
+        // Single-language or unspecified-language selection: preserve rank order with strict maxPerCategory diversity cap
+        if selectedLanguages.count <= 1 {
+            var catCounts: [String: Int] = [:]
+            var picked: [Value] = []
+            picked.reserveCapacity(limit)
+            for cand in candidates where picked.count < limit {
+                guard !cand.canonicalTitle.isEmpty, seenTitles.insert(cand.canonicalTitle).inserted else { continue }
+                if catCounts[cand.categoryKey, default: 0] >= maxPerCategory { continue }
+                catCounts[cand.categoryKey, default: 0] += 1
+                picked.append(cand.value)
+            }
+            return picked
+        }
+
+        // Rotate language priority order cleanly so odd Movies + odd Series quotas sum to exact equal split
+        let langCount = selectedLanguages.count
+        let orderedLangs: [String] = (0..<langCount).map { idx in
+            selectedLanguages[(idx + rotationOffset) % langCount]
+        }
+
+        var buckets: [String: [BalancedCandidate<Value>]] = [:]
+        for lang in orderedLangs { buckets[lang] = [] }
+        for cand in candidates {
+            if let lang = cand.language, buckets[lang] != nil {
+                buckets[lang]?.append(cand)
+            }
+        }
+
+        let baseQuota = limit / langCount
+        let remainder = limit % langCount
+        var quotas: [String: Int] = [:]
+        for (idx, lang) in orderedLangs.enumerated() {
+            quotas[lang] = baseQuota + (idx < remainder ? 1 : 0)
+        }
+
+        var selectedPerLang: [String: [Value]] = [:]
+        var catCounts: [String: Int] = [:]
+        for lang in orderedLangs {
+            let target = quotas[lang] ?? 0
+            guard target > 0, let pool = buckets[lang], !pool.isEmpty else {
+                selectedPerLang[lang] = []
+                continue
+            }
+            var chosen: [Value] = []
+            chosen.reserveCapacity(target)
+            // Pass 1: honor maxPerCategory diversity
+            for cand in pool where chosen.count < target {
+                guard !cand.canonicalTitle.isEmpty, !seenTitles.contains(cand.canonicalTitle) else { continue }
+                if catCounts[cand.categoryKey, default: 0] >= maxPerCategory { continue }
+                seenTitles.insert(cand.canonicalTitle)
+                catCounts[cand.categoryKey, default: 0] += 1
+                chosen.append(cand.value)
+            }
+            // Pass 2: if a language lives in 1-2 categories (common for Arabic IPTV), relax category cap to meet equal quota
+            if chosen.count < target {
+                for cand in pool where chosen.count < target {
+                    guard !cand.canonicalTitle.isEmpty, seenTitles.insert(cand.canonicalTitle).inserted else { continue }
+                    chosen.append(cand.value)
+                }
+            }
+            selectedPerLang[lang] = chosen
+        }
+
+        // Interleave round-robin across languages (EN, AR, EN, AR...)
+        var result: [Value] = []
+        result.reserveCapacity(limit)
+        var cursors: [String: Int] = [:]
+        var progressed = true
+        while result.count < limit && progressed {
+            progressed = false
+            for lang in orderedLangs where result.count < limit {
+                let list = selectedPerLang[lang] ?? []
+                let idx = cursors[lang, default: 0]
+                if idx < list.count {
+                    result.append(list[idx])
+                    cursors[lang] = idx + 1
+                    progressed = true
+                }
+            }
+        }
+
+        // Spillover ONLY if one or more language buckets genuinely had fewer eligible items than their quota
+        if result.count < limit {
+            for cand in candidates where result.count < limit {
+                guard let lang = cand.language, buckets[lang] != nil else { continue }
+                guard !cand.canonicalTitle.isEmpty, seenTitles.insert(cand.canonicalTitle).inserted else { continue }
+                result.append(cand.value)
+            }
+        }
+        return result
+    }
+
+    static func displayLanguageName(for code: String) -> String {
+        languageOptions.first(where: { $0.id == code })?.titleKey ?? code.uppercased()
+    }
+
+    static func displayCountryName(for code: String) -> String {
+        countryOptions.first(where: { $0.id == code })?.titleKey ?? code.uppercased()
+    }
+
+    private static let explicitCountryTokens: [(id: String, tokens: [String])] = [
+        ("eg", ["egypt", "egyptian", "مصر", "مصري", "مصرية", " eg ", ",eg,", " eg,"]),
+        ("gulf", ["saudi", "emirates", "uae", "kuwait", "qatar", "bahrain", "oman", "gulf", "خليجي", "خليجية", "سعودي", "سعودية", "كويتي", "إماراتي", "اماراتي", "قطري", " sa ", " ae ", " kw ", " qa "]),
+        ("levant", ["syria", "syrian", "lebanon", "lebanese", "jordan", "jordanian", "levant", "شامي", "شامية", "سوري", "سورية", "لبناني", "لبنانية", "أردني", "اردني", " sy ", " lb ", " jo "]),
+        ("us", ["united states", "u.s.", " usa ", "american", "hollywood", " us ", ",us,", " us,"]),
+        ("uk", ["united kingdom", "britain", "british", "england", " uk ", " gb ", ",gb,", " uk,"]),
+        ("tr", ["turkey", "türkiye", "turkiye", "turkish", "تركي", "تركية", "تركيا", " tr "]),
+        ("fr", ["france", "french", "فرنسا", "فرنسي", "فرنسية", " fr "]),
+        ("es", ["spain", "spanish", "mexico", "mexican", "argentina", "colombia", "latino", "اسباني", "إسباني", " es ", " mx "]),
+        ("kr", ["korea", "korean", "japan", "japanese", "كوري", "كورية", "ياباني", "يابانية", " kr ", " jp "]),
+        ("in", ["india", "indian", "bollywood", "هندي", "هندية", "بوليوود", " in "])
+    ]
+
+    private static let folderCountryTokens: [(id: String, tokens: [String])] = [
+        ("eg", ["مصري", "مصرية", "egypt", "egyptian", " eg|", "|eg", "[eg]", "(eg)"]),
+        ("gulf", ["خليجي", "خليجية", "سعودي", "كويتي", "إماراتي", "اماراتي", "gulf", "saudi", "kuwait", " sa|", "|sa", " ae|", "|ae", " kw|", "|kw"]),
+        ("levant", ["شامي", "شامية", "سوري", "سورية", "لبناني", "لبنانية", "أردني", "syria", "lebanon", "levant", " sy|", "|sy", " lb|", "|lb"]),
+        ("us", [" usa ", " us|", "|us", "[us]", "(us)", " us:", " us-", "hollywood", "هوليوود"]),
+        ("uk", [" uk ", " uk|", "|uk", "[uk]", "(uk)", " uk:", " uk-", "british", "bbc"]),
+        ("tr", ["ترك", "turk", "türk", " tr|", "|tr", "[tr]", "(tr)"]),
+        ("fr", ["فرنسي", "french", "français", "francais", "vostfr", " fr|", "|fr", "[fr]", "(fr)"]),
+        ("es", ["اسباني", "إسباني", "spanish", "español", "espanol", "latino", " es|", "|es", "[es]", "(es)"]),
+        ("kr", ["كوري", "ياباني", "korean", "k-drama", "kdrama", "japan", "anime", " kr|", "|kr", " ko|", "|ko", " jp|", "|jp"]),
+        ("in", ["هندي", "بوليوود", "hindi", "bollywood", "indian", "india", " in|", "|in", " hi|", "|hi"])
+    ]
+
+    /// Detects canonical origin country/region from explicit metadata (`mediaInfo.country` / `item.country`)
+    /// first, then from regional IPTV category/title markers. Returns `nil` when genuinely unknown/generic.
+    static func detectCountry(
+        title: String,
+        categoryName: String? = nil,
+        itemCountry: String? = nil,
+        mediaInfoCountry: String? = nil
+    ) -> String? {
+        for raw in [mediaInfoCountry, itemCountry] {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { continue }
+            let padded = " \(trimmed.lowercased().replacingOccurrences(of: ",", with: " , ")) "
+            for entry in explicitCountryTokens {
+                if entry.tokens.contains(where: { padded.contains($0) }) {
+                    return entry.id
+                }
+            }
+        }
+        let paddedFolder = " \((categoryName ?? "").lowercased()) \(title.lowercased()) "
+        for entry in folderCountryTokens {
+            if entry.tokens.contains(where: { paddedFolder.contains($0) }) {
+                return entry.id
+            }
+        }
+        return nil
     }
 
     static func matchedGenre(in lowerText: String, preferredGenres: [String]) -> String? {
@@ -4696,6 +5285,33 @@ nonisolated enum RecommendationEngine {
         return abs(h)
     }
 
+    static func recencyMultiplier(ageSeconds: TimeInterval) -> Double {
+        let days = max(0, ageSeconds) / 86_400.0
+        if days <= 14 { return 1.0 }
+        if days <= 60 { return 0.60 }
+        return 0.25
+    }
+
+    /// Normalizes a title down to its franchise base (e.g. "Dune: Part Two (2024)" -> "dune", "ولاد رزق 3" -> "ولاد رزق")
+    /// so sequels and franchise entries strongly link in "Because You Watched".
+    static func franchiseBaseKey(for rawTitle: String) -> String {
+        var base = TopShelfEntry.cleanDisplayTitle(rawTitle).lowercased()
+        // Strip subtitles after ":" or " - " when the leading stem is substantial
+        if let colonIdx = base.firstIndex(of: ":") {
+            let stem = base[..<colonIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+            if stem.count >= 4 { base = stem }
+        }
+        // Strip trailing sequel markers like "part 2", "chapter 3", "ii", "iii", "2", "3"
+        let sequelPatterns = [
+            #"\s+(?:part|pt\.?|chapter|vol\.?|volume|season|book|الجزء)\s*(?:\d+|one|two|three|four|five|i{1,3}|iv|v)$"#,
+            #"\s+(?:ii|iii|iv|v|vi|\d{1,2})$"#
+        ]
+        for pattern in sequelPatterns {
+            base = base.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
+        }
+        return base.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func curate(
         profile: TasteProfile,
         watchHistory: [WatchHistoryEntry],
@@ -4706,6 +5322,7 @@ nonisolated enum RecommendationEngine {
         hiddenCategoryKeys: Set<String>,
         restrictToFamilySafe: Bool = false,
         mediaInfoCache: [String: MediaInfoDetails] = [:],
+        impressionCounts: [String: Int] = [:],
         pickedLimit: Int = 14,
         becauseLimit: Int = 10,
         sportsLimit: Int = 12,
@@ -4718,7 +5335,7 @@ nonisolated enum RecommendationEngine {
             catLowerNames[section] = Dictionary(uniqueKeysWithValues: cats.map { ($0.id, $0.name.lowercased()) })
         }
 
-        // Build implicit affinity maps from watch history, favourites, already-watched picks, and onboarding seeds
+        // Build implicit affinity maps & canonical-title exclusion set from watch history, favourites, watch later, and onboarding seeds
         var positiveCatWeights: [String: Int] = [:]
         var favouriteCatKeys: Set<String> = []
         var negativeCatWeights: [String: Int] = profile.downvotedCategoryKeys
@@ -4727,6 +5344,7 @@ nonisolated enum RecommendationEngine {
             .union(profile.dislikedItemIDs)
         var excludedVODIDs: Set<String> = excludedLiveIDs
             .union(profile.lovedItemIDs)
+        var excludedCanonicalTitles: Set<String> = []
         let excludedCatKeySet = Set(profile.excludedCategoryKeys)
         let boostedCatKeySet = Set(profile.boostedCategoryKeys)
 
@@ -4744,14 +5362,14 @@ nonisolated enum RecommendationEngine {
         }
         for (key, count) in profile.watchedCategoryKeys where count > 0 {
             positiveCatWeights[key, default: 0] += min(count * 22, 34)
-            // Also infer language & genre affinity from watched categories
             for section in [LibrarySection.movies, .series] {
                 let prefix = "\(section.id)-"
                 if key.hasPrefix(prefix) {
                     let catID = String(key.dropFirst(prefix.count))
-                    if let catLower = catLowerNames[section]?[catID] {
-                        for code in allKnownLangs where matchesAnyLanguage(catLower, languages: [code]) {
-                            inferredFavLanguages.insert(code)
+                    if let catName = catNames[section]?[catID] {
+                        let catLower = catName.lowercased()
+                        if let detected = detectLanguage(title: "", categoryName: catName) {
+                            inferredFavLanguages.insert(detected)
                         }
                         for genreID in allKnownGenres {
                             if let tokens = genreKeywords[genreID], tokens.contains(where: { catLower.contains($0) }) {
@@ -4763,14 +5381,16 @@ nonisolated enum RecommendationEngine {
             }
         }
         for fav in favourites {
-            let favCatLower = fav.item.categoryID.flatMap { catLowerNames[fav.section]?[$0] } ?? ""
-            let favCombined = "\(favCatLower) \(fav.item.name.lowercased())"
-            for code in allKnownLangs where matchesAnyLanguage(favCombined, languages: [code]) {
-                inferredFavLanguages.insert(code)
+            let favCatName = fav.item.categoryID.flatMap { catNames[fav.section]?[$0] } ?? ""
+            let favCatLower = favCatName.lowercased()
+            let favCombined = "\(favCatLower) \(fav.item.name.lowercased()) \(fav.item.genreText?.lowercased() ?? "")"
+            if let detected = detectLanguage(title: fav.item.name, categoryName: favCatName) {
+                inferredFavLanguages.insert(detected)
             }
             if fav.section == .movies || fav.section == .series {
-                // Exclude already-favourited VOD titles so recommendations always surface fresh discoveries
                 excludedVODIDs.insert(fav.id)
+                let canon = TopShelfEntry.cleanDisplayTitle(fav.item.name).lowercased()
+                if !canon.isEmpty { excludedCanonicalTitles.insert("\(fav.section.id)-\(canon)") }
                 if let catID = fav.item.categoryID {
                     let key = "\(fav.section.id)-\(catID)"
                     favouriteCatKeys.insert(key)
@@ -4791,23 +5411,34 @@ nonisolated enum RecommendationEngine {
         }
         for entry in watchHistory where entry.section == .movies || entry.section == .series {
             excludedVODIDs.insert(entry.id)
+            let canon = TopShelfEntry.cleanDisplayTitle(entry.item.name).lowercased()
+            if !canon.isEmpty { excludedCanonicalTitles.insert("\(entry.section.id)-\(canon)") }
             guard let catID = entry.item.categoryID else { continue }
             let key = "\(entry.section.id)-\(catID)"
             let prog = entry.progress ?? 0
-            if entry.isCompleted || prog >= 0.65 || entry.positionSeconds >= 1200 {
-                positiveCatWeights[key, default: 0] += 20
-            } else if prog > 0 && prog < 0.10 && now.timeIntervalSince(entry.watchedAt) > 86_400 {
-                // Started and abandoned early -> mild negative weight
-                negativeCatWeights[key, default: 0] += 1
+            let age = max(0, now.timeIntervalSince(entry.watchedAt))
+            let decay = recencyMultiplier(ageSeconds: age)
+            let isStrongCompletion = entry.isCompleted || prog >= 0.80 || (entry.section == .series && entry.episode != nil && prog >= 0.50)
+            let isSolidWatch = prog >= 0.50 || (entry.durationSeconds <= 0 && entry.positionSeconds >= 1800)
+            let isAbandoned = prog >= 0.05 && prog <= 0.25 && age > 86_400
+
+            if isStrongCompletion {
+                positiveCatWeights[key, default: 0] += max(4, Int((26.0 * decay).rounded()))
+            } else if isSolidWatch {
+                positiveCatWeights[key, default: 0] += max(3, Int((18.0 * decay).rounded()))
+            } else if isAbandoned {
+                // Started and abandoned early -> negative weight (stronger if abandoned recently)
+                negativeCatWeights[key, default: 0] += (age <= 30 * 86_400) ? 2 : 1
             }
         }
         for saved in watchLater where saved.section == .movies || saved.section == .series {
-            // Already queued in Watch Later -> exclude duplicate from Picked for You, but boost similar titles
             excludedVODIDs.insert(saved.id)
-            let savedCatLower = saved.item.categoryID.flatMap { catLowerNames[saved.section]?[$0] } ?? ""
-            let savedCombined = "\(savedCatLower) \(saved.item.name.lowercased())"
-            for code in allKnownLangs where matchesAnyLanguage(savedCombined, languages: [code]) {
-                inferredFavLanguages.insert(code)
+            let canon = TopShelfEntry.cleanDisplayTitle(saved.item.name).lowercased()
+            if !canon.isEmpty { excludedCanonicalTitles.insert("\(saved.section.id)-\(canon)") }
+            let savedCatName = saved.item.categoryID.flatMap { catNames[saved.section]?[$0] } ?? ""
+            let savedCombined = "\(savedCatName.lowercased()) \(saved.item.name.lowercased()) \(saved.item.genreText?.lowercased() ?? "")"
+            if let detected = detectLanguage(title: saved.item.name, categoryName: savedCatName) {
+                inferredFavLanguages.insert(detected)
             }
             for genreID in allKnownGenres {
                 if let tokens = genreKeywords[genreID], tokens.contains(where: { savedCombined.contains($0) }) {
@@ -4818,9 +5449,23 @@ nonisolated enum RecommendationEngine {
                 positiveCatWeights["\(saved.section.id)-\(catID)", default: 0] += 20
             }
         }
+        // Also collect canonical titles of dismissed/watched/disliked/loved items in the library so duplicate streams are excluded
+        for sec in [LibrarySection.movies, .series] {
+            for item in libraryItems[sec] ?? [] {
+                let entryID = "\(sec.id)-\(item.id)"
+                if excludedVODIDs.contains(entryID) {
+                    let canon = TopShelfEntry.cleanDisplayTitle(item.name).lowercased()
+                    if !canon.isEmpty { excludedCanonicalTitles.insert("\(sec.id)-\(canon)") }
+                }
+            }
+        }
 
-        let effectiveLanguages = Array(Set(profile.contentLanguages).union(inferredFavLanguages))
-        let inferredOnlyFavLangs = Array(inferredFavLanguages.subtracting(profile.contentLanguages))
+        // Preserve user's explicit language & country selections strictly; only fall back to inferred languages when none selected
+        let explicitLangs = profile.contentLanguages
+        let explicitLangSet = Set(explicitLangs)
+        let preferredCountrySet = Set(profile.preferredCountries)
+        let effectiveLanguages = explicitLangs.isEmpty ? Array(inferredFavLanguages) : explicitLangs
+        let inferredOnlyFavLangs = explicitLangs.isEmpty ? Array(inferredFavLanguages) : []
         let inferredOnlyFavGenres = Array(inferredFavGenres.subtracting(profile.genres))
         let effectiveSports = Array(Set(profile.sports).union(inferredFavSports))
 
@@ -4829,55 +5474,77 @@ nonisolated enum RecommendationEngine {
 
         struct CategoryFeatures {
             let isAllowed: Bool
-            let matchesLang: Bool
-            let matchesFavLang: Bool
-            let hasOtherLang: Bool
             let matchedGenreID: String?
             let matchedFavGenreID: String?
             let isDubbed: Bool
             let isSubtitled: Bool
             let name: String
+            let lowerName: String
+            let inferredYear: Int?
         }
-
-        let unselectedLangs = allKnownLangs.filter { !effectiveLanguages.contains($0) }
 
         func precomputeCategories(for section: LibrarySection) -> [String: CategoryFeatures] {
             var map: [String: CategoryFeatures] = [:]
             for (catID, lower) in catLowerNames[section] ?? [:] {
+                let rawName = catNames[section]?[catID] ?? ""
                 let isHidden = HiddenCategories.contains(hiddenCategoryKeys, section: section, categoryID: catID)
                 let allowed = !isHidden && !isAdultCategory(lower) && (!restrictToFamilySafe || isKidsCategory(lower))
-                let matchesLang = !profile.contentLanguages.isEmpty && matchesAnyLanguage(lower, languages: profile.contentLanguages)
-                let matchesFavLang = !inferredOnlyFavLangs.isEmpty && matchesAnyLanguage(lower, languages: inferredOnlyFavLangs)
-                let hasOtherLang = !effectiveLanguages.isEmpty && !matchesLang && !matchesFavLang && matchesAnyLanguage(lower, languages: unselectedLangs)
                 let genreID = profile.genres.isEmpty ? nil : matchedGenre(in: lower, preferredGenres: profile.genres)
                 let favGenreID = inferredOnlyFavGenres.isEmpty ? nil : matchedGenre(in: lower, preferredGenres: inferredOnlyFavGenres)
                 let isDubbed = dubbedTerms.contains { lower.contains($0) }
                 let isSubtitled = subtitledTerms.contains { lower.contains($0) }
                 map[catID] = CategoryFeatures(
                     isAllowed: allowed,
-                    matchesLang: matchesLang,
-                    matchesFavLang: matchesFavLang,
-                    hasOtherLang: hasOtherLang,
                     matchedGenreID: genreID,
                     matchedFavGenreID: favGenreID,
                     isDubbed: isDubbed,
                     isSubtitled: isSubtitled,
-                    name: catNames[section]?[catID] ?? ""
+                    name: rawName,
+                    lowerName: lower,
+                    inferredYear: TopShelfEntry.inferReleaseYear(from: rawName)
                 )
             }
             return map
         }
 
-        func scoreSection(_ section: LibrarySection) -> [RecommendationItem] {
+        struct ScoredEntry {
+            let rec: RecommendationItem
+            let language: String?
+            let categoryKey: String
+            let canonicalTitle: String
+            let rating: Double
+        }
+
+        func scoreSection(_ section: LibrarySection) -> [ScoredEntry] {
             let items = libraryItems[section] ?? []
             guard !items.isEmpty else { return [] }
             let catMap = precomputeCategories(for: section)
-            var scored: [RecommendationItem] = []
-            scored.reserveCapacity(min(items.count, 512))
+
+            // Pre-pass: measure per-language rating density so sparse-rating catalogs (e.g. Arabic) aren't penalized vs IMDb-dense English
+            var totalPerLang: [String: Int] = [:]
+            var ratedPerLang: [String: Int] = [:]
+            struct EligibleDraft {
+                let item: StreamItem
+                let entryID: String
+                let catKey: String?
+                let catFeat: CategoryFeatures?
+                let detectedLang: String?
+                let detectedCountry: String?
+                let year: Int?
+                let effectiveRating: Double?
+                let lowerTitle: String
+                let combinedLower: String
+                let canonicalTitle: String
+                let cachedInfo: MediaInfoDetails?
+            }
+            var drafts: [EligibleDraft] = []
+            drafts.reserveCapacity(min(items.count, 512))
 
             for item in items {
                 let entryID = "\(section.id)-\(item.id)"
                 if excludedVODIDs.contains(entryID) { continue }
+                let canonicalTitle = TopShelfEntry.cleanDisplayTitle(item.name).lowercased()
+                if !canonicalTitle.isEmpty && excludedCanonicalTitles.contains("\(section.id)-\(canonicalTitle)") { continue }
                 let catKey = item.categoryID.map { "\(section.id)-\($0)" }
                 if let catKey, excludedCatKeySet.contains(catKey) { continue }
                 let catFeat = item.categoryID.flatMap { catMap[$0] }
@@ -4888,42 +5555,120 @@ nonisolated enum RecommendationEngine {
 
                 let lowerTitle = item.name.lowercased()
                 if isAdultCategory(lowerTitle) { continue }
-                let combinedLower = "\(catFeat?.name.lowercased() ?? "") \(lowerTitle)"
+                let cachedInfo = mediaInfoCache[entryID]
+                let extraGenreLower = "\(item.genreText?.lowercased() ?? "") \(cachedInfo?.genre?.lowercased() ?? "")"
+                let combinedLower = "\(catFeat?.lowerName ?? "") \(lowerTitle) \(extraGenreLower)"
 
-                // Hard-No Genres (user explicitly blocked these genres)
+                // Hard-No Genres (checks category, title, Xtream genre, and cached IMDb genre)
                 if !profile.excludedGenres.isEmpty,
                    matchedGenre(in: combinedLower, preferredGenres: profile.excludedGenres) != nil {
                     continue
                 }
 
-                // Minimum IMDb quality bar (filter out low-rated IPTV filler when user set a floor)
-                if profile.minRating > 0, let rating = item.rating, rating > 0, rating < profile.minRating {
-                    continue
-                }
-
-                var score = 0
-                var reason = ""
-
-                // 1. Language signal (explicit preferences + inferred from favourites)
-                var hasPositiveTasteMatch = false
-                if !effectiveLanguages.isEmpty {
-                    let titleMatchesLang = !profile.contentLanguages.isEmpty && matchesAnyLanguage(lowerTitle, languages: profile.contentLanguages)
-                    let titleMatchesFavLang = !inferredOnlyFavLangs.isEmpty && matchesAnyLanguage(lowerTitle, languages: inferredOnlyFavLangs)
-                    if (catFeat?.matchesLang == true) || titleMatchesLang {
-                        score += 34
-                        hasPositiveTasteMatch = true
-                    } else if (catFeat?.matchesFavLang == true) || titleMatchesFavLang {
-                        score += 22
-                        hasPositiveTasteMatch = true
-                    } else if catFeat?.hasOtherLang == true {
-                        // Never surface explicitly different-language categories when user selected specific languages
+                // Strict Language Gate when user selected explicit contentLanguages
+                let detectedLang = detectLanguage(title: item.name, categoryName: catFeat?.name)
+                if !explicitLangSet.isEmpty {
+                    guard let detectedLang, explicitLangSet.contains(detectedLang) else { continue }
+                } else if !inferredOnlyFavLangs.isEmpty, let detectedLang,
+                          !inferredOnlyFavLangs.contains(detectedLang),
+                          detectedLang != "en" || !inferredOnlyFavLangs.isEmpty {
+                    // When only inferred languages exist (no explicit choice), keep items matching inferred or neutral categories
+                    if !matchesAnyLanguage(catFeat?.lowerName ?? "", languages: inferredOnlyFavLangs) &&
+                       matchesAnyLanguage(catFeat?.lowerName ?? "", languages: allKnownLangs.filter { !inferredOnlyFavLangs.contains($0) }) {
                         continue
                     }
                 }
 
-                // 2. Genre signal (explicit preferences + inferred from favourites)
+                // Strict Country Gate: reject titles explicitly tagged with a different country than preferredCountries
+                let detectedCountry = detectCountry(
+                    title: item.name,
+                    categoryName: catFeat?.name,
+                    itemCountry: item.country,
+                    mediaInfoCountry: cachedInfo?.country
+                )
+                if !preferredCountrySet.isEmpty, let detectedCountry, !preferredCountrySet.contains(detectedCountry) {
+                    continue
+                }
+
+                // Strict Era Gate (explicit preferredEra strictly excludes out-of-era AND unknown-year items)
+                let resolvedYear: Int? = {
+                    if let raw = cachedInfo?.releaseYear, let parsed = Int(raw.prefix(4)), (1920...2035).contains(parsed) {
+                        return parsed
+                    }
+                    if let y = item.releaseYear, (1920...2035).contains(y) { return y }
+                    if let y = TopShelfEntry.inferReleaseYear(from: item.name) { return y }
+                    return catFeat?.inferredYear
+                }()
+                if !matchesEra(resolvedYear, preferredEra: profile.preferredEra) {
+                    continue
+                }
+
+                // Minimum IMDb quality bar (filters out known low-rated items)
+                let effRating: Double? = {
+                    if let r = item.rating, r > 0 { return r }
+                    if let s = cachedInfo?.rating, let r = Double(s), r > 0 { return r }
+                    return nil
+                }()
+                if profile.minRating > 0, let effRating, effRating < profile.minRating {
+                    continue
+                }
+
+                if let langKey = detectedLang {
+                    totalPerLang[langKey, default: 0] += 1
+                    if effRating != nil { ratedPerLang[langKey, default: 0] += 1 }
+                }
+                drafts.append(EligibleDraft(
+                    item: item,
+                    entryID: entryID,
+                    catKey: catKey,
+                    catFeat: catFeat,
+                    detectedLang: detectedLang,
+                    detectedCountry: detectedCountry,
+                    year: resolvedYear,
+                    effectiveRating: effRating,
+                    lowerTitle: lowerTitle,
+                    combinedLower: combinedLower,
+                    canonicalTitle: canonicalTitle,
+                    cachedInfo: cachedInfo
+                ))
+            }
+
+            // Identify languages whose catalog has sparse rating coverage (< 35% rated)
+            var sparseRatingLangs: Set<String> = []
+            for (langKey, total) in totalPerLang where total > 0 {
+                let ratedRatio = Double(ratedPerLang[langKey, default: 0]) / Double(total)
+                if ratedRatio < 0.35 {
+                    sparseRatingLangs.insert(langKey)
+                }
+            }
+
+            var scored: [ScoredEntry] = []
+            scored.reserveCapacity(drafts.count)
+
+            for d in drafts {
+                var score = 0
+                var reason = ""
+                var hasPositiveTasteMatch = false
+
+                // 1. Language & Country signals
+                if !explicitLangSet.isEmpty, let lang = d.detectedLang, explicitLangSet.contains(lang) {
+                    score += 24
+                    hasPositiveTasteMatch = true
+                } else if !inferredOnlyFavLangs.isEmpty, let lang = d.detectedLang, inferredOnlyFavLangs.contains(lang) {
+                    score += 18
+                    hasPositiveTasteMatch = true
+                }
+                if !preferredCountrySet.isEmpty, let country = d.detectedCountry, preferredCountrySet.contains(country) {
+                    score += 28
+                    hasPositiveTasteMatch = true
+                    if reason.isEmpty {
+                        reason = displayCountryName(for: country)
+                    }
+                }
+
+                // 2. Genre signal (checks category, title, Xtream genre, and cached IMDb genre)
                 if !profile.genres.isEmpty {
-                    let matchedG = catFeat?.matchedGenreID ?? matchedGenre(in: lowerTitle, preferredGenres: profile.genres)
+                    let matchedG = d.catFeat?.matchedGenreID ?? matchedGenre(in: d.combinedLower, preferredGenres: profile.genres)
                     if let matchedG {
                         score += 28
                         hasPositiveTasteMatch = true
@@ -4931,7 +5676,7 @@ nonisolated enum RecommendationEngine {
                     }
                 }
                 if !inferredOnlyFavGenres.isEmpty {
-                    let matchedFG = catFeat?.matchedFavGenreID ?? matchedGenre(in: lowerTitle, preferredGenres: inferredOnlyFavGenres)
+                    let matchedFG = d.catFeat?.matchedFavGenreID ?? matchedGenre(in: d.combinedLower, preferredGenres: inferredOnlyFavGenres)
                     if let matchedFG {
                         score += 18
                         hasPositiveTasteMatch = true
@@ -4944,7 +5689,7 @@ nonisolated enum RecommendationEngine {
                 // 2b. Mood & Kids World affinity
                 if !profile.moods.isEmpty {
                     for moodID in profile.moods {
-                        if let tokens = moodKeywords[moodID], tokens.contains(where: { combinedLower.contains($0) }) {
+                        if let tokens = moodKeywords[moodID], tokens.contains(where: { d.combinedLower.contains($0) }) {
                             score += 18
                             hasPositiveTasteMatch = true
                             if reason.isEmpty, let opt = moodOptions.first(where: { $0.id == moodID }) {
@@ -4956,7 +5701,7 @@ nonisolated enum RecommendationEngine {
                 }
                 if !profile.kidsWorlds.isEmpty {
                     for worldID in profile.kidsWorlds {
-                        if let tokens = kidsWorldKeywords[worldID], tokens.contains(where: { combinedLower.contains($0) }) {
+                        if let tokens = kidsWorldKeywords[worldID], tokens.contains(where: { d.combinedLower.contains($0) }) {
                             score += 24
                             hasPositiveTasteMatch = true
                             if reason.isEmpty, let opt = kidsWorldOptions.first(where: { $0.id == worldID }) {
@@ -4968,16 +5713,16 @@ nonisolated enum RecommendationEngine {
                 }
 
                 // 3. Seeded / Boosted Studio / Favourite / Completed category affinity
-                if let catKey {
+                if let catKey = d.catKey {
                     if let pos = positiveCatWeights[catKey], pos > 0 {
-                        score += min(pos, 42)
+                        score += min(pos, 38)
                         hasPositiveTasteMatch = true
                         if reason.isEmpty {
-                            if boostedCatKeySet.contains(catKey), let cname = catFeat?.name, !cname.isEmpty {
+                            if boostedCatKeySet.contains(catKey), let cname = d.catFeat?.name, !cname.isEmpty {
                                 reason = cname
                             } else if favouriteCatKeys.contains(catKey) {
                                 reason = "Similar to Favourites"
-                            } else if let cname = catFeat?.name, !cname.isEmpty {
+                            } else if let cname = d.catFeat?.name, !cname.isEmpty {
                                 reason = cname
                             }
                         }
@@ -4989,22 +5734,21 @@ nonisolated enum RecommendationEngine {
 
                 // 3b. Cached IMDb director & cast affinity from previously loved titles
                 if (!profile.likedDirectors.isEmpty || !profile.likedActors.isEmpty),
-                   let cachedInfo = mediaInfoCache[entryID] {
+                   let cachedInfo = d.cachedInfo {
                     if let dir = cachedInfo.director?.lowercased(),
                        let matchedDir = profile.likedDirectors.first(where: { !$0.isEmpty && dir.contains($0.lowercased()) }) {
-                        score += 22
+                        score += 24
                         hasPositiveTasteMatch = true
                         reason = "Directed by \(matchedDir)"
                     } else if let cast = cachedInfo.cast?.lowercased(),
                               let matchedActor = profile.likedActors.first(where: { !$0.isEmpty && cast.contains($0.lowercased()) }) {
-                        score += 18
+                        score += 20
                         hasPositiveTasteMatch = true
                         reason = "Featuring \(matchedActor)"
                     }
                 }
 
-                // When user has explicit positive preferences, skip unrelated filler titles
-                let hasPositivePreference = !profile.contentLanguages.isEmpty || !profile.genres.isEmpty
+                let hasPositivePreference = !profile.contentLanguages.isEmpty || !profile.preferredCountries.isEmpty || !profile.genres.isEmpty
                     || !profile.moods.isEmpty || !profile.kidsWorlds.isEmpty
                     || !profile.seedCategoryKeys.isEmpty || !profile.boostedCategoryKeys.isEmpty
                 if hasPositivePreference && !hasPositiveTasteMatch {
@@ -5013,8 +5757,8 @@ nonisolated enum RecommendationEngine {
 
                 // 4. Dub / Sub preference
                 if profile.dubSubPreference != "any" {
-                    let itemDub = (catFeat?.isDubbed == true) || dubbedTerms.contains { lowerTitle.contains($0) }
-                    let itemSub = (catFeat?.isSubtitled == true) || subtitledTerms.contains { lowerTitle.contains($0) }
+                    let itemDub = (d.catFeat?.isDubbed == true) || dubbedTerms.contains { d.lowerTitle.contains($0) }
+                    let itemSub = (d.catFeat?.isSubtitled == true) || subtitledTerms.contains { d.lowerTitle.contains($0) }
                     if profile.dubSubPreference == "dubbed" {
                         if itemDub { score += 10 } else if itemSub { score -= 8 }
                     } else if profile.dubSubPreference == "subtitled" {
@@ -5022,84 +5766,104 @@ nonisolated enum RecommendationEngine {
                     }
                 }
 
-                // 5. Rating quality
-                if let rating = item.rating, rating > 0 {
-                    if rating >= 8.0 {
-                        score += 20
-                    } else if rating >= 7.0 {
-                        score += 14
-                    } else if rating >= 6.0 {
-                        score += 5
-                    } else if rating < 5.0 {
-                        score -= 10
+                // 5. Fair Per-Language Quality Score
+                let isSparseLang = d.detectedLang.map { sparseRatingLangs.contains($0) } ?? false
+                if let rating = d.effectiveRating {
+                    if rating >= 8.0 { score += 24 }
+                    else if rating >= 7.0 { score += 17 }
+                    else if rating >= 6.0 { score += 8 }
+                    else if rating < 5.5 { score -= 10 }
+                } else if isSparseLang {
+                    // Unrated items in sparse-rating catalogs (e.g. Arabic IPTV) get a fair baseline instead of 0
+                    score += 14
+                    if d.detectedLang == "ar", arabicFlagshipTokens.contains(where: { d.combinedLower.contains($0) }) {
+                        score += 6
                     }
                 } else if profile.minRating >= 7.5 {
                     score -= 6
                 }
 
-                // 6. Era & Recency (release year + addedTimestamp)
-                let year = TopShelfEntry.inferReleaseYear(from: item.name)
-                let isRecentYear = year.map { $0 >= currentYear - 2 } ?? false
-                let isRecentAdded = item.addedTimestamp.map { now.timeIntervalSince1970 - Double($0) < 90 * 86_400 } ?? false
+                // 6. Era precision bonus (already hard-filtered by matchesEra above)
+                let isRecentYear = d.year.map { $0 >= currentYear - 2 } ?? false
                 switch profile.preferredEra {
                 case "recent":
-                    if let year {
-                        if year >= 2021 { score += 16 } else if year < 2015 { score -= 10 }
-                    } else if isRecentAdded {
-                        score += 10
+                    if let y = d.year {
+                        if y >= 2024 { score += 15 }
+                        else if y >= 2022 { score += 10 }
+                        else { score += 6 }
                     }
                 case "modern":
-                    if let year {
-                        if year >= 2010 { score += 12 } else if year < 2000 { score -= 8 }
+                    if let y = d.year {
+                        if y >= 2020 { score += 12 }
+                        else { score += 6 }
                     }
                 case "classics":
-                    if let year {
-                        if year <= 2005 { score += 16 } else if year >= currentYear - 2 { score -= 4 }
-                    }
+                    if let y = d.year, y <= 2005 { score += 14 }
                 default:
                     if profile.recency == "new" {
                         if isRecentYear { score += 16 }
-                        else if isRecentAdded { score += 10 }
-                        else if let year, year < currentYear - 8 { score -= 8 }
-                    } else if isRecentYear || isRecentAdded {
+                        else if let y = d.year, y < currentYear - 8 { score -= 8 }
+                    } else if isRecentYear {
                         score += 6
                     }
                 }
 
-                // 7. Artwork + daily deterministic jitter
-                if item.artwork?.scheme?.lowercased() == "https" {
-                    score += 10
-                } else if item.artwork != nil {
+                // 7. Artwork + multi-day rotation jitter + unclicked impression fatigue
+                if d.item.artwork?.scheme?.lowercased() == "https" {
+                    score += 8
+                } else if d.item.artwork != nil {
                     score += 4
+                } else {
+                    score -= 6
                 }
-                score += stableHash(entryID, seed: daySeed) % 7
+                score += stableHash(d.entryID, seed: daySeed) % 10
+                if let shownDays = impressionCounts[d.entryID], shownDays >= 2 {
+                    score -= min((shownDays - 1) * 8, 28)
+                }
 
+                // 8. Clear reason badge
                 if reason.isEmpty {
-                    if let rating = item.rating, rating >= 7.5 {
+                    if explicitLangs.count >= 2, let lang = d.detectedLang {
+                        let langName = displayLanguageName(for: lang)
+                        reason = d.year.map { "\(langName) · \($0)" } ?? langName
+                    } else if let rating = d.effectiveRating, rating >= 7.5 {
                         reason = "Top Rated"
-                    } else if isRecentYear {
-                        reason = "New Release"
+                    } else if isRecentYear, let y = d.year {
+                        reason = "New · \(y)"
                     } else {
                         reason = "For You"
                     }
+                } else if explicitLangs.count >= 2, let lang = d.detectedLang,
+                          !reason.hasPrefix("Directed by "), !reason.hasPrefix("Featuring ") {
+                    let langName = displayLanguageName(for: lang)
+                    if !reason.localizedCaseInsensitiveContains(langName) {
+                        reason = "\(langName) · \(reason)"
+                    }
                 }
 
-                scored.append(RecommendationItem(section: section, item: item, reason: reason, score: score))
+                let rec = RecommendationItem(section: section, item: d.item, reason: reason, score: score)
+                scored.append(ScoredEntry(
+                    rec: rec,
+                    language: d.detectedLang,
+                    categoryKey: d.catKey ?? "\(section.id)-none",
+                    canonicalTitle: d.canonicalTitle,
+                    rating: d.effectiveRating ?? 0
+                ))
             }
 
             return scored.sorted { lhs, rhs in
-                if lhs.score != rhs.score { return lhs.score > rhs.score }
-                let lr = lhs.item.rating ?? 0
-                let rr = rhs.item.rating ?? 0
-                if abs(lr - rr) >= 0.2 { return lr > rr }
-                return (lhs.item.addedTimestamp ?? 0) > (rhs.item.addedTimestamp ?? 0)
+                if lhs.rec.score != rhs.rec.score { return lhs.rec.score > rhs.rec.score }
+                if abs(lhs.rating - rhs.rating) >= 0.2 { return lhs.rating > rhs.rating }
+                return (lhs.rec.item.addedTimestamp ?? 0) > (rhs.rec.item.addedTimestamp ?? 0)
             }
         }
 
-        let rankedMovies = scoreSection(.movies)
-        let rankedSeries = scoreSection(.series)
+        let scoredMovies = scoreSection(.movies)
+        let scoredSeries = scoreSection(.series)
+        let rankedMovies = scoredMovies.map(\.rec)
+        let rankedSeries = scoredSeries.map(\.rec)
 
-        // Blend Movies + Series according to contentMix with max 2 per category diversity cap
+        // Blend Movies + Series according to contentMix with strict equal split across selected contentLanguages
         let (targetMovies, targetSeries): (Int, Int) = switch profile.contentMix {
         case "movies":
             (Int(round(Double(pickedLimit) * 0.75)), pickedLimit - Int(round(Double(pickedLimit) * 0.75)))
@@ -5109,31 +5873,54 @@ nonisolated enum RecommendationEngine {
             (pickedLimit / 2, pickedLimit - (pickedLimit / 2))
         }
 
-        var catCounts: [String: Int] = [:]
-        var seenNormTitles: Set<String> = []
-        var pickedMovies: [RecommendationItem] = []
-        var pickedSeries: [RecommendationItem] = []
-
-        func takeDiverse(from list: [RecommendationItem], limit: Int, into dest: inout [RecommendationItem]) {
-            for rec in list where dest.count < limit {
-                let normTitle = TopShelfEntry.cleanDisplayTitle(rec.item.name).lowercased()
-                guard seenNormTitles.insert(normTitle).inserted else { continue }
-                let catKey = "\(rec.section.id)-\(rec.item.categoryID ?? "none")"
-                if catCounts[catKey, default: 0] >= 2 { continue }
-                catCounts[catKey, default: 0] += 1
-                dest.append(rec)
-            }
+        let movieCandidates = scoredMovies.map {
+            BalancedCandidate(language: $0.language, categoryKey: $0.categoryKey, canonicalTitle: $0.canonicalTitle, value: $0.rec)
+        }
+        let seriesCandidates = scoredSeries.map {
+            BalancedCandidate(language: $0.language, categoryKey: $0.categoryKey, canonicalTitle: $0.canonicalTitle, value: $0.rec)
         }
 
-        takeDiverse(from: rankedMovies, limit: targetMovies, into: &pickedMovies)
-        takeDiverse(from: rankedSeries, limit: targetSeries, into: &pickedSeries)
-        // Top up from the other section if one section had fewer matches
+        var pickedMovies = balanceByLanguage(
+            movieCandidates,
+            selectedLanguages: explicitLangs,
+            limit: targetMovies,
+            maxPerCategory: 2,
+            rotationOffset: 0
+        )
+        let seenMovieTitles = Set(pickedMovies.map { TopShelfEntry.cleanDisplayTitle($0.item.name).lowercased() })
+        var pickedSeries = balanceByLanguage(
+            seriesCandidates,
+            selectedLanguages: explicitLangs,
+            limit: targetSeries,
+            maxPerCategory: 2,
+            rotationOffset: 1,
+            initiallySeenTitles: seenMovieTitles
+        )
+
+        // Top up from the other section if one section had fewer matches (preserving language balance)
         if pickedMovies.count + pickedSeries.count < pickedLimit {
             let remaining = pickedLimit - (pickedMovies.count + pickedSeries.count)
+            let allSeen = Set((pickedMovies + pickedSeries).map { TopShelfEntry.cleanDisplayTitle($0.item.name).lowercased() })
             if pickedMovies.count < targetMovies {
-                takeDiverse(from: rankedSeries, limit: pickedSeries.count + remaining, into: &pickedSeries)
+                let extra = balanceByLanguage(
+                    seriesCandidates,
+                    selectedLanguages: explicitLangs,
+                    limit: remaining,
+                    maxPerCategory: 2,
+                    rotationOffset: 0,
+                    initiallySeenTitles: allSeen
+                )
+                pickedSeries.append(contentsOf: extra)
             } else {
-                takeDiverse(from: rankedMovies, limit: pickedMovies.count + remaining, into: &pickedMovies)
+                let extra = balanceByLanguage(
+                    movieCandidates,
+                    selectedLanguages: explicitLangs,
+                    limit: remaining,
+                    maxPerCategory: 2,
+                    rotationOffset: 1,
+                    initiallySeenTitles: allSeen
+                )
+                pickedMovies.append(contentsOf: extra)
             }
         }
 
@@ -5181,30 +5968,85 @@ nonisolated enum RecommendationEngine {
 
         for anchor in anchorCandidates where becauseItems.isEmpty {
             let pool = anchor.section == .movies ? rankedMovies : rankedSeries
+            let anchorEntryID = "\(anchor.section.id)-\(anchor.item.id)"
+            let anchorInfo = mediaInfoCache[anchorEntryID]
             let anchorCatID = anchor.item.categoryID
-            let anchorCatLower = anchorCatID.flatMap { catLowerNames[anchor.section]?[$0] } ?? ""
-            let anchorGenre = matchedGenre(in: "\(anchorCatLower) \(anchor.item.name.lowercased())", preferredGenres: allKnownGenres)
+            let anchorCatName = anchorCatID.flatMap { catNames[anchor.section]?[$0] } ?? ""
+            let anchorCatLower = anchorCatName.lowercased()
+            let anchorGenreText = "\(anchorCatLower) \(anchor.item.name.lowercased()) \(anchor.item.genreText?.lowercased() ?? "") \(anchorInfo?.genre?.lowercased() ?? "")"
+            let anchorGenres = Set(allKnownGenres.filter { g in
+                genreKeywords[g]?.contains(where: { anchorGenreText.contains($0) }) == true
+            })
+            let anchorDirector = anchorInfo?.director?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let anchorCredits = Set((anchorInfo?.creditedNames ?? []).map { $0.lowercased() }.filter { $0.count >= 4 })
+            let anchorFranchise = franchiseBaseKey(for: anchor.item.name)
+            let anchorLang = detectLanguage(title: anchor.item.name, categoryName: anchorCatName)
+            let anchorCountry = detectCountry(title: anchor.item.name, categoryName: anchorCatName, itemCountry: anchor.item.country, mediaInfoCountry: anchorInfo?.country)
+            let anchorYear = effectiveReleaseYear(for: anchor.item, categoryName: anchorCatName, mediaInfo: anchorInfo)
+
+            var scoredSimilar: [(rec: RecommendationItem, sim: Int)] = []
+            for rec in pool where !pickedIDs.contains(rec.id) {
+                let candCatName = rec.item.categoryID.flatMap { catNames[anchor.section]?[$0] } ?? ""
+                let candInfo = mediaInfoCache[rec.id]
+                var sim = 0
+
+                // Franchise / sequel link (e.g. "Dune" -> "Dune: Part Two", "ولاد رزق 2" -> "ولاد رزق 3")
+                let candFranchise = franchiseBaseKey(for: rec.item.name)
+                if anchorFranchise.count >= 4 && !candFranchise.isEmpty && candFranchise == anchorFranchise {
+                    sim += 55
+                }
+
+                // Shared director or cast from persisted mediaInfoCache
+                if let anchorDirector, !anchorDirector.isEmpty,
+                   let candDir = candInfo?.director?.lowercased(), candDir.contains(anchorDirector) {
+                    sim += 36
+                }
+                if !anchorCredits.isEmpty, let candCredits = candInfo?.creditedNames {
+                    let hits = candCredits.filter { anchorCredits.contains($0.lowercased()) }.count
+                    sim += min(hits, 2) * 22
+                }
+
+                // Same provider category
+                if let anchorCatID, rec.item.categoryID == anchorCatID {
+                    sim += 22
+                }
+
+                // Shared genre (category + title + Xtream genre + cached IMDb genre)
+                if !anchorGenres.isEmpty {
+                    let candHay = "\(candCatName.lowercased()) \(rec.item.name.lowercased()) \(rec.item.genreText?.lowercased() ?? "") \(candInfo?.genre?.lowercased() ?? "")"
+                    let genreHits = anchorGenres.filter { g in
+                        genreKeywords[g]?.contains(where: { candHay.contains($0) }) == true
+                    }.count
+                    sim += min(genreHits, 2) * 16
+                }
+
+                // Language, country & era closeness bonuses (only on top of an actual content link)
+                guard sim >= 16 else { continue }
+                if let anchorLang, detectLanguage(title: rec.item.name, categoryName: candCatName) == anchorLang {
+                    sim += 10
+                }
+                if let anchorCountry,
+                   detectCountry(title: rec.item.name, categoryName: candCatName, itemCountry: rec.item.country, mediaInfoCountry: candInfo?.country) == anchorCountry {
+                    sim += 10
+                }
+                if let ay = anchorYear,
+                   let cy = effectiveReleaseYear(for: rec.item, categoryName: candCatName, mediaInfo: candInfo),
+                   abs(ay - cy) <= 4 {
+                    sim += 6
+                }
+                scoredSimilar.append((rec, sim))
+            }
+
+            scoredSimilar.sort { lhs, rhs in
+                if lhs.sim != rhs.sim { return lhs.sim > rhs.sim }
+                return lhs.rec.score > rhs.rec.score
+            }
 
             var seenBecauseTitles: Set<String> = [TopShelfEntry.cleanDisplayTitle(anchor.item.name).lowercased()]
-            let sameCat = pool.filter { rec in
-                rec.item.categoryID != nil && rec.item.categoryID == anchorCatID && !pickedIDs.contains(rec.id)
-            }
-            for rec in sameCat where becauseItems.count < becauseLimit {
-                let norm = TopShelfEntry.cleanDisplayTitle(rec.item.name).lowercased()
+            for entry in scoredSimilar where becauseItems.count < becauseLimit {
+                let norm = TopShelfEntry.cleanDisplayTitle(entry.rec.item.name).lowercased()
                 guard seenBecauseTitles.insert(norm).inserted else { continue }
-                becauseItems.append(rec)
-            }
-            if becauseItems.count < becauseLimit, let anchorGenre {
-                let sameGenre = pool.filter { rec in
-                    guard !pickedIDs.contains(rec.id) else { return false }
-                    let rCatLower = rec.item.categoryID.flatMap { catLowerNames[anchor.section]?[$0] } ?? ""
-                    return matchedGenre(in: "\(rCatLower) \(rec.item.name.lowercased())", preferredGenres: [anchorGenre]) != nil
-                }
-                for rec in sameGenre where becauseItems.count < becauseLimit {
-                    let norm = TopShelfEntry.cleanDisplayTitle(rec.item.name).lowercased()
-                    guard seenBecauseTitles.insert(norm).inserted else { continue }
-                    becauseItems.append(rec)
-                }
+                becauseItems.append(entry.rec)
             }
             if !becauseItems.isEmpty {
                 becauseTitle = TopShelfEntry.cleanDisplayTitle(anchor.item.name)
@@ -5255,7 +6097,7 @@ nonisolated enum RecommendationEngine {
         )
     }
 
-    /// Returns a diverse grid of high-rated Movies & Series from the user's own catalog for Step 3 ("Pick 3+ titles you like").
+    /// Legacy convenience wrapper delegating to Round 1 of `calibrationBatch`.
     static func onboardingSeedCandidates(
         for draftProfile: TasteProfile,
         libraryItems: [LibrarySection: [StreamItem]],
@@ -5263,15 +6105,90 @@ nonisolated enum RecommendationEngine {
         hiddenCategoryKeys: Set<String>,
         limit: Int = 18
     ) -> [RecommendationItem] {
-        // Keep previously calibrated titles visible when editing an existing profile's taste
-        var cleanDraft = draftProfile
-        cleanDraft.seedCategoryKeys = []
-        cleanDraft.dismissedItemIDs = []
-        cleanDraft.lovedItemIDs = []
-        cleanDraft.dislikedItemIDs = []
+        var clean = draftProfile
+        clean.seedCategoryKeys = []
+        return calibrationBatch(
+            for: clean,
+            roundIndex: 1,
+            totalRounds: 1,
+            excludingIDs: [],
+            libraryItems: libraryItems,
+            categories: categories,
+            hiddenCategoryKeys: hiddenCategoryKeys,
+            limit: limit
+        ).items
+    }
+
+    struct CalibrationRound: Equatable, Sendable {
+        let index: Int
+        let total: Int
+        let title: String
+        let subtitle: String
+        let items: [RecommendationItem]
+    }
+
+    /// Generates one adaptive calibration screen (`roundIndex` 1...totalRounds) testing a distinct
+    /// combination from the live recommendation engine, excluding titles already shown in prior rounds.
+    static func calibrationBatch(
+        for draftProfile: TasteProfile,
+        roundIndex: Int,
+        totalRounds: Int = 3,
+        excludingIDs: Set<String> = [],
+        libraryItems: [LibrarySection: [StreamItem]],
+        categories: [LibrarySection: [ProviderCategory]],
+        hiddenCategoryKeys: Set<String>,
+        limit: Int = 12,
+        now: Date = .now
+    ) -> CalibrationRound {
+        var tuned = draftProfile
+        // Exclude titles shown in prior rounds (plus already-disliked items), while preserving prior touchups
+        tuned.dismissedItemIDs = Array(Set(draftProfile.dismissedItemIDs).union(excludingIDs))
+        if roundIndex == 1 && excludingIDs.isEmpty {
+            // On Round 1 allow previously loved titles to stay visible if re-editing an existing profile
+            tuned.lovedItemIDs = []
+            tuned.dislikedItemIDs = []
+            tuned.dismissedItemIDs = []
+        }
+
+        let title: String
+        let subtitle: String
+        let shiftedNow: Date
+
+        switch roundIndex {
+        case 1:
+            title = "Your Balanced Mix"
+            subtitle = "Movies & Series matched to your languages, countries, and era"
+            shiftedNow = now
+        case 2:
+            if draftProfile.contentMix == "series" {
+                tuned.contentMix = "series"
+                title = "Series Deep Dive"
+                subtitle = "Fresh TV shows tuned with your Round 1 feedback"
+            } else {
+                tuned.contentMix = "movies"
+                title = "Movies Spotlight"
+                subtitle = "Fresh films tuned with your Round 1 feedback"
+            }
+            shiftedNow = now.addingTimeInterval(86_400)
+        default:
+            if draftProfile.contentMix == "movies" {
+                tuned.contentMix = "movies"
+                title = "Hidden Gems & More Movies"
+                subtitle = "A fresh combination across your genres and regions"
+            } else if draftProfile.contentMix == "series" {
+                tuned.contentMix = "movies"
+                title = "Movies & Cross-Genre Mix"
+                subtitle = "Testing complementary films to round out your profile"
+            } else {
+                tuned.contentMix = "series"
+                title = "Series & Hidden Gems"
+                subtitle = "More shows and discoveries tuned to your feedback"
+            }
+            shiftedNow = now.addingTimeInterval(172_800)
+        }
 
         var picks = curate(
-            profile: cleanDraft,
+            profile: tuned,
             watchHistory: [],
             favourites: [],
             libraryItems: libraryItems,
@@ -5279,14 +6196,15 @@ nonisolated enum RecommendationEngine {
             hiddenCategoryKeys: hiddenCategoryKeys,
             pickedLimit: limit,
             becauseLimit: 0,
-            sportsLimit: 0
+            sportsLimit: 0,
+            now: shiftedNow
         ).pickedForYou
 
-        // Relax strict rating floor / narrow genres if provider catalog lacks ratings so Step 5 is never empty
-        if picks.count < min(6, limit) && cleanDraft.minRating > 0 {
-            cleanDraft.minRating = 0
+        // Gentle relaxation only if a round runs too thin after excluding earlier rounds
+        if picks.count < min(4, limit) && tuned.minRating > 0 {
+            tuned.minRating = 0
             picks = curate(
-                profile: cleanDraft,
+                profile: tuned,
                 watchHistory: [],
                 favourites: [],
                 libraryItems: libraryItems,
@@ -5294,14 +6212,15 @@ nonisolated enum RecommendationEngine {
                 hiddenCategoryKeys: hiddenCategoryKeys,
                 pickedLimit: limit,
                 becauseLimit: 0,
-                sportsLimit: 0
+                sportsLimit: 0,
+                now: shiftedNow
             ).pickedForYou
         }
-        if picks.count < min(6, limit) {
-            cleanDraft.genres = []
-            cleanDraft.moods = []
+        if picks.count < min(4, limit) && (!tuned.genres.isEmpty || !tuned.moods.isEmpty) {
+            tuned.genres = []
+            tuned.moods = []
             picks = curate(
-                profile: cleanDraft,
+                profile: tuned,
                 watchHistory: [],
                 favourites: [],
                 libraryItems: libraryItems,
@@ -5309,9 +6228,117 @@ nonisolated enum RecommendationEngine {
                 hiddenCategoryKeys: hiddenCategoryKeys,
                 pickedLimit: limit,
                 becauseLimit: 0,
-                sportsLimit: 0
+                sportsLimit: 0,
+                now: shiftedNow
             ).pickedForYou
         }
-        return picks
+
+        return CalibrationRound(
+            index: roundIndex,
+            total: totalRounds,
+            title: title,
+            subtitle: subtitle,
+            items: picks
+        )
+    }
+
+    /// Translates a completed/skipped calibration round into concrete TasteProfile engine touchups.
+    /// Skipping a round with no dislikes is treated as approval and softly reinforces that mix's categories
+    /// without marking unseen titles as watched/loved.
+    @discardableResult
+    static func applyCalibrationRoundFeedback(
+        to profile: inout TasteProfile,
+        roundItems: [RecommendationItem],
+        categories: [LibrarySection: [ProviderCategory]]
+    ) -> String {
+        guard !roundItems.isEmpty else { return "" }
+
+        var catNames: [LibrarySection: [String: String]] = [:]
+        for (sec, list) in categories {
+            catNames[sec] = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0.name) })
+        }
+
+        var lovedCatCounts: [String: Int] = [:]
+        var dislikedCatCounts: [String: Int] = [:]
+        var lovedGenreCounts: [String: Int] = [:]
+        var totalLovedInRound = 0
+        var totalDislikedInRound = 0
+        let allKnownGenres = genreOptions.map(\.id)
+
+        for rec in roundItems {
+            let catKey = rec.item.categoryID.map { "\(rec.section.id)-\($0)" }
+            let catName = rec.item.categoryID.flatMap { catNames[rec.section]?[$0] } ?? ""
+            let hay = "\(catName.lowercased()) \(rec.item.name.lowercased()) \(rec.item.genreText?.lowercased() ?? "")"
+
+            if profile.lovedItemIDs.contains(rec.id) {
+                totalLovedInRound += 1
+                if let catKey { lovedCatCounts[catKey, default: 0] += 1 }
+                if let g = matchedGenre(in: hay, preferredGenres: allKnownGenres) {
+                    lovedGenreCounts[g, default: 0] += 1
+                }
+            } else if profile.dislikedItemIDs.contains(rec.id) {
+                totalDislikedInRound += 1
+                if let catKey { dislikedCatCounts[catKey, default: 0] += 1 }
+            }
+        }
+
+        var boostedDelta = 0
+        var mutedDelta = 0
+
+        // 1. Loved signals -> seed & boost categories, clear downvotes, reinforce strong genre affinity
+        for (catKey, count) in lovedCatCounts {
+            if !profile.seedCategoryKeys.contains(catKey) {
+                profile.seedCategoryKeys.append(catKey)
+            }
+            profile.downvotedCategoryKeys.removeValue(forKey: catKey)
+            profile.excludedCategoryKeys.removeAll { $0 == catKey }
+            if count >= 2 && dislikedCatCounts[catKey, default: 0] == 0 {
+                if !profile.boostedCategoryKeys.contains(catKey) {
+                    profile.boostedCategoryKeys.append(catKey)
+                    boostedDelta += 1
+                }
+            }
+        }
+        for (genreID, count) in lovedGenreCounts where count >= 2 {
+            if !profile.excludedGenres.contains(genreID) && !profile.genres.contains(genreID) {
+                profile.genres.append(genreID)
+            }
+        }
+
+        // 2. Disliked signals -> downvote categories, and mute category if >= 2 disliked with 0 loved
+        for (catKey, count) in dislikedCatCounts {
+            guard lovedCatCounts[catKey, default: 0] == 0 else { continue }
+            profile.downvotedCategoryKeys[catKey, default: 0] += count * 2
+            if count >= 2 {
+                profile.boostedCategoryKeys.removeAll { $0 == catKey }
+                profile.seedCategoryKeys.removeAll { $0 == catKey }
+                if !profile.excludedCategoryKeys.contains(catKey) {
+                    profile.excludedCategoryKeys.append(catKey)
+                    mutedDelta += 1
+                }
+            }
+        }
+
+        // 3. Skip / no dislikes on this round -> implicit approval: softly reinforce top 2 categories shown
+        // without adding unseen titles to lovedItemIDs so they still surface as fresh picks on Home.
+        if totalLovedInRound == 0 && totalDislikedInRound == 0 {
+            var reinforced = 0
+            for rec in roundItems where reinforced < 2 {
+                guard let cid = rec.item.categoryID else { continue }
+                let catKey = "\(rec.section.id)-\(cid)"
+                if !profile.excludedCategoryKeys.contains(catKey) && !profile.seedCategoryKeys.contains(catKey) {
+                    profile.seedCategoryKeys.append(catKey)
+                    reinforced += 1
+                }
+            }
+            return "Approved mix"
+        }
+
+        var notes: [String] = []
+        if totalLovedInRound > 0 { notes.append("❤️ \(totalLovedInRound)") }
+        if totalDislikedInRound > 0 { notes.append("👎 \(totalDislikedInRound)") }
+        if boostedDelta > 0 { notes.append("Boosted \(boostedDelta)") }
+        if mutedDelta > 0 { notes.append("Muted \(mutedDelta)") }
+        return notes.isEmpty ? "Engine tuned" : "Engine tuned (\(notes.joined(separator: " · ")))"
     }
 }

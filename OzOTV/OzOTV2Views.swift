@@ -568,6 +568,195 @@ struct OzPillButtonStyle: ButtonStyle {
     }
 }
 
+#if os(tvOS)
+/// Compact circular close icon replacing oversized tvOS `.toolbar` Close pills.
+struct OzTVCloseIconButton: View {
+    var accessibilityLabel: String = "Close"
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 17, weight: .bold, design: .rounded))
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(width: 42, height: 42)
+                .background(Color.white.opacity(0.12), in: Circle())
+        }
+        .buttonStyle(OzPillButtonStyle())
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+enum OzTVModalPresentationStyle {
+    case fullScreen
+    case inspector(width: CGFloat = 600)
+    case dialog(width: CGFloat = 620)
+}
+
+/// Deterministic tvOS modal shell with explicit point typography and compact header chrome.
+struct OzTVModalShell<TrailingHeader: View, Content: View>: View {
+    let style: OzTVModalPresentationStyle
+    let title: String
+    var subtitle: String? = nil
+    var onClose: (() -> Void)? = nil
+    @ViewBuilder var trailingHeader: () -> TrailingHeader
+    @ViewBuilder var content: () -> Content
+
+    @Environment(\.ozTheme) private var theme
+
+    init(
+        style: OzTVModalPresentationStyle,
+        title: String,
+        subtitle: String? = nil,
+        onClose: (() -> Void)? = nil,
+        @ViewBuilder trailingHeader: @escaping () -> TrailingHeader,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.style = style
+        self.title = title
+        self.subtitle = subtitle
+        self.onClose = onClose
+        self.trailingHeader = trailingHeader
+        self.content = content
+    }
+
+    init(
+        style: OzTVModalPresentationStyle,
+        title: String,
+        subtitle: String? = nil,
+        onClose: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) where TrailingHeader == EmptyView {
+        self.init(
+            style: style,
+            title: title,
+            subtitle: subtitle,
+            onClose: onClose,
+            trailingHeader: { EmptyView() },
+            content: content
+        )
+    }
+
+    private var surfaceFill: Color { Color(red: 0.055, green: 0.072, blue: 0.115) }
+    private var canvasFill: Color { Color(red: 0.035, green: 0.045, blue: 0.075) }
+
+    var body: some View {
+        Group {
+            switch style {
+            case .fullScreen:
+                ZStack {
+                    canvasFill.ignoresSafeArea()
+                    VStack(alignment: .leading, spacing: 18) {
+                        headerBar(titleSize: 28, subtitleSize: 16)
+                            .padding(.horizontal, 54)
+                            .padding(.top, 34)
+                            .focusSection()
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.08))
+                            .frame(height: 1)
+                            .padding(.horizontal, 54)
+
+                        content()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .focusSection()
+                    }
+                }
+
+            case .inspector(let width):
+                ZStack(alignment: .trailing) {
+                    Color.black.opacity(0.56)
+                        .ignoresSafeArea()
+
+                    VStack(alignment: .leading, spacing: 14) {
+                        headerBar(titleSize: 24, subtitleSize: 15)
+                            .focusSection()
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.10))
+                            .frame(height: 1)
+
+                        content()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .focusSection()
+                    }
+                    .padding(26)
+                    .frame(width: width)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 26, style: .continuous)
+                            .fill(surfaceFill.opacity(0.96))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                                    .stroke(Color.white.opacity(0.13), lineWidth: 1.2)
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.55), radius: 28, x: -8, y: 0)
+                    .padding(.vertical, 28)
+                    .padding(.trailing, 32)
+                }
+                .presentationBackground(.clear)
+
+            case .dialog(let width):
+                ZStack {
+                    Color.black.opacity(0.70)
+                        .ignoresSafeArea()
+
+                    VStack(alignment: .leading, spacing: 18) {
+                        headerBar(titleSize: 25, subtitleSize: 15)
+                            .focusSection()
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.10))
+                            .frame(height: 1)
+
+                        content()
+                    }
+                    .padding(30)
+                    .frame(width: width, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 26, style: .continuous)
+                            .fill(surfaceFill.opacity(0.97))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                                    .stroke(Color.white.opacity(0.14), lineWidth: 1.2)
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.60), radius: 32, y: 12)
+                }
+                .presentationBackground(.clear)
+            }
+        }
+        .onExitCommand {
+            onClose?()
+        }
+    }
+
+    @ViewBuilder
+    private func headerBar(titleSize: CGFloat, subtitleSize: CGFloat) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: titleSize, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: subtitleSize, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.accent)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 12)
+            trailingHeader()
+            if let onClose {
+                OzTVCloseIconButton(action: onClose)
+            }
+        }
+    }
+}
+#endif
+
 enum TVSidebarDestination: String, CaseIterable, Identifiable, Hashable {
     case search
     case home
@@ -627,47 +816,46 @@ struct TVFloatingGlassNavBar: View {
     private let mainTabs: [TVSidebarDestination] = [.search, .home, .liveTV, .movies, .series, .myStuff, .playSomething]
 
     var body: some View {
-        HStack(spacing: 18) {
-            // Brand mark
-            HStack(spacing: 10) {
+        let barHasFocus = focusedItem != nil
+        HStack(spacing: 14) {
+            // Frameless sleek brand mark (saves width in Arabic / German / French)
+            HStack(spacing: 8) {
                 Image(systemName: "sparkles.tv.fill")
-                    .font(.system(size: 24, weight: .bold))
+                    .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(theme.accent)
                 Text("OzOTV")
-                    .font(.system(size: 24, weight: .black, design: .rounded))
-                    .tracking(1.4)
+                    .font(.system(size: 23, weight: .black, design: .rounded))
+                    .tracking(1.1)
                     .foregroundStyle(.white)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 11)
-            .background(Color.black.opacity(0.46), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+            .shadow(color: .black.opacity(0.65), radius: 8, y: 2)
 
-            Spacer(minLength: 12)
+            Spacer(minLength: 8)
 
             // Center Floating Glass Pill
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 ForEach(mainTabs) { item in
                     let isSelected = activeDestination == item
                     let isFocused = focusedItem == item
                     Button {
                         onSelect(item)
                     } label: {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             if item == .search || item == .playSomething {
                                 Image(systemName: item == .playSomething ? "dice.fill" : item.icon)
-                                    .font(.system(size: 18, weight: .bold))
+                                    .font(.system(size: 17, weight: .bold))
                             }
                             if item != .search {
                                 Text(item == .playSomething ? L10n.t("Tonight", language: lang) : L10n.t(item.title, language: lang))
-                                    .font(.system(size: 19, weight: .bold, design: .rounded))
+                                    .font(.system(size: 18, weight: .bold, design: .rounded))
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.84)
                             }
                             if item == .myStuff && badgeCountMyStuff > 0 {
                                 Text("\(badgeCountMyStuff)")
-                                    .font(.system(size: 14, weight: .heavy).monospacedDigit())
+                                    .font(.system(size: 13, weight: .heavy).monospacedDigit())
                                     .foregroundStyle(isFocused ? .white : .black)
-                                    .padding(.horizontal, 7)
+                                    .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background((isFocused ? Color.black.opacity(0.76) : theme.accent), in: Capsule())
                             }
@@ -675,8 +863,8 @@ struct TVFloatingGlassNavBar: View {
                         .foregroundStyle(
                             isFocused ? .black : (isSelected ? theme.accent : .white.opacity(0.88))
                         )
-                        .padding(.horizontal, item == .search ? 16 : 18)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, item == .search ? 14 : 15)
+                        .padding(.vertical, 9)
                         .background(
                             Capsule()
                                 .fill(
@@ -695,44 +883,44 @@ struct TVFloatingGlassNavBar: View {
                     .focused($focusedItem, equals: item)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .background(
                 Capsule()
-                    .fill(Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.88))
+                    .fill(Color(red: 0.05, green: 0.07, blue: 0.12).opacity(barHasFocus ? 0.92 : 0.72))
                     .overlay(
                         Capsule()
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1.2)
+                            .strokeBorder(Color.white.opacity(barHasFocus ? 0.20 : 0.11), lineWidth: 1.1)
                     )
             )
-            .shadow(color: .black.opacity(0.48), radius: 18, y: 6)
+            .shadow(color: .black.opacity(0.42), radius: 16, y: 6)
 
-            Spacer(minLength: 12)
+            Spacer(minLength: 8)
 
             // Right Cluster: Profile Chip + Settings Gear
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 let profileFocused = focusedItem == .profiles
                 Button {
                     onSelect(.profiles)
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         Image(systemName: isKidsProfile ? "figure.and.child.holdinghands" : "person.crop.circle.fill")
-                            .font(.system(size: 19, weight: .bold))
+                            .font(.system(size: 18, weight: .bold))
                             .foregroundStyle(profileFocused ? .black : (isKidsProfile ? .orange : theme.accent))
                         Text(activeProfileName)
-                            .font(.system(size: 19, weight: .bold, design: .rounded))
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
                             .foregroundStyle(profileFocused ? .black : .white)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 15)
+                    .padding(.vertical, 9)
                     .background(
                         Capsule()
-                            .fill(profileFocused ? Color.white : Color.black.opacity(0.54))
+                            .fill(profileFocused ? Color.white : Color.black.opacity(0.50))
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(isKidsProfile ? Color.orange.opacity(0.55) : Color.white.opacity(0.16), lineWidth: 1.2)
+                            .strokeBorder(isKidsProfile ? Color.orange.opacity(0.55) : Color.white.opacity(0.14), lineWidth: 1.1)
                     )
                     .animation(.easeOut(duration: 0.12), value: profileFocused)
                 }
@@ -745,16 +933,16 @@ struct TVFloatingGlassNavBar: View {
                     onSelect(.settings)
                 } label: {
                     Image(systemName: "gearshape.fill")
-                        .font(.system(size: 19, weight: .bold))
+                        .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(settingsFocused ? .black : (settingsSelected ? theme.accent : .white.opacity(0.88)))
-                        .frame(width: 44, height: 44)
+                        .frame(width: 42, height: 42)
                         .background(
                             Circle()
-                                .fill(settingsFocused ? Color.white : Color.black.opacity(0.54))
+                                .fill(settingsFocused ? Color.white : Color.black.opacity(0.50))
                         )
                         .overlay(
                             Circle()
-                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1.2)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1.1)
                         )
                         .animation(.easeOut(duration: 0.12), value: settingsFocused)
                 }
@@ -762,9 +950,11 @@ struct TVFloatingGlassNavBar: View {
                 .focused($focusedItem, equals: .settings)
             }
         }
-        .padding(.horizontal, 48)
-        .padding(.top, 20)
-        .padding(.bottom, 8)
+        .opacity(barHasFocus ? 1.0 : 0.78)
+        .animation(.easeOut(duration: 0.18), value: barHasFocus)
+        .padding(.horizontal, 44)
+        .padding(.top, 18)
+        .padding(.bottom, 6)
         .zIndex(30)
         .focusSection()
         .onMoveCommand { direction in
@@ -794,6 +984,7 @@ struct TVLivingFocusStage: View {
     let store: IPTVStore
     let credentials: ProviderCredentials
     var tasteProfile: TasteProfile = .default
+    var compact: Bool = false
     @Binding var ambientColor: Color
 
     @State private var details: MediaInfoDetails?
@@ -963,7 +1154,7 @@ struct TVLivingFocusStage: View {
                             .lineLimit(2)
                     }
 
-                    if let cast = details?.cast, !cast.isEmpty {
+                    if !compact, let cast = details?.cast, !cast.isEmpty {
                         let topCast = cast.split(separator: ",").prefix(4).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " · ")
                         if !topCast.isEmpty {
                             Text(topCast)
@@ -980,7 +1171,7 @@ struct TVLivingFocusStage: View {
                     }
                 }
                 .padding(.horizontal, 54)
-                .padding(.bottom, 22)
+                .padding(.bottom, compact ? 14 : 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 HStack(spacing: 18) {
@@ -997,11 +1188,12 @@ struct TVLivingFocusStage: View {
                     }
                 }
                 .padding(.horizontal, 54)
-                .padding(.bottom, 28)
+                .padding(.bottom, 22)
             }
         }
-        .frame(height: 365)
+        .frame(height: compact ? 255 : 335)
         .clipped()
+        .animation(.easeInOut(duration: 0.22), value: compact)
         .onChange(of: focused?.item.id) { _, _ in
             kenBurnsExpanded = false
             withAnimation(.easeInOut(duration: 14).repeatForever(autoreverses: true)) {
@@ -1315,7 +1507,7 @@ struct TVConciergeVibeBar: View {
     }
 }
 
-/// OzOTV 3.0 Disney+ × Max Curated Storefront for Movies & Series (hides raw Xtream folders behind an `All Folders` pill).
+/// OzOTV 3.0 Disney+ × Max Curated Storefront for Movies & Series with unified inline `Categories`.
 struct TVMediaStorefrontView: View {
     @Environment(\.appLanguage) private var lang
     @Environment(\.ozTheme) private var theme
@@ -1327,18 +1519,30 @@ struct TVMediaStorefrontView: View {
     let credentials: ProviderCredentials
     let appSettings: AppSettings
     @Binding var ambientColor: Color
-    let onOpenFolders: () -> Void
-    let onOpenSearch: () -> Void
+    @Binding var selectedFolderID: String?
+    @Binding var showHiddenCategories: Bool
+    let onUnlockHiddenCategories: () -> Void
     let onSelectItem: (LibrarySection, StreamItem, [StreamItem]) -> Void
     let onToggleFavourite: (StreamItem, LibrarySection) -> Void
     let onToggleWatchLater: (StreamItem, LibrarySection) -> Void
 
     @State private var selectedPillID: String = "featured"
+    @State private var folderSortOrder: CategorySortOrder = .provider
+    @State private var lastFocusedFolderID: String?
     @State private var focusedStage: FocusedStageItem?
     @State private var stageDebounceTask: Task<Void, Never>?
     @FocusState private var focusedCardKey: String?
+    @FocusState private var focusedFolderID: String?
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
+
+    private func tf(_ key: String, _ args: String...) -> String {
+        var text = t(key)
+        for (idx, arg) in args.enumerated() {
+            text = text.replacingOccurrences(of: "{\(idx + 1)}", with: arg)
+        }
+        return text
+    }
 
     private var pills: [StorefrontFilterPill] {
         OzStorefrontEngine.filterPills(
@@ -1352,6 +1556,17 @@ struct TVMediaStorefrontView: View {
 
     private var activePill: StorefrontFilterPill {
         pills.first(where: { $0.id == selectedPillID }) ?? pills[0]
+    }
+
+    private var visibleCategories: [ProviderCategory] {
+        OzStorefrontEngine.visibleCategories(
+            for: section,
+            from: store.categories[section] ?? [],
+            pinnedCategoryKeys: userStore.pinnedCategoryKeys,
+            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+            includeHidden: showHiddenCategories,
+            kidsMode: userStore.activeProfile.isKids
+        )
     }
 
     var body: some View {
@@ -1369,12 +1584,37 @@ struct TVMediaStorefrontView: View {
         )
         let pickedForSection = userStore.recommendations.pickedForYou.filter { $0.section == section }
         let pillItems: [StreamItem] = {
-            guard activePill.kind != .featured && activePill.kind != .allFolders else { return [] }
-            return OzStorefrontEngine.itemsMatchingPill(
+            if activePill.kind == .allFolders {
+                guard let folderID = selectedFolderID else { return [] }
+                let deduped = store.stackedGroups(in: section, categoryID: folderID).map(\.primary)
+                return folderSortOrder.sort(deduped)
+            }
+            guard activePill.kind != .featured else { return [] }
+            if activePill.kind == .topTen {
+                return topTen.map(\.item)
+            }
+            return store.storefrontPillItems(
                 activePill,
                 section: section,
-                items: store.items[section] ?? [],
-                categories: store.categories[section] ?? [],
+                hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                kidsMode: userStore.activeProfile.isKids,
+                tasteProfile: userStore.tasteProfile
+            )
+        }()
+        let isSectionLoading = store.isDiscoveryLoading(
+            sections: [section],
+            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+            kidsMode: userStore.activeProfile.isKids,
+            tasteProfile: userStore.tasteProfile
+        )
+        let isActivePillLoading: Bool = {
+            if activePill.kind == .featured || activePill.kind == .topTen {
+                return isSectionLoading
+            }
+            if activePill.kind == .allFolders { return store.isLoading }
+            return store.isPillLoading(
+                activePill,
+                section: section,
                 hiddenCategoryKeys: userStore.hiddenCategoryKeys,
                 kidsMode: userStore.activeProfile.isKids,
                 tasteProfile: userStore.tasteProfile
@@ -1382,7 +1622,8 @@ struct TVMediaStorefrontView: View {
         }()
         let defaultHero: FocusedStageItem? = {
             let featured = topTen.first?.item ?? pickedForSection.first?.item
-            if let first = activePill.kind == .featured ? featured : pillItems.first {
+            let lead = activePill.kind == .featured ? featured : (pillItems.first ?? featured)
+            if let first = lead {
                 return FocusedStageItem(
                     section: section,
                     item: first,
@@ -1394,6 +1635,11 @@ struct TVMediaStorefrontView: View {
             }
             return nil
         }()
+        let isCompactStage: Bool = {
+            if activePill.kind != .featured { return true }
+            if let key = focusedCardKey, !key.hasPrefix("t10-") { return true }
+            return false
+        }()
 
         VStack(spacing: 0) {
             TVLivingFocusStage(
@@ -1401,28 +1647,24 @@ struct TVMediaStorefrontView: View {
                 store: store,
                 credentials: credentials,
                 tasteProfile: userStore.tasteProfile,
+                compact: isCompactStage,
                 ambientColor: $ambientColor
             )
 
-            // Storefront Filter Pill Strip
+            // Storefront Filter Pill Strip (Search lives in Floating Glass Nav Bar)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
-                    Button(action: onOpenSearch) {
-                        Label(t("Search"), systemImage: "magnifyingglass")
-                            .font(.system(size: 19, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(Color.white.opacity(0.11), in: Capsule())
-                    }
-                    .buttonStyle(OzPillButtonStyle())
-
                     ForEach(pills) { pill in
                         let isSelected = pill.id == activePill.id
                         Button {
                             if pill.kind == .allFolders {
-                                onOpenFolders()
+                                if activePill.kind == .allFolders {
+                                    selectedFolderID = nil
+                                } else {
+                                    selectedPillID = pill.id
+                                }
                             } else {
+                                selectedFolderID = nil
                                 selectedPillID = pill.id
                                 focusedStage = nil
                             }
@@ -1444,14 +1686,29 @@ struct TVMediaStorefrontView: View {
                     }
                 }
                 .padding(.horizontal, 54)
-                .padding(.vertical, 14)
+                .padding(.vertical, 12)
             }
             .scrollClipDisabled()
             .focusSection()
 
-            ScrollView(.vertical) {
-                if activePill.kind == .featured {
-                    VStack(alignment: .leading, spacing: 22) {
+            if activePill.kind == .allFolders {
+                inlineCategoriesBrowsePane(folderItems: pillItems)
+            } else {
+                ScrollView(.vertical) {
+                    if activePill.kind == .featured {
+                        if topTen.isEmpty && pickedForSection.isEmpty && editorial.isEmpty && (isSectionLoading || userStore.isRefreshingRecommendations) {
+                            VStack(spacing: 16) {
+                                ProgressView()
+                                    .scaleEffect(1.35)
+                                    .tint(theme.accent)
+                                Text(L10n.format("Loading {1}…", section.localizedName(in: lang), language: lang))
+                                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 110)
+                        } else {
+                        VStack(alignment: .leading, spacing: 22) {
                         if !topTen.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("\(t("Top 10")) \(section.localizedName(in: lang))")
@@ -1502,6 +1759,18 @@ struct TVMediaStorefrontView: View {
                     }
                     .padding(.horizontal, 54)
                     .padding(.bottom, 48)
+                        }
+                } else if pillItems.isEmpty && isActivePillLoading {
+                    VStack(spacing: 16) {
+                        ProgressView()
+                            .scaleEffect(1.35)
+                            .tint(theme.accent)
+                        Text(L10n.format("Loading {1}…", t(activePill.title), language: lang))
+                            .font(.system(size: 22, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 110)
                 } else {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 215, maximum: 255), spacing: 26)],
@@ -1517,6 +1786,10 @@ struct TVMediaStorefrontView: View {
                     .focusSection()
                 }
             }
+            }
+        }
+        .onAppear {
+            folderSortOrder = appSettings.defaultSortAlphabetically ? .alphabetical : .provider
         }
         .onChange(of: focusedCardKey) { _, newKey in
             guard let newKey else { return }
@@ -1536,6 +1809,209 @@ struct TVMediaStorefrontView: View {
                     )
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func inlineCategoriesBrowsePane(folderItems: [StreamItem]) -> some View {
+        if let folderID = selectedFolderID {
+            let folderName = (store.categories[section] ?? []).first(where: { $0.id == folderID })?.name ?? t("Categories")
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 14) {
+                    Button {
+                        selectedFolderID = nil
+                    } label: {
+                        Label(t("Categories"), systemImage: "chevron.left")
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(OzPillButtonStyle())
+
+                    Text(folderName)
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    Text(tf("{1} titles", folderItems.count.formatted()))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(theme.accent.opacity(0.15), in: Capsule())
+
+                    Spacer()
+
+                    Button {
+                        folderSortOrder = folderSortOrder.next()
+                    } label: {
+                        Label(t(folderSortOrder.rawValue), systemImage: folderSortOrder.icon)
+                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.11), in: Capsule())
+                    }
+                    .buttonStyle(OzPillButtonStyle())
+                }
+                .padding(.horizontal, 54)
+                .focusSection()
+
+                if folderItems.isEmpty {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: section.icon)
+                            .font(.system(size: 36))
+                            .foregroundStyle(.white.opacity(0.45))
+                        Text(t("This category is empty"))
+                            .font(.system(size: 22, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.75))
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    ScrollView(.vertical) {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 215, maximum: 255), spacing: 26)],
+                            spacing: 30
+                        ) {
+                            ForEach(folderItems) { item in
+                                storefrontPosterButton(item: item, queue: folderItems, focusKey: "cat-\(item.id)")
+                            }
+                        }
+                        .padding(.horizontal, 54)
+                        .padding(.vertical, 18)
+                    }
+                    .focusSection()
+                }
+            }
+        } else {
+            let allCats = store.categories[section] ?? []
+            let hiddenCount = allCats.filter { userStore.isCategoryHidden($0.id, in: section) }.count
+            let categories = visibleCategories
+            let previews = store.categoryPreviews[section] ?? [:]
+
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !userStore.activeProfile.isKids && (hiddenCount > 0 || showHiddenCategories) {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    if showHiddenCategories {
+                                        showHiddenCategories = false
+                                    } else if appSettings.hasParentalPIN {
+                                        onUnlockHiddenCategories()
+                                    } else {
+                                        showHiddenCategories = true
+                                    }
+                                } label: {
+                                    Label(
+                                        showHiddenCategories ? t("Hide Hidden") : tf("Hidden ({1})", "\(hiddenCount)"),
+                                        systemImage: showHiddenCategories ? "eye.slash" : "eye"
+                                    )
+                                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 8)
+                                    .background(Color.white.opacity(0.11), in: Capsule())
+                                }
+                                .buttonStyle(OzPillButtonStyle())
+                            }
+                            .padding(.horizontal, 54)
+                        }
+
+                        LazyVGrid(
+                            columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 3),
+                            spacing: 20
+                        ) {
+                            ForEach(categories) { category in
+                                let preview = previews[category.id]
+                                let count = preview?.itemCount ?? 0
+                                let isPinned = userStore.isPinnedCategory(category.id, in: section)
+                                let isHidden = userStore.isCategoryHidden(category.id, in: section)
+                                Button {
+                                    lastFocusedFolderID = category.id
+                                    selectedFolderID = category.id
+                                } label: {
+                                    HStack(spacing: 16) {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color.white.opacity(0.08))
+                                            OzResilientImage(urls: [preview?.artworkURLs.first], contentMode: .fill) {
+                                                Image(systemName: isHidden ? "eye.slash.fill" : section.icon)
+                                                    .font(.system(size: 22, weight: .semibold))
+                                                    .foregroundStyle(isHidden ? .orange : theme.accent)
+                                            }
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        }
+                                        .frame(width: 66, height: 82)
+
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            Text(isPinned ? "📌 \(category.name)" : category.name)
+                                                .font(.system(size: 21, weight: .bold, design: .rounded))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                            Text(isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()))
+                                                .font(.system(size: 16, weight: .medium))
+                                                .foregroundStyle(isHidden ? .orange : .white.opacity(0.58))
+                                                .lineLimit(1)
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 16, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.45))
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 12)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                            .fill(Color.white.opacity(isHidden ? 0.04 : 0.07))
+                                    )
+                                }
+                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
+                                .focused($focusedFolderID, equals: category.id)
+                                .id("mfolder-\(category.id)")
+                                .contextMenu {
+                                    Button {
+                                        userStore.togglePinnedCategory(category.id, in: section)
+                                    } label: {
+                                        Label(
+                                            isPinned ? t("Unpin Category") : t("Pin Category to Top"),
+                                            systemImage: isPinned ? "pin.slash" : "pin"
+                                        )
+                                    }
+                                    Button(role: isHidden ? nil : .destructive) {
+                                        userStore.toggleCategoryHidden(category.id, in: section)
+                                    } label: {
+                                        Label(
+                                            isHidden ? t("Unhide Category") : t("Hide Category"),
+                                            systemImage: isHidden ? "eye" : "eye.slash"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 54)
+                        .padding(.vertical, 12)
+                    }
+                }
+                .onChange(of: focusedFolderID) { _, newValue in
+                    if let newValue { lastFocusedFolderID = newValue }
+                }
+                .onAppear {
+                    if let restore = lastFocusedFolderID, categories.contains(where: { $0.id == restore }) {
+                        DispatchQueue.main.async {
+                            proxy.scrollTo("mfolder-\(restore)", anchor: .center)
+                            focusedFolderID = restore
+                        }
+                    }
+                }
+            }
+            .focusSection()
         }
     }
 
@@ -1732,7 +2208,6 @@ struct TVLiveBroadcastDeskView: View {
     let onOpenTVGuide: () -> Void
     let onOpenCustomLists: () -> Void
     let onUnlockHiddenCategories: () -> Void
-    let onOpenSearch: () -> Void
     let onToggleFavourite: (StreamItem) -> Void
     var onSelectVODMovie: ((StreamItem) -> Void)? = nil
 
@@ -1770,9 +2245,12 @@ struct TVLiveBroadcastDeskView: View {
 
     private var pills: [LiveDeskPill] {
         LiveBroadcastDeskEngine.buildPills(
+            allLive: store.items[.live] ?? [],
             liveCategories: store.categories[.live] ?? [],
             favourites: userStore.favourites,
             customLists: userStore.customChannelLists,
+            recentChannelIDs: userStore.lastChannelRecall.recentChannelIDs,
+            lastChannelID: userStore.lastChannelRecall.currentChannelID,
             hiddenCategoryKeys: userStore.hiddenCategoryKeys,
             kidsMode: userStore.activeProfile.isKids
         )
@@ -1824,6 +2302,30 @@ struct TVLiveBroadcastDeskView: View {
         previewPlayer.media = nil
     }
 
+    private func applyPreviewAudioLevel(_ level: PreviewAudioLevel) {
+        previewPlayer.audio?.passthrough = false
+        switch level {
+        case .muted:
+            previewPlayer.equalizer = nil
+            previewPlayer.audio?.isMuted = true
+            previewPlayer.audio?.volume = 0
+        case .low:
+            // tvOS audiounit_ios ignores player.audio.volume over HDMI/AirPlay; apply true -22 dB DSP attenuation via VLCAudioEqualizer
+            let eq = VLCAudioEqualizer()
+            eq.preAmplification = -18.0
+            for band in eq.bands {
+                band.amplification = -4.0
+            }
+            previewPlayer.equalizer = eq
+            previewPlayer.audio?.isMuted = false
+            previewPlayer.audio?.volume = 25
+        case .full:
+            previewPlayer.equalizer = nil
+            previewPlayer.audio?.isMuted = false
+            previewPlayer.audio?.volume = 100
+        }
+    }
+
     var body: some View {
         let channels = visibleChannels
         let stageChannel = LiveBroadcastDeskEngine.stageChannel(
@@ -1844,7 +2346,7 @@ struct TVLiveBroadcastDeskView: View {
             // Upper Live Broadcast Stage (stays active across all tabs & inline Categories)
             if let stageChannel {
                 HStack(alignment: .center, spacing: 32) {
-                    // Live Video Mini-Canvas (click to expand full-screen!)
+                    // Live Video Mini-Canvas (slim 480x270 so 2.5+ rows of channels/categories show below!)
                     Button {
                         stopPreview()
                         onPlayFullscreen(stageChannel, fullscreenQueue)
@@ -1852,46 +2354,46 @@ struct TVLiveBroadcastDeskView: View {
                         ZStack(alignment: .topLeading) {
                             if appSettings.livePreviewEnabled && !isLowDataActive {
                                 DeskLiveVideoSurface(player: previewPlayer)
-                                    .frame(width: 560, height: 315)
+                                    .frame(width: 480, height: 270)
                             } else {
-                                Color.black.frame(width: 560, height: 315)
+                                Color.black.frame(width: 480, height: 270)
                             }
 
                             if !isPreviewPlaying {
                                 ZStack {
                                     Color.black.opacity(0.76)
-                                    VStack(spacing: 12) {
+                                    VStack(spacing: 10) {
                                         OzResilientImage(urls: [stageChannel.artwork], contentMode: .fit) {
                                             Image(systemName: "dot.radiowaves.left.and.right")
-                                                .font(.system(size: 46))
+                                                .font(.system(size: 40))
                                                 .foregroundStyle(theme.accent)
                                         }
-                                        .frame(width: 140, height: 84)
+                                        .frame(width: 120, height: 72)
                                         Text(appSettings.livePreviewEnabled && !isLowDataActive ? t("Tuning live broadcast…") : t("Click to Watch Live"))
-                                            .font(.system(size: 18, weight: .semibold))
+                                            .font(.system(size: 17, weight: .semibold))
                                             .foregroundStyle(.white.opacity(0.75))
                                     }
                                 }
-                                .frame(width: 560, height: 315)
+                                .frame(width: 480, height: 270)
                             }
 
                             HStack(spacing: 8) {
                                 Circle()
                                     .fill(Color.red)
-                                    .frame(width: 10, height: 10)
+                                    .frame(width: 9, height: 9)
                                 Text(previewAudioLevel.badgeText)
-                                    .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                    .font(.system(size: 12, weight: .heavy, design: .rounded))
                                     .foregroundStyle(.white)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
                             .background(.black.opacity(0.72), in: Capsule())
-                            .padding(14)
+                            .padding(12)
                         }
-                        .frame(width: 560, height: 315)
-                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .frame(width: 480, height: 270)
+                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                     }
-                    .buttonStyle(OzCardButtonStyle(cornerRadius: 22, focusScale: 1.03))
+                    .buttonStyle(OzCardButtonStyle(cornerRadius: 20, focusScale: 1.03))
 
                     // Right Broadcast Cockpit Info & Quick Actions
                     VStack(alignment: .leading, spacing: 14) {
@@ -1993,13 +2495,11 @@ struct TVLiveBroadcastDeskView: View {
                                 let nextLevel = previewAudioLevel.next()
                                 previewAudioLevel = nextLevel
                                 if nextLevel == .muted {
-                                    previewPlayer.audio?.isMuted = true
-                                    previewPlayer.audio?.volume = 0
+                                    applyPreviewAudioLevel(.muted)
                                 } else if previewStartedWithNoAudio {
                                     previewReloadToken &+= 1
                                 } else {
-                                    previewPlayer.audio?.isMuted = false
-                                    previewPlayer.audio?.volume = Int32(nextLevel.rawValue)
+                                    applyPreviewAudioLevel(nextLevel)
                                 }
                             } label: {
                                 Image(systemName: previewAudioLevel.icon)
@@ -2055,26 +2555,13 @@ struct TVLiveBroadcastDeskView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.horizontal, 54)
-                .padding(.top, 88) // Room for Floating Glass Nav Bar
+                .padding(.top, 80) // Room for Floating Glass Nav Bar
                 .focusSection()
             }
 
-            // Middle Clean Filter Bar: Search · Recently Played · Favourites · Categories · (Custom Lists)
+            // Middle Clean Filter Bar: Recently Played · Favourites · Categories · (Custom Lists) (Search lives in Floating Glass Nav Bar)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
-                    Button {
-                        stopPreview()
-                        onOpenSearch()
-                    } label: {
-                        Label(t("Search"), systemImage: "magnifyingglass")
-                            .font(.system(size: 19, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(Color.white.opacity(0.11), in: Capsule())
-                    }
-                    .buttonStyle(OzPillButtonStyle())
-
                     ForEach(pills) { pill in
                         let isSelected = pill.id == activePill.id
                         Button {
@@ -2173,23 +2660,21 @@ struct TVLiveBroadcastDeskView: View {
                   let media = VLCMedia(url: url) else { return }
             media.addOption(":network-caching=\(appSettings.liveCachingMs)")
             media.addOption(":live-caching=\(appSettings.liveCachingMs)")
+            media.addOption(":spdif=0")
             let startMuted = previewAudioLevel == .muted
             previewStartedWithNoAudio = startMuted
             if startMuted {
                 media.addOption(":no-audio")
             }
             previewPlayer.media = media
+            applyPreviewAudioLevel(previewAudioLevel)
             previewPlayer.play()
-            previewPlayer.audio?.isMuted = startMuted
-            previewPlayer.audio?.volume = Int32(previewAudioLevel.rawValue)
 
             for _ in 0..<80 {
                 try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled else { return }
-                let mutedNow = previewAudioLevel == .muted
-                previewPlayer.audio?.isMuted = mutedNow
-                previewPlayer.audio?.volume = Int32(previewAudioLevel.rawValue)
                 if previewPlayer.isPlaying {
+                    applyPreviewAudioLevel(previewAudioLevel)
                     isPreviewPlaying = true
                     break
                 }
@@ -2257,62 +2742,6 @@ struct TVLiveBroadcastDeskView: View {
             } else {
                 inlineCategoriesGridView()
             }
-        } else if activePill.kind == .recentlyPlayed && channels.isEmpty {
-            VStack(spacing: 14) {
-                Spacer()
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 46))
-                    .foregroundStyle(theme.accent)
-                Text(t("Recently Played"))
-                    .font(.system(size: 25, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
-                Text("Channels you watch appear here automatically for instant recall.")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.65))
-                Button {
-                    selectedPillID = "categories"
-                    selectedFolderID = nil
-                } label: {
-                    Label(t("Categories"), systemImage: "square.grid.2x2.fill")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 11)
-                        .background(theme.accent, in: Capsule())
-                }
-                .buttonStyle(OzPillButtonStyle())
-                Spacer()
-            }
-            .frame(maxWidth: .infinity)
-            .focusSection()
-        } else if activePill.kind == .favourites && channels.isEmpty {
-            VStack(spacing: 14) {
-                Spacer()
-                Image(systemName: "heart.circle.fill")
-                    .font(.system(size: 46))
-                    .foregroundStyle(theme.accent)
-                Text(t("No favourites yet"))
-                    .font(.system(size: 25, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
-                Text("Hold Select on any channel in Categories to add it to Favourites.")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.65))
-                Button {
-                    selectedPillID = "categories"
-                    selectedFolderID = nil
-                } label: {
-                    Label(t("Categories"), systemImage: "square.grid.2x2.fill")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 11)
-                        .background(theme.accent, in: Capsule())
-                }
-                .buttonStyle(OzPillButtonStyle())
-                Spacer()
-            }
-            .frame(maxWidth: .infinity)
-            .focusSection()
         } else {
             channelGridView(channels: channels, stageChannel: stageChannel)
         }
@@ -2735,69 +3164,241 @@ struct InSightPersonCatalogSheet: View {
 
     let person: InSightPerson
     let matches: [(section: LibrarySection, item: StreamItem)]
+    var loadMore: (() async -> [(section: LibrarySection, item: StreamItem)])? = nil
     let onSelect: (LibrarySection, StreamItem) -> Void
 
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                Color(red: 0.035, green: 0.045, blue: 0.075).ignoresSafeArea()
+    @State private var resolvedMatches: [(section: LibrarySection, item: StreamItem)] = []
+    @State private var isLoadingFilmography = false
+    @State private var didFinishLookup = false
+    #if os(tvOS)
+    @FocusState private var focusedItemKey: String?
+    #endif
 
-                if matches.isEmpty {
-                    ContentUnavailableView(
-                        person.name,
-                        systemImage: "film.stack",
-                        description: Text(L10n.t("No additional titles cached yet for this cast/crew member in your library.", language: lang))
-                    )
-                } else {
-                    ScrollView {
-                        LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 20)],
-                            spacing: 22
-                        ) {
-                            ForEach(Array(matches.enumerated()), id: \.offset) { _, entry in
-                                Button {
-                                    dismiss()
-                                    onSelect(entry.section, entry.item)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 8) {
+    private var displayedMatches: [(section: LibrarySection, item: StreamItem)] {
+        resolvedMatches.isEmpty ? matches : resolvedMatches
+    }
+
+    private func focusKey(for entry: (section: LibrarySection, item: StreamItem)) -> String {
+        "\(entry.section.id)::\(entry.item.id)"
+    }
+
+    var body: some View {
+        #if os(tvOS)
+        OzTVModalShell(
+            style: .fullScreen,
+            title: person.name,
+            subtitle: L10n.t(person.role.rawValue, language: lang)
+                + (displayedMatches.isEmpty ? "" : " · \(displayedMatches.count)"),
+            onClose: { dismiss() },
+            trailingHeader: {
+                if isLoadingFilmography && !displayedMatches.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().tint(theme.accent)
+                        Text("Finding more…")
+                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+                }
+            }
+        ) {
+            if isLoadingFilmography && displayedMatches.isEmpty {
+                VStack(spacing: 14) {
+                    Spacer()
+                    ProgressView().tint(theme.accent)
+                    Text("Searching your library for \(person.name)…")
+                        .font(.system(size: 19, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.75))
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else if displayedMatches.isEmpty {
+                VStack(spacing: 14) {
+                    Spacer()
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.white.opacity(0.38))
+                    Text("No other titles featuring \(person.name) were found in your library.")
+                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .multilineTextAlignment(.center)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 60)
+            } else {
+                ScrollView(.vertical) {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 26), count: 5),
+                        spacing: 30
+                    ) {
+                        ForEach(displayedMatches.map { (key: focusKey(for: $0), entry: $0) }, id: \.key) { row in
+                            let entry = row.entry
+                            let key = row.key
+                            Button {
+                                dismiss()
+                                onSelect(entry.section, entry.item)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ZStack(alignment: .topLeading) {
                                         OzResilientImage(
                                             urls: [entry.item.artwork, entry.item.backdrop],
                                             contentMode: .fill,
                                             fallbackTitle: entry.item.name,
                                             allowIMDbRescue: true
                                         ) {
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            RoundedRectangle(cornerRadius: 16, style: .continuous)
                                                 .fill(Color.white.opacity(0.08))
                                         }
-                                        .frame(height: 230)
+                                        .frame(height: 310)
                                         .frame(maxWidth: .infinity)
-                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                                        Text(TopShelfEntry.cleanDisplayTitle(entry.item.name))
-                                            .font(.subheadline.weight(.bold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
+                                        Text(entry.section.localizedName(in: lang).uppercased())
+                                            .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(theme.accent, in: Capsule())
+                                            .padding(10)
                                     }
+
+                                    Text(TopShelfEntry.cleanDisplayTitle(entry.item.name))
+                                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                                        .foregroundStyle(.white.opacity(0.94))
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, minHeight: 46, alignment: .topLeading)
+                                        .padding(.horizontal, 6)
+                                        .padding(.bottom, 6)
                                 }
-                                #if os(tvOS)
-                                .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.05, fillOnFocus: true))
-                                #else
-                                .buttonStyle(.plain)
-                                #endif
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.05, fillOnFocus: true))
+                            .focused($focusedItemKey, equals: key)
                         }
-                        .padding(28)
+                    }
+                    .padding(.horizontal, 54)
+                    .padding(.vertical, 24)
+                }
+                .focusSection()
+            }
+        }
+        .task(id: person.id) {
+            resolvedMatches = matches
+            if focusedItemKey == nil, let first = matches.first {
+                focusedItemKey = focusKey(for: first)
+            }
+            guard let loadMore, !didFinishLookup else { return }
+            isLoadingFilmography = true
+            let fetched = await loadMore()
+            if !Task.isCancelled {
+                resolvedMatches = fetched
+                didFinishLookup = true
+                if focusedItemKey == nil, let first = fetched.first {
+                    focusedItemKey = focusKey(for: first)
+                }
+            }
+            isLoadingFilmography = false
+        }
+        #else
+        NavigationStack {
+            ZStack {
+                Color(red: 0.035, green: 0.045, blue: 0.075).ignoresSafeArea()
+
+                if isLoadingFilmography && displayedMatches.isEmpty {
+                    VStack(spacing: 14) {
+                        ProgressView().tint(theme.accent)
+                        Text("Searching your library for \(person.name)…")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                } else if displayedMatches.isEmpty {
+                    ContentUnavailableView(
+                        person.name,
+                        systemImage: "film.stack",
+                        description: Text("No other titles featuring \(person.name) were found in your library.")
+                    )
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            if isLoadingFilmography {
+                                HStack(spacing: 10) {
+                                    ProgressView().tint(theme.accent)
+                                    Text("Finding more titles in your library…")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.70))
+                                }
+                                .padding(.horizontal, 28)
+                                .padding(.top, 16)
+                            }
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 145, maximum: 220), spacing: 18)],
+                                spacing: 22
+                            ) {
+                                ForEach(Array(displayedMatches.enumerated()), id: \.offset) { _, entry in
+                                    Button {
+                                        dismiss()
+                                        onSelect(entry.section, entry.item)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            ZStack(alignment: .topLeading) {
+                                                OzResilientImage(
+                                                    urls: [entry.item.artwork, entry.item.backdrop],
+                                                    contentMode: .fill,
+                                                    fallbackTitle: entry.item.name,
+                                                    allowIMDbRescue: true
+                                                ) {
+                                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                        .fill(Color.white.opacity(0.08))
+                                                }
+                                                .frame(height: 225)
+                                                .frame(maxWidth: .infinity)
+                                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                                                Text(entry.section.localizedName(in: lang).uppercased())
+                                                    .font(.system(size: 10, weight: .heavy, design: .rounded))
+                                                    .foregroundStyle(.black)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 3)
+                                                    .background(theme.accent, in: Capsule())
+                                                    .padding(8)
+                                            }
+
+                                            Text(TopShelfEntry.cleanDisplayTitle(entry.item.name))
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(24)
+                        }
                     }
                 }
             }
             .navigationTitle("\(person.name) · \(L10n.t(person.role.rawValue, language: lang))")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L10n.t("Close", language: lang)) { dismiss() }
                 }
             }
+            .task(id: person.id) {
+                resolvedMatches = matches
+                guard let loadMore, !didFinishLookup else { return }
+                isLoadingFilmography = true
+                let fetched = await loadMore()
+                if !Task.isCancelled {
+                    resolvedMatches = fetched
+                    didFinishLookup = true
+                }
+                isLoadingFilmography = false
+            }
         }
+        #endif
     }
 }
 
