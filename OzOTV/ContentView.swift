@@ -22,6 +22,7 @@ struct ContentView: View {
     @State private var downloadManager = DownloadManager()
     @State private var selectedSection: LibrarySection?
     @State private var selectedCategoryID: String?
+    @State private var liveDeskCategoryID: String?
     @State private var browseRawFoldersInSection = false
     @State private var multiViewSeedChannels: [StreamItem] = []
     @State private var isConciergePlayback = false
@@ -61,8 +62,6 @@ struct ContentView: View {
     @State private var playerControlsVisible = true
     @State private var playerChannelDrawerVisible = false
     @State private var playerInfoVisible = false
-    @State private var playerSkipCardVisible = false
-    @State private var playerSkipCardDismissToken = 0
     @State private var playbackQueue: [StreamItem] = []
     @State private var selectedSeries: StreamItem?
     @State private var selectedMovie: StreamItem?
@@ -144,17 +143,6 @@ struct ContentView: View {
 
     private var activeSection: LibrarySection {
         selectedSection ?? .live
-    }
-
-    private var isOnHome: Bool {
-        credentials.isComplete
-            && !showingSettings
-            && !showingAppSettings
-            && selectedItem == nil
-            && selectedSeries == nil
-            && selectedMovie == nil
-            && selectedSection == nil
-            && !showingFavourites
     }
 
     private var showsSearch: Bool {
@@ -344,6 +332,7 @@ struct ContentView: View {
         case .home:
             selectedSection = nil
             selectedCategoryID = nil
+            liveDeskCategoryID = nil
             browseRawFoldersInSection = false
             showingMyStuff = false
             showingFavourites = false
@@ -358,6 +347,7 @@ struct ContentView: View {
             browseRawFoldersInSection = false
             selectedSection = .live
             selectedCategoryID = nil
+            liveDeskCategoryID = nil
         case .movies:
             showingSearchOverlay = false
             showingMyStuff = false
@@ -366,6 +356,7 @@ struct ContentView: View {
             browseRawFoldersInSection = false
             selectedSection = .movies
             selectedCategoryID = nil
+            liveDeskCategoryID = nil
         case .series:
             showingSearchOverlay = false
             showingMyStuff = false
@@ -374,10 +365,12 @@ struct ContentView: View {
             browseRawFoldersInSection = false
             selectedSection = .series
             selectedCategoryID = nil
+            liveDeskCategoryID = nil
         case .myStuff:
             showingSearchOverlay = false
             selectedSection = nil
             selectedCategoryID = nil
+            liveDeskCategoryID = nil
             browseRawFoldersInSection = false
             showingFavourites = false
             showingDownloads = false
@@ -594,9 +587,6 @@ struct ContentView: View {
                 playerInfoVisible = false
             } else if playerChannelDrawerVisible {
                 playerChannelDrawerVisible = false
-            } else if playerSkipCardVisible {
-                playerSkipCardDismissToken &+= 1
-                playerControlsVisible = true
             } else if playerControlsVisible {
                 playerControlsVisible = false
             } else {
@@ -627,6 +617,8 @@ struct ContentView: View {
         } else if showingSearchOverlay {
             showingSearchOverlay = false
             searchText = ""
+        } else if selectedSection == .live, liveDeskCategoryID != nil {
+            liveDeskCategoryID = nil
         } else if selectedSection != nil {
             selectedSection = nil
             browseRawFoldersInSection = false
@@ -1253,9 +1245,11 @@ struct ContentView: View {
                     case "favourites":
                         showingFavourites = true
                     case "lastChannel":
-                        if let lastLive = userStore.watchHistory.first(where: { $0.section == .live }) {
-                            let allLive = store.items[.live] ?? [lastLive.item]
-                            select(lastLive.item, in: .live, queue: allLive)
+                        let allLive = store.items[.live] ?? []
+                        let lastID = userStore.lastChannelRecall.currentChannelID ?? userStore.lastChannelRecall.recentChannelIDs.first
+                        if let lastID,
+                           let lastChannel = allLive.first(where: { $0.id == lastID || $0.streamID == lastID }) {
+                            select(lastChannel, in: .live, queue: allLive)
                         } else {
                             selectedSection = .live
                         }
@@ -1441,8 +1435,6 @@ struct ContentView: View {
                     controlsVisible: $playerControlsVisible,
                     channelDrawerVisible: $playerChannelDrawerVisible,
                     infoOverlayVisible: $playerInfoVisible,
-                    skipCardVisible: $playerSkipCardVisible,
-                    skipCardDismissToken: playerSkipCardDismissToken,
                     appSettings: appSettings,
                     drawerTitle: drawerTitle,
                     drawerIcon: drawerIcon,
@@ -1466,13 +1458,6 @@ struct ContentView: View {
                         )
                     } : nil,
                     nextEpisodeTitle: selectedPlaybackSection == .series ? neighbors.next?.episodeTitle() : nil,
-                    seriesSkipProfile: selectedPlaybackSection == .series ? userStore.skipProfile(forSeriesID: primaryItem.id) : nil,
-                    onLearnIntroEnd: selectedPlaybackSection == .series ? { introEnd in
-                        userStore.recordIntroEnd(introEnd, forSeriesID: primaryItem.id)
-                    } : nil,
-                    onLearnCreditsDuration: selectedPlaybackSection == .series ? { creditsDuration in
-                        userStore.recordCreditsDuration(creditsDuration, forSeriesID: primaryItem.id)
-                    } : nil,
                     loadEPG: selectedPlaybackSection == .live ? {
                         await store.fetchFullEPG(for: item, credentials: credentials)
                     } : nil,
@@ -1527,9 +1512,6 @@ struct ContentView: View {
                                 postWatchPrompt = (selectedPlaybackSection, primaryItem)
                             }
                         }
-                    },
-                    onSnapshot: { jpegData in
-                        userStore.updateLastPlayedSnapshot(jpegData, playbackURLProvider: resolvePlaybackURL)
                     },
                     onBack: { selectedItem = nil },
                     siblingVariants: store.stackedVariants(for: item, in: selectedPlaybackSection),
@@ -1743,7 +1725,6 @@ struct ContentView: View {
                 lastLibrarySyncDate: store.lastLibrarySyncDate,
                 hiddenCategoriesCount: userStore.hiddenCategoryKeys.count,
                 watchHistoryCount: userStore.watchHistory.count,
-                learnedSeriesCount: userStore.seriesSkipProfiles.count,
                 hasTasteProfile: userStore.tasteProfile.hasCompletedOnboarding || userStore.tasteProfile.hasAnyPreferences,
                 tasteSummary: userStore.tasteProfile.summaryText(language: activeLanguage),
                 dismissedRecsCount: userStore.tasteProfile.dismissedItemIDs.count,
@@ -1788,9 +1769,6 @@ struct ContentView: View {
                 onClearWatchHistory: {
                     userStore.clearHistory(playbackURLProvider: resolvePlaybackURL)
                 },
-                onResetLearnedTimings: {
-                    userStore.clearSeriesSkipProfiles()
-                },
                 activeProfileName: userStore.activeProfile.name,
                 profiles: userStore.profiles,
                 activeProfileID: userStore.activeProfile.id,
@@ -1816,6 +1794,8 @@ struct ContentView: View {
                         credentials: credentials,
                         appSettings: appSettings,
                         isLowDataActive: isLowDataActive,
+                        selectedFolderID: $liveDeskCategoryID,
+                        showHiddenCategories: $showHiddenCategories,
                         resolvePlaybackURL: { ch in resolvePlaybackURL(for: ch, section: .live) },
                         onPlayFullscreen: { ch, queue in select(ch, in: .live, queue: queue) },
                         onOpenMultiView: { seeds in
@@ -1824,7 +1804,7 @@ struct ContentView: View {
                         },
                         onOpenTVGuide: { showingTVGuide = true },
                         onOpenCustomLists: { showingCustomLists = true },
-                        onOpenFolders: { browseRawFoldersInSection = true },
+                        onUnlockHiddenCategories: { pinPromptMode = .unlockHiddenCategories },
                         onOpenSearch: { showingSearchOverlay = true },
                         onToggleFavourite: { ch in toggleFavourite(ch, in: .live) },
                         onSelectVODMovie: { vodMovie in
@@ -3371,68 +3351,6 @@ struct ContentView: View {
         }
     }
 
-    @ViewBuilder
-    private func historyEntryButton(_ entry: WatchHistoryEntry, posterHeight: CGFloat = 330) -> some View {
-        let favourited = userStore.isFavourite(entry.item, in: entry.section)
-        Button {
-            lastFocusedHomeTarget = .continueWatching(entry.id)
-            resumeHistoryEntry(entry)
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                StreamCard(
-                    item: entry.item,
-                    section: entry.section,
-                    isFavourite: favourited,
-                    progress: entry.progress ?? 0.06,
-                    posterHeight: posterHeight
-                )
-                    Text(entry.subtitle)
-                        .font(.system(size: 21, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-            .contextMenu {
-            if entry.resumeSeconds > 0 {
-                Button {
-                    resumeHistoryEntry(entry, startFromBeginning: true)
-                } label: {
-                    Label(t("Start from Beginning"), systemImage: "gobackward")
-                }
-            }
-            if entry.section == .series {
-                Button {
-                    activePlaybackSeries = entry.item
-                    selectedSeries = entry.item
-                } label: {
-                    Label(t("View All Episodes"), systemImage: "tv")
-                }
-            }
-            Button {
-                toggleFavourite(entry.item, in: entry.section)
-            } label: {
-                Label(
-                    favourited ? t("Remove from Favourites") : t("Add to Favourites"),
-                    systemImage: favourited ? "heart.slash" : "heart"
-                )
-            }
-            Button {
-                markAlreadyWatched(entry.item, in: entry.section)
-            } label: {
-                Label(t("Already Watched"), systemImage: "checkmark.circle")
-            }
-            Button(role: .destructive) {
-                userStore.hideFromContinueWatching(entry, playbackURLProvider: resolvePlaybackURL)
-            } label: {
-                Label(t("Remove from Continue Watching"), systemImage: "eye.slash")
-            }
-        }
-    }
-
     private var favouritesScreen: some View {
         let favouriteEntries = userStore.favourites
 
@@ -4054,55 +3972,6 @@ struct ContentView: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 20) {
-                        if activeSection == .live {
-                            // Dedicated Live Tools + Inline Custom Channel Lists strip above categories
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 18) {
-                                    Button {
-                                        showingTVGuide = true
-                                    } label: {
-                                        Label(t("TV Guide"), systemImage: "calendar.day.timeline.left")
-                                            .font(.system(size: 23, weight: .bold))
-                                    }
-                                    .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
-
-                                    Button {
-                                        showingMultiView = true
-                                    } label: {
-                                        Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
-                                            .font(.system(size: 23, weight: .semibold))
-                                    }
-                                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
-
-                                    Button {
-                                        showingCustomLists = true
-                                    } label: {
-                                        Label(t("Custom Channel Lists"), systemImage: "list.star")
-                                            .font(.system(size: 23, weight: .semibold))
-                                    }
-                                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 24, verticalPadding: 14))
-
-                                    ForEach(userStore.customChannelLists) { list in
-                                        let listChannels = CustomChannelListManager.resolveItems(for: list, allLiveItems: allItems)
-                                        Button {
-                                            if let first = listChannels.first {
-                                                select(first, in: .live, queue: listChannels)
-                                            } else {
-                                                showingCustomLists = true
-                                            }
-                                        } label: {
-                                            Label("\(list.name) (\(listChannels.count))", systemImage: "play.circle.fill")
-                                                .font(.system(size: 22, weight: .semibold))
-                                        }
-                                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 14))
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                            }
-                            .focusSection()
-                        }
-
                         LazyVGrid(
                             columns: Array(
                                 repeating: GridItem(.flexible(), spacing: 28),
@@ -4203,35 +4072,6 @@ struct ContentView: View {
                         description: Text(t("Choose another category or refresh the provider."))
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if activeSection == .live {
-                    let categoryName = (store.categories[.live] ?? [])
-                        .first(where: { $0.id == selectedCategoryID })?.name ?? "Live TV"
-                    let categoryFocusKey = "\(activeSection.id):\(selectedCategoryID ?? "")"
-                    LiveChannelBrowserView(
-                        channels: visibleItems,
-                        categoryName: categoryName,
-                        initialFocusedChannelID: lastFocusedItemByCategory[categoryFocusKey],
-                        livePreviewEnabled: appSettings.livePreviewEnabled && !isLowDataActive,
-                        livePreviewMuted: appSettings.livePreviewMuted,
-                        liveCachingMs: appSettings.liveCachingMs,
-                        onFocusChange: { channelID in
-                            lastFocusedItemByCategory[categoryFocusKey] = channelID
-                        },
-                        isFavourite: { userStore.isFavourite($0, in: .live) },
-                        onToggleFavourite: { toggleFavourite($0, in: .live) },
-                        onMarkAlreadyWatched: { markAlreadyWatched($0, in: .live) },
-                        onNotInterested: { dismissRecommendation($0, in: .live) },
-                        onSelect: { channel in
-                            lastFocusedItemByCategory[categoryFocusKey] = channel.id
-                            select(channel, in: .live, queue: visibleItems)
-                        },
-                        resolvePlaybackURL: { channel in
-                            resolvePlaybackURL(for: channel, section: .live)
-                        },
-                        loadEPG: { channel in
-                            await store.fetchFullEPG(for: channel, credentials: credentials)
-                        }
-                    )
                 } else {
                     let categoryFocusKey = "\(activeSection.id):\(selectedCategoryID ?? "")"
                     ScrollViewReader { proxy in
@@ -4696,75 +4536,6 @@ private struct CategoryMosaicCard: View {
     }
 }
 
-private struct LibrarySectionCard: View {
-    @Environment(\.appLanguage) private var lang
-    let section: LibrarySection
-    let isSelected: Bool
-    var subtitle: String = ""
-    var minHeight: CGFloat = 340
-    var maxHeight: CGFloat = 500
-
-    private var tileColors: [Color] {
-        switch section {
-        case .live:
-            [Color(red: 0.04, green: 0.30, blue: 0.34), Color(red: 0.02, green: 0.13, blue: 0.19)]
-        case .movies:
-            [Color(red: 0.25, green: 0.16, blue: 0.42), Color(red: 0.10, green: 0.08, blue: 0.22)]
-        case .series:
-            [Color(red: 0.40, green: 0.24, blue: 0.08), Color(red: 0.20, green: 0.10, blue: 0.08)]
-        }
-    }
-
-    private var tileAccent: Color {
-        switch section {
-        case .live: .cyan
-        case .movies: .purple
-        case .series: .orange
-        }
-    }
-
-    var body: some View {
-        let isCompact = minHeight < 200
-        ZStack(alignment: .bottomLeading) {
-            RoundedRectangle(cornerRadius: 22)
-                .fill(
-                    LinearGradient(
-                        colors: tileColors,
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            Image(systemName: section.icon)
-                .font(.system(size: isCompact ? 50 : 88, weight: .medium))
-                .foregroundStyle(tileAccent)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isCompact ? .topTrailing : .center)
-                .padding(isCompact ? 22 : 0)
-                .padding(.bottom, isCompact ? 0 : 64)
-            VStack(alignment: .leading, spacing: isCompact ? 6 : 10) {
-                Text(section.localizedName(in: lang).uppercased())
-                    .font(.system(size: isCompact ? 30 : 38, weight: .heavy, design: .rounded))
-                    .tracking(lang.isRTL ? 0 : 1.8)
-                    .foregroundStyle(.white)
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: isCompact ? 20 : 24, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.80))
-                        .lineLimit(2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(isCompact ? 22 : 28)
-        }
-        .frame(maxWidth: .infinity, minHeight: minHeight, maxHeight: maxHeight)
-        .overlay(
-            RoundedRectangle(cornerRadius: 22)
-                .stroke(tileAccent.opacity(isSelected ? 0.85 : 0.45), lineWidth: isSelected ? 3 : 1.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 22))
-        .accessibilityElement(children: .combine)
-    }
-}
-
 private struct StreamCard: View {
     @Environment(\.ozTheme) private var theme
     let item: StreamItem
@@ -4940,434 +4711,6 @@ private struct StreamCard: View {
         .frame(maxWidth: .infinity)
         .frame(height: size)
         .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-}
-
-private struct LivePreviewVideoView: UIViewRepresentable {
-    let player: VLCMediaPlayer
-
-    func makeUIView(context: Context) -> OzVLCAutoLayoutView {
-        let view = OzVLCAutoLayoutView()
-        view.onVideoSubviewAttachedOrResized = { [weak player, weak view] in
-            guard let player else { return }
-            OzVLCPlayerConfig.syncVideoOutputGeometry(player: player, aspectRatio: "default", drawableView: view)
-        }
-        player.drawable = view
-        return view
-    }
-
-    func updateUIView(_ uiView: OzVLCAutoLayoutView, context: Context) {
-        if player.drawable as? UIView !== uiView {
-            player.drawable = uiView
-        }
-    }
-}
-
-private struct LiveChannelBrowserView: View {
-    @Environment(\.appLanguage) private var lang
-    let channels: [StreamItem]
-    let categoryName: String
-    let initialFocusedChannelID: String?
-    let livePreviewEnabled: Bool
-    let livePreviewMuted: Bool
-    let liveCachingMs: Int
-    let onFocusChange: (String) -> Void
-    let isFavourite: (StreamItem) -> Bool
-    let onToggleFavourite: (StreamItem) -> Void
-    let onMarkAlreadyWatched: (StreamItem) -> Void
-    let onNotInterested: (StreamItem) -> Void
-    let onSelect: (StreamItem) -> Void
-    let resolvePlaybackURL: (StreamItem) -> URL?
-    let loadEPG: (StreamItem) async -> [EPGProgram]
-
-    @FocusState private var focusedChannelID: String?
-    @State private var previewPlayer = VLCMediaPlayer()
-    @State private var isPreviewPlaying = false
-    @State private var previewEPG: [EPGProgram] = []
-    @State private var isLoadingEPG = false
-
-    private let listColumns = Array(repeating: GridItem(.flexible(), spacing: 18), count: 2)
-
-    private static let epgTimeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
-        return formatter
-    }()
-
-    private var previewChannel: StreamItem? {
-        if let focusedChannelID, let match = channels.first(where: { $0.id == focusedChannelID }) {
-            return match
-        }
-        return channels.first
-    }
-
-    private var previewChannelIndex: Int {
-        guard let previewChannel, let idx = channels.firstIndex(where: { $0.id == previewChannel.id }) else {
-            return 1
-        }
-        return idx + 1
-    }
-
-    private var previewNowNext: EPGNowNext {
-        EPGNowNext.resolve(from: previewEPG, at: .now)
-    }
-
-    private func stopPreview() {
-        isPreviewPlaying = false
-        previewPlayer.stop()
-        previewPlayer.media = nil
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 30) {
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    LazyVGrid(columns: listColumns, spacing: 16) {
-                        ForEach(Array(channels.enumerated()), id: \.element.id) { index, channel in
-                            let favourited = isFavourite(channel)
-                            let isFocused = focusedChannelID == channel.id
-                            Button {
-                                stopPreview()
-                                onSelect(channel)
-                            } label: {
-                                HStack(spacing: 16) {
-                                    channelLogo(channel.artwork, width: 68, height: 46)
-
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(String(format: "%02d", index + 1))
-                                            .font(.system(size: 17, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(isFocused ? .cyan : .white.opacity(0.45))
-                                        Text(channel.name)
-                                            .font(.system(size: 24, weight: isFocused ? .bold : .semibold))
-                                            .foregroundStyle(isFocused ? .white : .white.opacity(0.90))
-                                            .lineLimit(1)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                                    if favourited {
-                                        Image(systemName: "heart.fill")
-                                            .font(.system(size: 18, weight: .bold))
-                                            .foregroundStyle(.pink)
-                                    }
-                                }
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 14)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .fill(
-                                            isFocused
-                                                ? Color(red: 0.16, green: 0.22, blue: 0.31)
-                                                : Color(red: 0.09, green: 0.12, blue: 0.18).opacity(0.92)
-                                        )
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .stroke(
-                                            isFocused ? Color.cyan.opacity(0.88) : Color.white.opacity(0.09),
-                                            lineWidth: isFocused ? 2.5 : 1
-                                        )
-                                )
-                                .shadow(
-                                    color: isFocused ? Color.cyan.opacity(0.20) : .clear,
-                                    radius: isFocused ? 14 : 0,
-                                    y: isFocused ? 4 : 0
-                                )
-                                .scaleEffect(isFocused ? 1.025 : 1.0)
-                                .animation(.easeOut(duration: 0.13), value: isFocused)
-                            }
-                            .buttonStyle(PlainRowButtonStyle())
-                            .focusEffectDisabled()
-                            .focused($focusedChannelID, equals: channel.id)
-                            .id(channel.id)
-                            .contextMenu {
-                                Button {
-                                    onToggleFavourite(channel)
-                                } label: {
-                                    Label(
-                                        L10n.t(favourited ? "Remove from Favourites" : "Add to Favourites", language: lang),
-                                        systemImage: favourited ? "heart.slash" : "heart"
-                                    )
-                                }
-                                Button {
-                                    onMarkAlreadyWatched(channel)
-                                } label: {
-                                    Label(L10n.t("Already Watched", language: lang), systemImage: "checkmark.circle")
-                                }
-                                Button(role: .destructive) {
-                                    onNotInterested(channel)
-                                } label: {
-                                    Label(L10n.t("Not Interested", language: lang), systemImage: "hand.thumbsdown")
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 10)
-                }
-                .onChange(of: focusedChannelID) { _, newValue in
-                    if let newValue {
-                        onFocusChange(newValue)
-                    }
-                }
-                .onAppear {
-                    let target = initialFocusedChannelID ?? channels.first?.id
-                    guard let target else { return }
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(target, anchor: .center)
-                        focusedChannelID = target
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if let channel = previewChannel {
-                livePreviewPanel(channel: channel, number: previewChannelIndex)
-                    .frame(width: 560)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .focusSection()
-        .task(id: previewChannel?.id) {
-            stopPreview()
-            previewEPG = []
-            guard let channel = previewChannel else { return }
-            isLoadingEPG = true
-            // Debounce rapid D-pad navigation so we don't open extra streams on single-connection IPTV accounts
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled else { return }
-
-            let epgTask = Task { await loadEPG(channel) }
-            defer { epgTask.cancel() }
-            if livePreviewEnabled, let url = resolvePlaybackURL(channel), let media = VLCMedia(url: url) {
-                media.addOption(":network-caching=\(liveCachingMs)")
-                media.addOption(":live-caching=\(liveCachingMs)")
-                if livePreviewMuted {
-                    // libVLC ignores audio.isMuted before aout initializes; :no-audio disables audio decoding/output cleanly
-                    media.addOption(":no-audio")
-                }
-                previewPlayer.media = media
-                previewPlayer.play()
-                previewPlayer.audio?.isMuted = livePreviewMuted
-                previewPlayer.audio?.volume = livePreviewMuted ? 0 : 100
-            }
-
-            previewEPG = await epgTask.value
-            isLoadingEPG = false
-
-            guard livePreviewEnabled else { return }
-            for _ in 0..<40 {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled else { return }
-                if previewPlayer.isPlaying {
-                    previewPlayer.audio?.isMuted = livePreviewMuted
-                    previewPlayer.audio?.volume = livePreviewMuted ? 0 : 100
-                    isPreviewPlaying = true
-                    return
-                }
-            }
-        }
-        .onDisappear {
-            stopPreview()
-        }
-    }
-
-    private struct PlainRowButtonStyle: ButtonStyle {
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label
-                .opacity(configuration.isPressed ? 0.78 : 1.0)
-                .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-        }
-    }
-
-    @ViewBuilder
-    private func channelLogo(_ url: URL?, width: CGFloat, height: CGFloat) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(0.07))
-            AsyncImage(url: url) { image in
-                image.resizable().scaledToFit()
-                    .padding(6)
-            } placeholder: {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: min(height * 0.45, 24), weight: .medium))
-                    .foregroundStyle(.cyan.opacity(0.75))
-            }
-        }
-        .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private func livePreviewPanel(channel: StreamItem, number: Int) -> some View {
-        let nowNext = previewNowNext
-        return VStack(alignment: .leading, spacing: 22) {
-            HStack(spacing: 12) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color(red: 0.18, green: 0.88, blue: 0.44))
-                        .frame(width: 10, height: 10)
-                    Text("CH \(String(format: "%02d", number))")
-                        .font(.system(size: 19, weight: .heavy, design: .monospaced))
-                        .foregroundStyle(.white)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(.white.opacity(0.09), in: Capsule())
-
-                Text(categoryName)
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.cyan)
-                    .lineLimit(1)
-
-                Spacer()
-
-                if isFavourite(channel) {
-                    Image(systemName: "heart.fill")
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.pink)
-                }
-            }
-
-            if livePreviewEnabled {
-                ZStack(alignment: .topLeading) {
-                    LivePreviewVideoView(player: previewPlayer)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 282)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(.white.opacity(0.14), lineWidth: 1)
-                        )
-
-                    if !isPreviewPlaying {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(Color.black.opacity(0.72))
-                            VStack(spacing: 14) {
-                                channelLogo(channel.artwork, width: 150, height: 92)
-                                HStack(spacing: 10) {
-                                    ProgressView().tint(.cyan)
-                                    Text(L10n.t("Tuning live preview…", language: lang))
-                                        .font(.system(size: 19, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.75))
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 282)
-                    } else {
-                        HStack(spacing: 7) {
-                            Circle()
-                                .fill(Color(red: 0.18, green: 0.88, blue: 0.44))
-                                .frame(width: 9, height: 9)
-                            Text(L10n.t(livePreviewMuted ? "LIVE PREVIEW · MUTED" : "LIVE PREVIEW", language: lang))
-                                .font(.system(size: 14, weight: .heavy, design: .rounded))
-                                .tracking(lang.isRTL ? 0 : 0.9)
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(.black.opacity(0.68), in: Capsule())
-                        .padding(12)
-                    }
-                }
-            } else {
-                HStack {
-                    Spacer()
-                    channelLogo(channel.artwork, width: 200, height: 120)
-                    Spacer()
-                }
-                .padding(.vertical, 8)
-            }
-
-            Text(channel.name)
-                .font(.system(size: 28, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-
-            Divider().overlay(.white.opacity(0.12))
-
-            VStack(alignment: .leading, spacing: 14) {
-                if isLoadingEPG {
-                    HStack(spacing: 12) {
-                        ProgressView().tint(.cyan)
-                        Text(L10n.t("Checking program guide…", language: lang))
-                            .font(.system(size: 21))
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                } else if let current = nowNext.current {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            Text(L10n.t("ON NOW", language: lang))
-                                .font(.system(size: 16, weight: .heavy, design: .rounded))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 3)
-                                .background(.cyan, in: Capsule())
-                            Text("\(Self.epgTimeFormatter.string(from: current.start)) – \(Self.epgTimeFormatter.string(from: current.end))")
-                                .font(.system(size: 19, weight: .medium, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.65))
-                        }
-                        Text(current.title)
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                        if !current.description.isEmpty {
-                            Text(current.description)
-                                .font(.system(size: 20))
-                                .foregroundStyle(.white.opacity(0.72))
-                                .lineLimit(3)
-                        }
-                        if let progress = current.progress(at: .now) {
-                            GeometryReader { bar in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(.white.opacity(0.16))
-                                    Capsule()
-                                        .fill(Color.cyan)
-                                        .frame(width: max(8, bar.size.width * progress))
-                                }
-                            }
-                            .frame(height: 6)
-                            .padding(.top, 4)
-                        }
-                    }
-
-                    if let next = nowNext.next {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.format("UP NEXT · {1}", Self.epgTimeFormatter.string(from: next.start), language: lang))
-                                .font(.system(size: 16, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.55))
-                            Text(next.title)
-                                .font(.system(size: 21, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.84))
-                                .lineLimit(1)
-                        }
-                        .padding(.top, 6)
-                    }
-                } else {
-                    Text(L10n.t("Live broadcast ready to play.", language: lang))
-                        .font(.system(size: 22))
-                        .foregroundStyle(.white.opacity(0.65))
-                }
-            }
-
-            Spacer(minLength: 0)
-
-            Text(L10n.t("Press Select to Watch · Hold Select for Favourite", language: lang))
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(.white.opacity(0.50))
-        }
-        .padding(30)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(Color(red: 0.08, green: 0.11, blue: 0.17).opacity(0.95))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .stroke(.white.opacity(0.11), lineWidth: 1.5)
-                )
-        )
-        .padding(.vertical, 10)
     }
 }
 
@@ -7608,7 +6951,6 @@ private struct SettingsView: View {
     let lastLibrarySyncDate: Date?
     let hiddenCategoriesCount: Int
     let watchHistoryCount: Int
-    let learnedSeriesCount: Int
     let hasTasteProfile: Bool
     let tasteSummary: String
     let dismissedRecsCount: Int
@@ -7623,7 +6965,6 @@ private struct SettingsView: View {
     let onRefreshLibrary: () async -> Void
     let onUnhideAllCategories: () -> Void
     let onClearWatchHistory: () -> Void
-    let onResetLearnedTimings: () -> Void
     var activeProfileName: String = "Main"
     var profiles: [UserProfile] = []
     var activeProfileID: String = UserProfile.defaultID
@@ -8586,7 +7927,6 @@ private struct PlayerView: View {
     }
 
     private let accentRed = Color(red: 1.0, green: 0.04, blue: 0.04)
-    private let liveGreen = Color(red: 0.18, green: 0.88, blue: 0.44)
 
     @State private var player = VLCMediaPlayer()
     @State private var playbackMessage: String?
@@ -8617,10 +7957,6 @@ private struct PlayerView: View {
     @State private var isApplyingResume = false
     @State private var epgPrograms: [EPGProgram] = []
     @State private var epgNow = Date.now
-    @State private var showingUpNextCard = false
-    @State private var upNextCountdown: Int?
-    @State private var upNextDismissed = false
-    @State private var upNextTask: Task<Void, Never>?
     @State private var detectedChapters: [MediaChapter] = []
     @State private var chapterCheckAttempts = 0
     @State private var mediaInfo: MediaInfoDetails?
@@ -8651,7 +7987,6 @@ private struct PlayerView: View {
     @State private var sleepRemainingSeconds: Int?
     @FocusState private var focusedControl: Control?
     @FocusState private var focusedDrawerChannelID: String?
-    @FocusState private var focusedUpNextPlayNow: Bool
     @FocusState private var focusedInfoClose: Bool
     @FocusState private var focusedRetryButton: Bool
 
@@ -8673,8 +8008,6 @@ private struct PlayerView: View {
     @Binding var controlsVisible: Bool
     @Binding var channelDrawerVisible: Bool
     @Binding var infoOverlayVisible: Bool
-    @Binding var skipCardVisible: Bool
-    let skipCardDismissToken: Int
     let appSettings: AppSettings
     let drawerTitle: String
     let drawerIcon: String
@@ -8683,16 +8016,12 @@ private struct PlayerView: View {
     let onSelectDrawerItem: ((StreamItem) -> Void)?
     let loadMediaInfo: (() async -> MediaInfoDetails)?
     let nextEpisodeTitle: String?
-    let seriesSkipProfile: SeriesSkipProfile?
-    let onLearnIntroEnd: ((Double) -> Void)?
-    let onLearnCreditsDuration: ((Double) -> Void)?
     let loadEPG: (() async -> [EPGProgram])?
     var buildCatchUpStartOverURL: ((EPGProgram) -> URL?)? = nil
     let onToggleFavourite: () -> Void
     let onPlaybackStarted: () -> Void
     let onRecallLastChannel: (() -> Void)?
     let onProgressUpdate: (Double, Double, Bool) -> Void
-    let onSnapshot: (Data) -> Void
     let onBack: () -> Void
     var siblingVariants: [StreamVariant] = []
     var resolveVariantURL: ((StreamItem) -> URL?)? = nil
@@ -8715,10 +8044,6 @@ private struct PlayerView: View {
         EPGNowNext.resolve(from: epgPrograms, at: epgNow)
     }
 
-    private var startedFromBeginning: Bool {
-        initialPositionSeconds < 15
-    }
-
     private var hasChapters: Bool {
         allowsSeeking && detectedChapters.count > 1
     }
@@ -8736,24 +8061,6 @@ private struct PlayerView: View {
     private var nextChapterTarget: MediaChapter? {
         guard hasChapters else { return nil }
         return ChapterNavigator.nextChapter(from: detectedChapters, at: currentSeconds)
-    }
-
-    private var activeSkipCardKind: String? {
-        guard !infoOverlayVisible, !channelDrawerVisible else { return nil }
-        if showingUpNextCard && nextEpisodeTitle != nil && onNext != nil { return "upnext" }
-        return nil
-    }
-
-    private var isAnySkipCardVisible: Bool {
-        activeSkipCardKind != nil
-    }
-
-    private var activeCreditsStartSeconds: Double? {
-        EpisodeSkipAdvisor.creditsStartSeconds(
-            chapters: detectedChapters,
-            durationSeconds: durationSeconds,
-            profile: seriesSkipProfile
-        )
     }
 
     private static let epgClockFormatter: DateFormatter = {
@@ -9269,31 +8576,6 @@ private struct PlayerView: View {
         return buildCatchUpStartOverURL?(cur)
     }
 
-    private func startUpNextCountdownIfNeeded() {
-        guard upNextCountdown == nil, onNext != nil else { return }
-        upNextCountdown = 10
-        upNextTask?.cancel()
-        upNextTask = Task {
-            for remaining in stride(from: 9, through: 0, by: -1) {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, !upNextDismissed else { return }
-                if remaining == 0 {
-                    upNextCountdown = nil
-                    onNext?()
-                    return
-                }
-                upNextCountdown = remaining
-            }
-        }
-    }
-
-    private func cancelUpNext() {
-        upNextTask?.cancel()
-        upNextTask = nil
-        upNextCountdown = nil
-        showingUpNextCard = false
-    }
-
     private func refreshChaptersIfNeeded() {
         guard allowsSeeking, detectedChapters.isEmpty, chapterCheckAttempts < 5 else { return }
         chapterCheckAttempts += 1
@@ -9317,18 +8599,6 @@ private struct PlayerView: View {
         seekCommitTask?.cancel()
         commitPendingSeek()
         revealControls()
-    }
-
-    private func triggerNextEpisode(learnCredits: Bool) {
-        if learnCredits,
-           let creditsDuration = EpisodeSkipAdvisor.learnedCreditsDuration(
-               positionSeconds: currentSeconds,
-               durationSeconds: durationSeconds
-           ) {
-            onLearnCreditsDuration?(creditsDuration)
-        }
-        cancelUpNext()
-        onNext?()
     }
 
     private func applyPendingResumeIfNeeded() async {
@@ -9429,19 +8699,6 @@ private struct PlayerView: View {
         if (forceReport || persistProgress) && (forceReport || player.isPlaying || isPaused),
            currentSeconds > 0 || durationSeconds > 0 {
             onProgressUpdate(currentSeconds, durationSeconds, forceReport)
-        }
-    }
-
-    private func captureSnapshotIfAvailable() async {
-        guard player.isPlaying, player.hasVideoOut else { return }
-        let path = (NSTemporaryDirectory() as NSString).appendingPathComponent("ozotv-frame-\(UUID().uuidString).png")
-        player.saveVideoSnapshot(at: path, withWidth: 480, andHeight: 270)
-        try? await Task.sleep(for: .milliseconds(700))
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        if let image = UIImage(contentsOfFile: path) ?? player.lastSnapshot,
-           let jpeg = image.jpegData(compressionQuality: 0.52),
-           jpeg.count < 28_000 {
-            onSnapshot(jpeg)
         }
     }
 
@@ -9558,12 +8815,6 @@ private struct PlayerView: View {
         scrubStreak = 0
         scrubStreakDirection = 0
         lastSeekCommitTime = .now
-        if let learnedIntro = EpisodeSkipAdvisor.learnedIntroEnd(
-            fromSeekTarget: target,
-            startedAt: initialPositionSeconds
-        ) {
-            onLearnIntroEnd?(learnedIntro)
-        }
         let shouldKeepPlaying = !isPaused
 
         if player.state == .stopped || player.state == .error {
@@ -9975,7 +9226,7 @@ private struct PlayerView: View {
         ZStack {
             VLCPlayerSurface(
                 player: player,
-                isIdleFocusable: !controlsVisible && !channelDrawerVisible && !infoOverlayVisible && !showingUpNextCard,
+                isIdleFocusable: !controlsVisible && !channelDrawerVisible && !infoOverlayVisible,
                 onWake: { revealControls(preferPlayPause: true) },
                 onPlayPause: { togglePlayPause() },
                 onQuickLeft: {
@@ -10005,7 +9256,7 @@ private struct PlayerView: View {
             )
             .ignoresSafeArea()
 
-            if controlsVisible && !infoOverlayVisible && !isAnySkipCardVisible {
+            if controlsVisible && !infoOverlayVisible {
                 ZStack {
                     // YouTube TV edge-to-edge top & bottom scrims (deepens when bottom shelf expands)
                     VStack(spacing: 0) {
@@ -10420,7 +9671,7 @@ private struct PlayerView: View {
                                             disabled: onNext == nil,
                                             accessibilityLabel: "Next"
                                         ) {
-                                            triggerNextEpisode(learnCredits: true)
+                                            onNext?()
                                         }
                                     }
                                 } else {
@@ -10678,8 +9929,6 @@ private struct PlayerView: View {
             sleepRemainingSeconds = appSettings.sleepTimerMinutes > 0 ? appSettings.sleepTimerMinutes * 60 : nil
             detectedChapters = []
             chapterCheckAttempts = 0
-            upNextDismissed = false
-            cancelUpNext()
             startPlayback(startSeconds: initialPositionSeconds)
             publishCompanionNowPlaying()
             if let loadEPG {
@@ -10708,33 +9957,6 @@ private struct PlayerView: View {
             isLoadingMediaInfo = true
             mediaInfo = await loadMediaInfo()
             isLoadingMediaInfo = false
-        }
-        .onChange(of: isAnySkipCardVisible, initial: true) { _, isVisible in
-            skipCardVisible = isVisible
-            if isVisible {
-                controlsVisible = false
-                focusedControl = nil
-                if showingUpNextCard {
-                    focusedUpNextPlayNow = true
-                }
-            }
-        }
-        .onChange(of: skipCardDismissToken) { _, _ in
-            if showingUpNextCard {
-                upNextDismissed = true
-                cancelUpNext()
-            }
-            skipCardVisible = false
-            revealControls(preferPlayPause: true)
-        }
-        .task(id: activeSkipCardKind) {
-            guard let kind = activeSkipCardKind, appSettings.skipCardDismissSeconds > 0 else { return }
-            try? await Task.sleep(for: .seconds(appSettings.skipCardDismissSeconds))
-            guard !Task.isCancelled, activeSkipCardKind == kind else { return }
-            if kind == "upnext", upNextCountdown == nil {
-                upNextDismissed = true
-                cancelUpNext()
-            }
         }
         // Include nextEpisodeTitle so async queue loads (e.g. Continue Watching) refresh captured nextEpisodeTitle/onNext closures
         .task(id: "\(streamIdentity)-telemetry-\(nextEpisodeTitle ?? "")") {
@@ -10824,8 +10046,6 @@ private struct PlayerView: View {
             hudHideTask?.cancel()
             channelDrawerVisible = false
             infoOverlayVisible = false
-            skipCardVisible = false
-            cancelUpNext()
             player.audio?.isMuted = false
             if !isApplyingResume {
                 samplePlaybackMetrics(forceReport: true)

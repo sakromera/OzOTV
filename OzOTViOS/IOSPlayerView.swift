@@ -223,8 +223,6 @@ struct IOSPlayerView: View {
 
     @State private var detectedChapters: [MediaChapter] = []
     @State private var chapterCheckAttempts = 0
-    @State private var dismissedUpNextKey: String?
-    @State private var upNextCountdown: Int?
     @State private var isShelfExpanded = false
     @State private var showTracksSheet = false
     @State private var showOptionsSheet = false
@@ -306,24 +304,6 @@ struct IOSPlayerView: View {
     private var nextChapterTarget: MediaChapter? {
         guard hasChapters else { return nil }
         return ChapterNavigator.nextChapter(from: detectedChapters, at: currentSeconds)
-    }
-    private var showUpNextCard: Bool {
-        guard session.section == .series, let _ = neighbors.next else { return false }
-        let profile = session.parentSeries.flatMap { userStore.skipProfile(forSeriesID: $0.id) }
-        let creditsStart = EpisodeSkipAdvisor.creditsStartSeconds(
-            chapters: detectedChapters,
-            durationSeconds: durationSeconds,
-            profile: profile
-        )
-        return UpNextTrigger.shouldPrompt(
-            positionSeconds: currentSeconds,
-            durationSeconds: durationSeconds,
-            isEnded: hasEndedCurrent,
-            isDismissed: dismissedUpNextKey == currentItem.id,
-            hasNext: true,
-            creditsStartSeconds: creditsStart,
-            leadTimeSeconds: Double(appSettings.endCreditsLeadSeconds)
-        )
     }
 
     var body: some View {
@@ -1351,46 +1331,6 @@ struct IOSPlayerView: View {
         .disabled(durationSeconds <= 0)
     }
 
-    private func upNextCard(_ nextEp: StreamItem) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(upNextCountdown.map { "\(t("Up Next")) · \($0)s" } ?? t("Up Next"))
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(theme.accent)
-                Text(nextEp.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-            }
-            Button {
-                if let series = session.parentSeries,
-                   let learned = EpisodeSkipAdvisor.learnedCreditsDuration(positionSeconds: currentSeconds, durationSeconds: durationSeconds) {
-                    userStore.recordCreditsDuration(learned, forSeriesID: series.id)
-                }
-                switchItem(nextEp)
-            } label: {
-                Text(t("Play Next"))
-                    .font(.caption.weight(.bold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(theme.accent, in: Capsule())
-                    .foregroundStyle(.black)
-            }
-            Button {
-                dismissedUpNextKey = currentItem.id
-                upNextCountdown = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(8)
-                    .background(.white.opacity(0.16), in: Circle())
-            }
-        }
-        .padding(12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
     // MARK: - Sheets
 
     private var tracksSheet: some View {
@@ -1812,8 +1752,6 @@ struct IOSPlayerView: View {
         appliedResumeSeek = false
         detectedChapters = []
         chapterCheckAttempts = 0
-        dismissedUpNextKey = nil
-        upNextCountdown = nil
         liveEdge = LiveEdgeTracker()
 
         let directURL = urlProvider(item)

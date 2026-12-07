@@ -749,38 +749,38 @@ nonisolated enum MediaInfoParser {
         return raw
     }
 
+    private static let rxLookupPrefix = try! NSRegularExpression(pattern: #"^\s*(?:[A-Z0-9]{2,4}\s*[\|\-–—:]\s*|\|[A-Z0-9\s-]{1,10}\|\s*)"#)
+    private static let rxLookupNoisePatterns: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"\bS\d{1,2}\s*E\d{1,3}\b.*$"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"[\(\[\{]\s*(?:19|20)\d{2}\s*[\)\]\}]"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"\b(?:4K|UHD|FHD|HD|1080p|720p|2160p|HDR10?|HEVC|x264|x265|WEB-DL|BluRay|WEBRip|MULTI|AR|EN|SUB|DUB|VIP|NF|AMZN|DSNP|ATVP)\b"#, options: [.caseInsensitive])
+    ]
+    private static let rxArabicBlock = try! NSRegularExpression(pattern: #"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+"#)
+    private static let rxTrailingSep = try! NSRegularExpression(pattern: #"[\|\-–—:]+\s*$"#)
+    private static let rxLeadingSep = try! NSRegularExpression(pattern: #"^\s*[\|\-–—:]+"#)
+    private static let rxMultiSpace = try! NSRegularExpression(pattern: #"\s+"#)
+
+    @inline(__always)
+    private static func replace(_ rx: NSRegularExpression, in text: String, with template: String) -> String {
+        rx.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+    }
+
     static func cleanTitleForLookup(_ rawTitle: String) -> String {
-        var cleaned = rawTitle
         // Country/provider prefix must stay case-sensitive so Title Case words like "Dune: Part Two" or "Thor: Ragnarok" aren't stripped.
-        cleaned = cleaned.replacingOccurrences(
-            of: #"^\s*(?:[A-Z0-9]{2,4}\s*[\|\-–—:]\s*|\|[A-Z0-9\s-]{1,10}\|\s*)"#,
-            with: " ",
-            options: .regularExpression
-        )
-        let patterns = [
-            #"\bS\d{1,2}\s*E\d{1,3}\b.*$"#,
-            #"[\(\[\{]\s*(?:19|20)\d{2}\s*[\)\]\}]"#,
-            #"\b(?:4K|UHD|FHD|HD|1080p|720p|2160p|HDR10?|HEVC|x264|x265|WEB-DL|BluRay|WEBRip|MULTI|AR|EN|SUB|DUB|VIP|NF|AMZN|DSNP|ATVP)\b"#
-        ]
-        for pattern in patterns {
-            cleaned = cleaned.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
+        var cleaned = replace(rxLookupPrefix, in: rawTitle, with: " ")
+        for rx in rxLookupNoisePatterns {
+            cleaned = replace(rx, in: cleaned, with: " ")
         }
         // If a bilingual IPTV title combines English + Arabic (e.g. "Dune: Part Two - كثيب الجزء الثاني"),
         // strip the Arabic segment so IMDb / Parents Guide lookup hits the exact English title.
         if containsLatinLetters(cleaned) && containsArabic(cleaned) {
-            cleaned = cleaned.replacingOccurrences(
-                of: #"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+"#,
-                with: " ",
-                options: .regularExpression
-            )
+            cleaned = replace(rxArabicBlock, in: cleaned, with: " ")
         }
-        cleaned = cleaned
-            .replacingOccurrences(of: ".", with: " ")
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: #"[\|\-–—:]+\s*$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"^\s*[\|\-–—:]+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.contains(".") { cleaned = cleaned.replacingOccurrences(of: ".", with: " ") }
+        if cleaned.contains("_") { cleaned = cleaned.replacingOccurrences(of: "_", with: " ") }
+        cleaned = replace(rxTrailingSep, in: cleaned, with: "")
+        cleaned = replace(rxLeadingSep, in: cleaned, with: "")
+        cleaned = replace(rxMultiSpace, in: cleaned, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? rawTitle.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
     }
 
@@ -1559,31 +1559,43 @@ nonisolated struct TopShelfEntry: Identifiable, Codable, Hashable, Sendable {
         return nativeVideoExtensions.contains(ext) ? playbackURL : nil
     }
 
+    private static let rxTag4K = try! NSRegularExpression(pattern: #"\b(?:4K|UHD|2160P)\b"#)
+    private static let rxTagHD = try! NSRegularExpression(pattern: #"\b(?:FHD|HD|1080P|720P)\b"#)
+    private static let rxTagDV = try! NSRegularExpression(pattern: #"\b(?:DOLBY\s*VISION|DOVI|DV)\b"#)
+    private static let rxTagHDR = try! NSRegularExpression(pattern: #"\b(?:HDR10\+?|HDR)\b"#)
+    private static let rxTagAtmos = try! NSRegularExpression(pattern: #"\bATMOS\b"#)
+    private static let rxReleaseYear = try! NSRegularExpression(pattern: #"(?:[\(\[\s]|^)((?:19|20)\d{2})(?:[\)\]\s]|$)"#)
+    private static let rxDisplayNoise: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"\b(?:DOLBY\s*VISION|DOVI|ATMOS|HDR(?:10\+?)?|2160P|1080P|720P)\b"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"^\s*[\|\-:]+\s*"#),
+        try! NSRegularExpression(pattern: #"\s*[\|\-:]+\s*$"#),
+        try! NSRegularExpression(pattern: #"\s+"#)
+    ]
+    private static let displayTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "|-:"))
+
     static func inferQualityTags(from title: String) -> [String] {
         var tags: [String] = []
         let upper = title.uppercased()
-        if upper.range(of: #"\b(?:4K|UHD|2160P)\b"#, options: .regularExpression) != nil {
+        let range = NSRange(upper.startIndex..., in: upper)
+        if rxTag4K.firstMatch(in: upper, range: range) != nil {
             tags.append("4K")
-        } else if upper.range(of: #"\b(?:FHD|HD|1080P|720P)\b"#, options: .regularExpression) != nil {
+        } else if rxTagHD.firstMatch(in: upper, range: range) != nil {
             tags.append("HD")
         }
-        if upper.range(of: #"\b(?:DOLBY\s*VISION|DOVI|DV)\b"#, options: .regularExpression) != nil {
+        if rxTagDV.firstMatch(in: upper, range: range) != nil {
             tags.append("DV")
-        } else if upper.range(of: #"\b(?:HDR10\+?|HDR)\b"#, options: .regularExpression) != nil {
+        } else if rxTagHDR.firstMatch(in: upper, range: range) != nil {
             tags.append("HDR")
         }
-        if upper.range(of: #"\bATMOS\b"#, options: .regularExpression) != nil {
+        if rxTagAtmos.firstMatch(in: upper, range: range) != nil {
             tags.append("ATMOS")
         }
         return tags
     }
 
     static func inferReleaseYear(from title: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: #"(?:[\(\[\s]|^)((?:19|20)\d{2})(?:[\)\]\s]|$)"#) else {
-            return nil
-        }
         let nsRange = NSRange(title.startIndex..<title.endIndex, in: title)
-        let matches = regex.matches(in: title, range: nsRange)
+        let matches = rxReleaseYear.matches(in: title, range: nsRange)
         for match in matches.reversed() {
             if let range = Range(match.range(at: 1), in: title),
                let year = Int(title[range]),
@@ -1596,17 +1608,10 @@ nonisolated struct TopShelfEntry: Identifiable, Codable, Hashable, Sendable {
 
     static func cleanDisplayTitle(_ rawTitle: String) -> String {
         var cleaned = MediaInfoParser.cleanTitleForLookup(rawTitle)
-        let extraNoise = [
-            #"\b(?:DOLBY\s*VISION|DOVI|ATMOS|HDR(?:10\+?)?|2160P|1080P|720P)\b"#,
-            #"^\s*[\|\-:]+\s*"#,
-            #"\s*[\|\-:]+\s*$"#
-        ]
-        for pattern in extraNoise {
-            cleaned = cleaned.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
+        for rx in rxDisplayNoise {
+            cleaned = rx.stringByReplacingMatches(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned), withTemplate: " ")
         }
-        cleaned = cleaned
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "|-:")))
+        cleaned = cleaned.trimmingCharacters(in: displayTrimSet)
         return cleaned.isEmpty ? rawTitle : cleaned
     }
 
@@ -3253,116 +3258,6 @@ nonisolated enum ChapterNavigator {
     }
 }
 
-nonisolated struct SeriesSkipProfile: Codable, Equatable, Sendable {
-    var introEndSeconds: Double?
-    var creditsDurationSeconds: Double?
-}
-
-nonisolated enum EpisodeSkipAdvisor {
-    struct IntroWindow: Equatable, Sendable {
-        let startSeconds: Double
-        let endSeconds: Double
-        let label: String
-    }
-
-    private static let introKeywords = ["intro", "opening", "title sequence", "theme"]
-    private static let recapKeywords = ["recap", "previously"]
-    private static let creditsKeywords = ["credit", "outro", "ending", "preview", "next episode"]
-
-    static func introWindow(
-        chapters: [MediaChapter],
-        profile: SeriesSkipProfile?,
-        isSeries: Bool = false,
-        defaultSeriesIntroSeconds: Double = 240
-    ) -> IntroWindow? {
-        for chapter in chapters where chapter.startSeconds < 420 && chapter.endSeconds > chapter.startSeconds + 5 {
-            let lower = chapter.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if recapKeywords.contains(where: { lower.contains($0) }) {
-                return IntroWindow(startSeconds: chapter.startSeconds, endSeconds: chapter.endSeconds, label: "Skip Recap")
-            }
-            if lower == "op" || introKeywords.contains(where: { lower.contains($0) }) {
-                return IntroWindow(startSeconds: chapter.startSeconds, endSeconds: chapter.endSeconds, label: "Skip Credits")
-            }
-        }
-        if let learnedEnd = profile?.introEndSeconds, learnedEnd >= 20 {
-            return IntroWindow(startSeconds: 0, endSeconds: learnedEnd, label: "Skip Credits")
-        }
-        if isSeries, defaultSeriesIntroSeconds >= 20 {
-            return IntroWindow(startSeconds: 0, endSeconds: defaultSeriesIntroSeconds, label: "Skip Credits")
-        }
-        return nil
-    }
-
-    static func creditsStartSeconds(
-        chapters: [MediaChapter],
-        durationSeconds: Double,
-        profile: SeriesSkipProfile?
-    ) -> Double? {
-        guard durationSeconds > 0 else { return nil }
-        let minCreditsStart = durationSeconds * 0.65
-        if let chapter = chapters.last(where: { chapter in
-            guard chapter.startSeconds >= minCreditsStart else { return false }
-            let lower = chapter.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return lower == "ed" || creditsKeywords.contains(where: { lower.contains($0) })
-        }) {
-            return chapter.startSeconds
-        }
-        if let learnedCredits = profile?.creditsDurationSeconds,
-           learnedCredits >= 15,
-           durationSeconds > learnedCredits + 60 {
-            return durationSeconds - learnedCredits
-        }
-        return nil
-    }
-
-    static func learnedIntroEnd(fromSeekTarget targetSeconds: Double, startedAt initialSeconds: Double) -> Double? {
-        guard initialSeconds < 15, targetSeconds >= 20, targetSeconds <= 360 else { return nil }
-        return targetSeconds
-    }
-
-    static func learnedCreditsDuration(positionSeconds: Double, durationSeconds: Double) -> Double? {
-        guard durationSeconds >= 180, positionSeconds > 0 else { return nil }
-        let remaining = durationSeconds - positionSeconds
-        guard remaining >= 15, remaining <= 300 else { return nil }
-        return remaining
-    }
-}
-
-nonisolated enum UpNextTrigger {
-    static let leadTimeSeconds: Double = 240
-    static let autoAdvanceLeadSeconds: Double = 15
-    static let minimumDurationSeconds: Double = 300
-
-    static func shouldPrompt(
-        positionSeconds: Double,
-        durationSeconds: Double,
-        isEnded: Bool,
-        isDismissed: Bool,
-        hasNext: Bool,
-        creditsStartSeconds: Double? = nil,
-        leadTimeSeconds: Double = UpNextTrigger.leadTimeSeconds
-    ) -> Bool {
-        guard hasNext, !isDismissed else { return false }
-        if isEnded { return true }
-        guard durationSeconds >= minimumDurationSeconds, positionSeconds > 0 else { return false }
-        if let creditsStartSeconds, positionSeconds >= creditsStartSeconds {
-            return true
-        }
-        guard leadTimeSeconds > 0 else { return false }
-        return (durationSeconds - positionSeconds) <= leadTimeSeconds
-    }
-
-    static func shouldAutoAdvance(
-        positionSeconds: Double,
-        durationSeconds: Double,
-        isEnded: Bool
-    ) -> Bool {
-        if isEnded { return true }
-        guard durationSeconds >= minimumDurationSeconds, positionSeconds > 0 else { return false }
-        return (durationSeconds - positionSeconds) <= autoAdvanceLeadSeconds
-    }
-}
-
 nonisolated enum HiddenCategories {
     static func key(section: LibrarySection, categoryID: String) -> String {
         "\(section.id):\(categoryID)"
@@ -3781,17 +3676,14 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
     var preferredSubtitleLanguage: String = "off"
     var subtitleSize: String = "medium"
     var livePreviewEnabled: Bool = true
-    var livePreviewMuted: Bool = false
+    var livePreviewMuted: Bool = true
     var liveCachingMs: Int = 1500
     var hudAutoHideSeconds: Int = 6
     var defaultPlaybackSpeed: Double = 1.0
     var hardwareDecoding: Bool = true
     var audioDelayMs: Int = 0
     var sleepTimerMinutes: Int = 0
-    var openingCreditsSeconds: Int = 240
-    var endCreditsLeadSeconds: Int = 240
     var autoPlayNextEpisode: Bool = true
-    var skipCardDismissSeconds: Int = 30
     var showMovieDetailsScreen: Bool = true
     var parentalPIN: String = ""
     var maxMovieRating: String = "all"
@@ -3839,8 +3731,8 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         case skipStepSeconds, defaultAspectRatio, preferredAudioLanguage
         case preferredSubtitleLanguage, subtitleSize, livePreviewEnabled, livePreviewMuted, liveCachingMs
         case hudAutoHideSeconds, defaultPlaybackSpeed, hardwareDecoding, audioDelayMs, sleepTimerMinutes
-        case openingCreditsSeconds, endCreditsLeadSeconds, autoPlayNextEpisode
-        case skipCardDismissSeconds, showMovieDetailsScreen, parentalPIN, maxMovieRating
+        case autoPlayNextEpisode
+        case showMovieDetailsScreen, parentalPIN, maxMovieRating
         case topShelfStyle, topShelfContent, libraryRefreshHours, lowDataMode, downloadOverCellular
         case subtitleColor, subtitleBackgroundOpacity, rememberTrackLanguages
         case deinterlaceMode, audioNormalization, audioBoostPercent, showStreamStats, showProfilePickerOnLaunch
@@ -3861,17 +3753,14 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         preferredSubtitleLanguage = (try? c.decode(String.self, forKey: .preferredSubtitleLanguage)) ?? "off"
         subtitleSize = (try? c.decode(String.self, forKey: .subtitleSize)) ?? "medium"
         livePreviewEnabled = (try? c.decode(Bool.self, forKey: .livePreviewEnabled)) ?? true
-        livePreviewMuted = (try? c.decode(Bool.self, forKey: .livePreviewMuted)) ?? false
+        livePreviewMuted = (try? c.decode(Bool.self, forKey: .livePreviewMuted)) ?? true
         liveCachingMs = (try? c.decode(Int.self, forKey: .liveCachingMs)) ?? 1500
         hudAutoHideSeconds = (try? c.decode(Int.self, forKey: .hudAutoHideSeconds)) ?? 6
         defaultPlaybackSpeed = (try? c.decode(Double.self, forKey: .defaultPlaybackSpeed)) ?? 1.0
         hardwareDecoding = (try? c.decode(Bool.self, forKey: .hardwareDecoding)) ?? true
         audioDelayMs = (try? c.decode(Int.self, forKey: .audioDelayMs)) ?? 0
         sleepTimerMinutes = (try? c.decode(Int.self, forKey: .sleepTimerMinutes)) ?? 0
-        openingCreditsSeconds = (try? c.decode(Int.self, forKey: .openingCreditsSeconds)) ?? 240
-        endCreditsLeadSeconds = (try? c.decode(Int.self, forKey: .endCreditsLeadSeconds)) ?? 240
         autoPlayNextEpisode = (try? c.decode(Bool.self, forKey: .autoPlayNextEpisode)) ?? true
-        skipCardDismissSeconds = (try? c.decode(Int.self, forKey: .skipCardDismissSeconds)) ?? 30
         showMovieDetailsScreen = (try? c.decode(Bool.self, forKey: .showMovieDetailsScreen)) ?? true
         parentalPIN = (try? c.decode(String.self, forKey: .parentalPIN)) ?? ""
         maxMovieRating = (try? c.decode(String.self, forKey: .maxMovieRating)) ?? "all"

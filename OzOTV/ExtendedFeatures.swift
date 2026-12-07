@@ -1818,30 +1818,66 @@ nonisolated enum CustomChannelListManager {
     }
 }
 
-// MARK: - Instant Channel Zapping & Last-Channel Recall
-
-nonisolated enum ChannelZapper {
-    static func nextChannel(after current: StreamItem, in channels: [StreamItem]) -> StreamItem? {
-        guard channels.count > 1,
-              let idx = channels.firstIndex(where: { $0.id == current.id }) else { return nil }
-        return channels[(idx + 1) % channels.count]
-    }
-
-    static func previousChannel(before current: StreamItem, in channels: [StreamItem]) -> StreamItem? {
-        guard channels.count > 1,
-              let idx = channels.firstIndex(where: { $0.id == current.id }) else { return nil }
-        return channels[(idx - 1 + channels.count) % channels.count]
-    }
-}
+// MARK: - Last-Channel Recall & Recent Live History
 
 nonisolated struct LastChannelRecall: Codable, Equatable, Sendable {
+    static let maxRecent = 30
+
     var currentChannelID: String?
     var previousChannelID: String?
+    var recentChannelIDs: [String] = []
+
+    init(
+        currentChannelID: String? = nil,
+        previousChannelID: String? = nil,
+        recentChannelIDs: [String] = []
+    ) {
+        self.currentChannelID = currentChannelID
+        self.previousChannelID = previousChannelID
+        self.recentChannelIDs = recentChannelIDs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case currentChannelID, previousChannelID, recentChannelIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        currentChannelID = try? c.decodeIfPresent(String.self, forKey: .currentChannelID)
+        previousChannelID = try? c.decodeIfPresent(String.self, forKey: .previousChannelID)
+        if let decoded = try? c.decodeIfPresent([String].self, forKey: .recentChannelIDs), !decoded.isEmpty {
+            recentChannelIDs = decoded
+        } else {
+            var migrated: [String] = []
+            for cid in [currentChannelID, previousChannelID].compactMap({ $0 }) where !cid.isEmpty && !migrated.contains(cid) {
+                migrated.append(cid)
+            }
+            recentChannelIDs = migrated
+        }
+    }
 
     mutating func recordTune(to channelID: String) {
-        guard currentChannelID != channelID else { return }
-        previousChannelID = currentChannelID
-        currentChannelID = channelID
+        let clean = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if currentChannelID != clean {
+            previousChannelID = currentChannelID
+            currentChannelID = clean
+        }
+        recentChannelIDs.removeAll { $0 == clean }
+        recentChannelIDs.insert(clean, at: 0)
+        if recentChannelIDs.count > Self.maxRecent {
+            recentChannelIDs.removeLast(recentChannelIDs.count - Self.maxRecent)
+        }
+    }
+
+    mutating func removeRecent(_ channelID: String) {
+        recentChannelIDs.removeAll { $0 == channelID }
+        if currentChannelID == channelID {
+            currentChannelID = recentChannelIDs.first
+        }
+        if previousChannelID == channelID {
+            previousChannelID = recentChannelIDs.dropFirst().first
+        }
     }
 }
 

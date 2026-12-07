@@ -159,8 +159,11 @@ enum DiscoveryCoverageTests {
 
     private static func testLiveDesk() {
         let categories = [
-            ProviderCategory(id: "sports", name: "Sports"), .init(id: "local", name: "Local"),
-            .init(id: "kids", name: "Kids"), .init(id: "hidden", name: "World News")
+            ProviderCategory(id: "sports", name: "Sports"),
+            .init(id: "local", name: "Local"),
+            .init(id: "kids", name: "Kids"),
+            .init(id: "hidden", name: "World News"),
+            .init(id: "adult", name: "XXX Adult")
         ]
         let last = StreamItem(id: "stadium", name: "Stadium Live", streamID: "42", categoryID: "sports")
         let favourite = StreamItem(id: "local", name: "City Live", categoryID: "local")
@@ -170,30 +173,58 @@ enum DiscoveryCoverageTests {
         let saved = [favourite, last, hiddenChannel].map { FavouriteEntry(section: .live, item: $0, addedAt: .distantPast) }
         let list = CustomChannelList(id: "weekend", name: "Weekend", channelIDs: ["missing", "kids", "hidden", "local", "stadium"])
         let hidden = Set([HiddenCategories.key(section: .live, categoryID: "hidden")])
+        let pinned = Set([HiddenCategories.key(section: .live, categoryID: "kids")])
         let pills = LiveBroadcastDeskEngine.buildPills(
             liveCategories: categories, favourites: saved, customLists: [list], hiddenCategoryKeys: hidden, kidsMode: false
         )
+        precondition(pills.map(\.kind) == [.recentlyPlayed, .favourites, .categories, .customList(id: list.id)],
+                     "Keep only Recently Played, Favourites, Categories, and user Custom Lists — no duplicate All Channels tab")
 
-        func resolve(_ kind: LiveDeskPill.Kind, kidsOnly: Bool = false) -> [String] {
+        func resolve(_ kind: LiveDeskPill.Kind, recent: [String] = ["42", "hidden", "kids"], favs: [FavouriteEntry] = saved, kidsOnly: Bool = false) -> [String] {
             LiveBroadcastDeskEngine.channels(
                 for: pills.first { $0.kind == kind }!, allLive: channels, liveCategories: categories,
-                favourites: saved, customLists: [list], lastChannelID: "42", hiddenCategoryKeys: hidden,
-                kidsMode: kidsOnly, tasteProfile: .default
+                favourites: favs, customLists: [list], recentChannelIDs: recent, lastChannelID: recent.first,
+                hiddenCategoryKeys: hidden, kidsMode: kidsOnly, tasteProfile: .default
             ).map(\.id)
         }
 
-        precondition(resolve(.forYou) == ["stadium", "local", "kids"],
-                     "Start with the last tuned stream, then favourites and list channels without duplicates or hidden entries")
-        precondition(resolve(.favourites) == ["local", "stadium"] && resolve(.news).isEmpty,
-                     "Hidden channels must not appear through favourites or On Now browsing")
+        precondition(resolve(.recentlyPlayed) == ["stadium", "kids"],
+                     "Recently Played must preserve MRU order by id/streamID while excluding hidden channels")
+        precondition(resolve(.recentlyPlayed, recent: []).isEmpty,
+                     "Empty Recently Played must stay empty when no channels have been watched yet")
+        precondition(resolve(.favourites) == ["local", "stadium"],
+                     "Favourites tab must show only non-hidden favourited Live channels")
+        precondition(resolve(.favourites, favs: []).isEmpty,
+                     "Empty Favourites tab must stay empty rather than stuffing irrelevant channels")
         precondition(resolve(.customList(id: list.id)) == ["kids", "local", "stadium"],
                      "Custom lists must preserve their order, skipping missing and hidden channels")
-        precondition(resolve(.allChannels, kidsOnly: true) == ["kids"],
-                     "The All Channels filter must still respect the Kids profile")
-        precondition(LiveBroadcastDeskEngine.previewChannel(in: [last, kids], preferredID: kids.id) == kids)
-        precondition(LiveBroadcastDeskEngine.previewChannel(in: [last], preferredID: hiddenChannel.id) == last
-                     && LiveBroadcastDeskEngine.previewChannel(in: [], preferredID: hiddenChannel.id) == nil,
-                     "Never tune a stale or hidden preview when entering a channel filter")
+        precondition(resolve(.categories).isEmpty,
+                     "Multi-folder catalogs render the inline folder grid on Categories until a folder is picked")
+        precondition(resolve(.categories, kidsOnly: true) == ["kids"],
+                     "When Kids mode or a flat playlist leaves <= 1 visible category, Categories shows its allowed channels directly")
+
+        let visCats = LiveBroadcastDeskEngine.visibleCategories(
+            from: categories, allLive: channels, pinnedCategoryKeys: pinned, hiddenCategoryKeys: hidden, kidsMode: false
+        )
+        precondition(visCats.map(\.id) == ["kids", "sports", "local"],
+                     "Inline Categories must pin favourited folders first and exclude hidden/adult folders")
+        let kidsCats = LiveBroadcastDeskEngine.visibleCategories(
+            from: categories, allLive: channels, pinnedCategoryKeys: [], hiddenCategoryKeys: hidden, kidsMode: true
+        )
+        precondition(kidsCats.map(\.id) == ["kids"], "Inline Categories must restrict to Kids folders in Kids mode")
+        precondition(LiveBroadcastDeskEngine.channelsInCategory(
+            "sports", allLive: channels, liveCategories: categories, hiddenCategoryKeys: hidden, kidsMode: false
+        ).map(\.id) == ["stadium"])
+
+        // Top autoplay stageChannel must stay pinned across Categories / empty Favourites without playing hidden channels
+        precondition(LiveBroadcastDeskEngine.stageChannel(
+            preferredID: favourite.id, allLive: channels, liveCategories: categories,
+            favourites: [], lastChannelID: "42", hiddenCategoryKeys: hidden, kidsMode: false
+        ) == favourite, "Keep currently selected channel playing when switching to Categories or empty Favourites")
+        precondition(LiveBroadcastDeskEngine.stageChannel(
+            preferredID: hiddenChannel.id, allLive: channels, liveCategories: categories,
+            favourites: saved, lastChannelID: "42", hiddenCategoryKeys: hidden, kidsMode: false
+        ) == last, "Fall back to lastChannelID when preferred channel is hidden")
     }
 
     private static func testInSightAndSearch() {

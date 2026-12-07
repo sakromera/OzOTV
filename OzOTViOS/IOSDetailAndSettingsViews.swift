@@ -1223,7 +1223,6 @@ struct IOSSettingsView: View {
     let lastLibrarySyncDate: Date?
     let hiddenCategoriesCount: Int
     let watchHistoryCount: Int
-    let learnedSeriesCount: Int
     let hasTasteProfile: Bool
     let tasteSummary: String
     let dismissedRecsCount: Int
@@ -1237,7 +1236,6 @@ struct IOSSettingsView: View {
     let onRefreshLibrary: () async -> Void
     let onUnhideAllCategories: () -> Void
     let onClearWatchHistory: () -> Void
-    let onResetLearnedTimings: () -> Void
     var activeProfileName: String = "Main"
 
     @State private var showAdvanced = false

@@ -109,11 +109,6 @@ enum PlaybackCoverageTests {
     }
 
     private static func testChannelAndTrackNavigation() {
-        let first = StreamItem(id: "first", name: "First")
-        let last = StreamItem(id: "last", name: "Last")
-        precondition(ChannelZapper.nextChannel(after: last, in: [first, last]) == first)
-        precondition(ChannelZapper.previousChannel(before: first, in: [first, last]) == last)
-        precondition(ChannelZapper.nextChannel(after: first, in: [last]) == nil)
         precondition(MultiViewLayout.forChannelCount(1).slotCount == 2 && MultiViewLayout.forChannelCount(3).slotCount == 3)
         precondition(MultiViewLayout.forChannelCount(5).slotCount == 4, "A seeded Multi-View launch must stay within four decoders")
 

@@ -18,12 +18,6 @@ nonisolated struct StackedStreamGroup: Identifiable, Hashable, Sendable {
 
     var id: String { primary.id }
     var hasMultipleSources: Bool { variants.count > 1 }
-
-    /// Returns the next healthy sibling feed when the active stream stalls or fails.
-    func nextFailoverVariant(after currentItemID: String, failedIDs: Set<String>) -> StreamVariant? {
-        let excluded = failedIDs.union([currentItemID])
-        return variants.first { !excluded.contains($0.item.id) }
-    }
 }
 
 nonisolated enum TitleDeduplicator {
@@ -1214,17 +1208,10 @@ nonisolated enum OzStorefrontEngine {
 
 nonisolated struct LiveDeskPill: Identifiable, Hashable, Sendable {
     enum Kind: Hashable, Sendable {
-        case forYou
-        case liveSportsNow
-        case moviesOnTVNow
+        case recentlyPlayed
         case favourites
-        case sports
-        case news
-        case arabic
-        case kids
+        case categories
         case customList(id: String)
-        case allChannels
-        case allFolders
     }
 
     let id: String
@@ -1235,9 +1222,53 @@ nonisolated struct LiveDeskPill: Identifiable, Hashable, Sendable {
 
 nonisolated enum LiveBroadcastDeskEngine {
     private static let adultTokens = ["xxx", "adult", "18+", "+18", "porn", "erotic", "nsfw"]
+    private static let kidsKeywords = ["kids", "cartoon", "disney", "nick", "baby", "spacetoon", "mbc3", "أطفال", "كرتون"]
 
-    static func previewChannel(in channels: [StreamItem], preferredID: String?) -> StreamItem? {
-        preferredID.flatMap { id in channels.first { $0.id == id } } ?? channels.first
+    private static func isChannelAllowed(
+        _ item: StreamItem,
+        catMap: [String: String],
+        hiddenCategoryKeys: Set<String>,
+        includeHidden: Bool = false,
+        kidsMode: Bool
+    ) -> Bool {
+        if LiveChannelCleaner.isSeparatorOrPlaceholder(item.name) { return false }
+        if !includeHidden, let cid = item.categoryID, HiddenCategories.contains(hiddenCategoryKeys, section: .live, categoryID: cid) {
+            return false
+        }
+        let hay = "\(item.categoryID.flatMap { catMap[$0] } ?? "") \(item.name.lowercased())"
+        if adultTokens.contains(where: { hay.contains($0) }) { return false }
+        if kidsMode && !kidsKeywords.contains(where: { hay.contains($0) }) { return false }
+        return true
+    }
+
+    /// Resolves the top autoplay channel across tab & inline-category switches so browsing Categories never interrupts playback.
+    static func stageChannel(
+        preferredID: String?,
+        allLive: [StreamItem],
+        liveCategories: [ProviderCategory],
+        favourites: [FavouriteEntry],
+        lastChannelID: String?,
+        hiddenCategoryKeys: Set<String>,
+        includeHidden: Bool = false,
+        kidsMode: Bool
+    ) -> StreamItem? {
+        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
+        func allowed(_ item: StreamItem) -> Bool {
+            isChannelAllowed(item, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: includeHidden, kidsMode: kidsMode)
+        }
+
+        if let preferredID,
+           let current = allLive.first(where: { ($0.id == preferredID || $0.streamID == preferredID) && allowed($0) }) {
+            return current
+        }
+        if let lastID = lastChannelID,
+           let last = allLive.first(where: { ($0.id == lastID || $0.streamID == lastID) && allowed($0) }) {
+            return last
+        }
+        if let firstFav = favourites.first(where: { $0.section == .live && allowed($0.item) })?.item {
+            return firstFav
+        }
+        return allLive.first(where: allowed)
     }
 
     static func buildPills(
@@ -1245,40 +1276,73 @@ nonisolated enum LiveBroadcastDeskEngine {
         favourites: [FavouriteEntry],
         customLists: [CustomChannelList],
         hiddenCategoryKeys: Set<String>,
-        kidsMode: Bool,
-        hasLiveSportsNow: Bool = false,
-        hasMoviesOnTVNow: Bool = false
+        kidsMode: Bool
     ) -> [LiveDeskPill] {
+        _ = liveCategories
+        _ = favourites
+        _ = hiddenCategoryKeys
+        _ = kidsMode
         var pills: [LiveDeskPill] = [
-            LiveDeskPill(id: "for-you", title: "For You", icon: "sparkles.tv.fill", kind: .forYou)
+            LiveDeskPill(id: "recent", title: "Recently Played", icon: "clock.arrow.circlepath", kind: .recentlyPlayed),
+            LiveDeskPill(id: "favs", title: "Favourites", icon: "heart.fill", kind: .favourites),
+            LiveDeskPill(id: "categories", title: "Categories", icon: "square.grid.2x2.fill", kind: .categories)
         ]
-        if !kidsMode && hasLiveSportsNow {
-            pills.append(LiveDeskPill(id: "live-sports-now", title: "Live Sports Now", icon: "dot.radiowaves.left.and.right", kind: .liveSportsNow))
-        }
-        if hasMoviesOnTVNow {
-            pills.append(LiveDeskPill(id: "movies-on-tv", title: "Movies On TV", icon: "film.stack.fill", kind: .moviesOnTVNow))
-        }
-        if favourites.contains(where: { $0.section == .live }) {
-            pills.append(LiveDeskPill(id: "favs", title: "Favourites", icon: "heart.fill", kind: .favourites))
-        }
-        if kidsMode {
-            pills.append(LiveDeskPill(id: "kids", title: "Kids TV", icon: "figure.and.child.holdinghands", kind: .kids))
-        } else {
-            pills.append(LiveDeskPill(id: "sports", title: "Sports", icon: "sportscourt.fill", kind: .sports))
-            pills.append(LiveDeskPill(id: "news", title: "News", icon: "newspaper.fill", kind: .news))
-            let catHay = liveCategories.map { $0.name.lowercased() }.joined(separator: " ")
-            if ["arabic", "arab", "mbc", "osn", "عرب"].contains(where: { catHay.contains($0) }) {
-                pills.append(LiveDeskPill(id: "arabic", title: "Arabic", icon: "moon.stars.fill", kind: .arabic))
-            }
-            pills.append(LiveDeskPill(id: "kids", title: "Kids", icon: "figure.and.child.holdinghands", kind: .kids))
-        }
-        for list in customLists.prefix(3) {
+        for list in customLists.prefix(4) {
             pills.append(LiveDeskPill(id: "list-\(list.id)", title: list.name, icon: "list.star", kind: .customList(id: list.id)))
         }
-        pills.append(LiveDeskPill(id: "all-live", title: "All Channels", icon: "tv", kind: .allChannels))
-        let visibleCount = HiddenCategories.visibleCategories(from: liveCategories, in: .live, hiddenKeys: hiddenCategoryKeys).count
-        pills.append(LiveDeskPill(id: "folders", title: "All Folders (\(visibleCount))", icon: "folder.fill", kind: .allFolders))
         return pills
+    }
+
+    static func visibleCategories(
+        from liveCategories: [ProviderCategory],
+        allLive: [StreamItem],
+        pinnedCategoryKeys: Set<String> = [],
+        hiddenCategoryKeys: Set<String>,
+        includeHidden: Bool = false,
+        kidsMode: Bool
+    ) -> [ProviderCategory] {
+        let base = HiddenCategories.visibleCategories(
+            from: liveCategories,
+            in: .live,
+            hiddenKeys: hiddenCategoryKeys,
+            includeHidden: includeHidden
+        )
+        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
+        var kidsAllowedCatIDs: Set<String> = []
+        if kidsMode {
+            for ch in allLive where isChannelAllowed(ch, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: includeHidden, kidsMode: true) {
+                if let cid = ch.categoryID { kidsAllowedCatIDs.insert(cid) }
+            }
+        }
+        let filtered = base.filter { cat in
+            let lower = cat.name.lowercased()
+            if adultTokens.contains(where: { lower.contains($0) }) { return false }
+            if kidsMode {
+                return kidsKeywords.contains(where: { lower.contains($0) }) || kidsAllowedCatIDs.contains(cat.id)
+            }
+            return true
+        }
+        return filtered.sorted { lhs, rhs in
+            let lp = pinnedCategoryKeys.contains(HiddenCategories.key(section: .live, categoryID: lhs.id))
+            let rp = pinnedCategoryKeys.contains(HiddenCategories.key(section: .live, categoryID: rhs.id))
+            if lp != rp { return lp }
+            return false
+        }
+    }
+
+    static func channelsInCategory(
+        _ categoryID: String,
+        allLive: [StreamItem],
+        liveCategories: [ProviderCategory],
+        hiddenCategoryKeys: Set<String>,
+        includeHidden: Bool = false,
+        kidsMode: Bool
+    ) -> [StreamItem] {
+        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
+        return allLive.filter { ch in
+            ch.categoryID == categoryID
+                && isChannelAllowed(ch, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: includeHidden, kidsMode: kidsMode)
+        }
     }
 
     static func channels(
@@ -1287,84 +1351,61 @@ nonisolated enum LiveBroadcastDeskEngine {
         liveCategories: [ProviderCategory],
         favourites: [FavouriteEntry],
         customLists: [CustomChannelList],
+        recentChannelIDs: [String] = [],
         lastChannelID: String?,
         hiddenCategoryKeys: Set<String>,
         kidsMode: Bool,
         tasteProfile: TasteProfile,
-        limit: Int = 120
+        limit: Int = 240
     ) -> [StreamItem] {
+        _ = tasteProfile
         let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
-        let kidsKeywords = ["kids", "cartoon", "disney", "nick", "baby", "spacetoon", "mbc3", "أطفال", "كرتون"]
-
         func allowed(_ item: StreamItem) -> Bool {
-            if LiveChannelCleaner.isSeparatorOrPlaceholder(item.name) { return false }
-            if let cid = item.categoryID, HiddenCategories.contains(hiddenCategoryKeys, section: .live, categoryID: cid) {
-                return false
-            }
-            let hay = "\(item.categoryID.flatMap { catMap[$0] } ?? "") \(item.name.lowercased())"
-            if adultTokens.contains(where: { hay.contains($0) }) { return false }
-            if kidsMode && !kidsKeywords.contains(where: { hay.contains($0) }) { return false }
-            return true
+            isChannelAllowed(item, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: false, kidsMode: kidsMode)
         }
 
         switch pill.kind {
-        case .allFolders:
-            return []
-        case .liveSportsNow, .moviesOnTVNow:
-            return []
+        case .categories:
+            // Flat M3U / single-folder fallback: skip an extra folder click when <= 1 visible category exists
+            let visCats = visibleCategories(
+                from: liveCategories,
+                allLive: allLive,
+                hiddenCategoryKeys: hiddenCategoryKeys,
+                kidsMode: kidsMode
+            )
+            guard visCats.count <= 1 else { return [] }
+            if let singleCat = visCats.first {
+                return channelsInCategory(
+                    singleCat.id,
+                    allLive: allLive,
+                    liveCategories: liveCategories,
+                    hiddenCategoryKeys: hiddenCategoryKeys,
+                    kidsMode: kidsMode
+                )
+            }
+            return Array(allLive.lazy.filter(allowed).prefix(limit))
+        case .recentlyPlayed:
+            let ids = recentChannelIDs.isEmpty ? [lastChannelID].compactMap { $0 } : recentChannelIDs
+            guard !ids.isEmpty else { return [] }
+            var byKey: [String: StreamItem] = [:]
+            byKey.reserveCapacity(allLive.count * 2)
+            for ch in allLive {
+                if byKey[ch.id] == nil { byKey[ch.id] = ch }
+                if let sid = ch.streamID, !sid.isEmpty, byKey[sid] == nil { byKey[sid] = ch }
+            }
+            var seen: Set<String> = []
+            var resolved: [StreamItem] = []
+            for rid in ids {
+                if let ch = byKey[rid], allowed(ch), seen.insert(ch.id).inserted {
+                    resolved.append(ch)
+                }
+            }
+            return resolved
         case .favourites:
             return favourites.filter { $0.section == .live && allowed($0.item) }.map(\.item)
         case .customList(let id):
             guard let list = customLists.first(where: { $0.id == id }) else { return [] }
             return CustomChannelListManager.resolveItems(for: list, allLiveItems: allLive).filter(allowed)
-        case .sports, .news, .arabic, .kids:
-            let keywords: [String] = switch pill.kind {
-            case .sports: ["sport", "bein", "espn", "sky sports", "dazn", "tnt", "ssc", "nba", "nfl", "ufc", "f1", "football", "رياض"]
-            case .news: ["news", "cnn", "bbc", "al jazeera", "sky news", "cnbc", "bloomberg", "france 24", "أخبار", "الجزيرة", "العربية"]
-            case .arabic: ["arabic", "arab", "mbc", "osn", "rotana", "dubai", "abu dhabi", "عرب", "مصر", "خليج"]
-            default: kidsKeywords
-            }
-            return Array(allLive.lazy.filter { ch in
-                guard allowed(ch) else { return false }
-                let hay = "\(ch.categoryID.flatMap { catMap[$0] } ?? "") \(ch.name.lowercased())"
-                return keywords.contains(where: { hay.contains($0) })
-            }.prefix(limit))
-        case .allChannels:
-            return Array(allLive.lazy.filter(allowed).prefix(limit * 2))
-        case .forYou:
-            var ordered: [StreamItem] = []
-            var seen: Set<String> = []
-            if let lastID = lastChannelID, let last = allLive.first(where: { ($0.id == lastID || $0.streamID == lastID) && allowed($0) }) {
-                if seen.insert(last.id).inserted { ordered.append(last) }
-            }
-            for fav in favourites where fav.section == .live && allowed(fav.item) {
-                if seen.insert(fav.item.id).inserted { ordered.append(fav.item) }
-            }
-            for list in customLists {
-                for ch in CustomChannelListManager.resolveItems(for: list, allLiveItems: allLive) where allowed(ch) {
-                    if seen.insert(ch.id).inserted { ordered.append(ch) }
-                }
-            }
-            let prefLangs = tasteProfile.contentLanguages
-            let priorityTokens = ["sport", "bein", "espn", "news", "bbc", "cnn", "mbc", "osn", "sky", "hbo", "4k", "fhd"]
-            for ch in allLive where allowed(ch) {
-                let hay = "\(ch.categoryID.flatMap { catMap[$0] } ?? "") \(ch.name.lowercased())"
-                let langHit = !prefLangs.isEmpty && RecommendationEngine.matchesAnyLanguage(hay, languages: prefLangs)
-                let tokenHit = priorityTokens.contains(where: { hay.contains($0) })
-                if (langHit || tokenHit || kidsMode), seen.insert(ch.id).inserted {
-                    ordered.append(ch)
-                    if ordered.count >= limit { break }
-                }
-            }
-            if ordered.count < 24 {
-                for ch in allLive where allowed(ch) {
-                    if seen.insert(ch.id).inserted {
-                        ordered.append(ch)
-                        if ordered.count >= limit { break }
-                    }
-                }
-            }
-            return Array(ordered.prefix(limit))
         }
     }
 }

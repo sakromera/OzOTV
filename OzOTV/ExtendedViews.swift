@@ -1241,14 +1241,10 @@ struct TVGuideView: View {
         } label: {
             HStack(spacing: 10) {
                 if let logo = channel.artwork {
-                    AsyncImage(url: logo) { phase in
-                        if case .success(let img) = phase {
-                            img.resizable().scaledToFit()
-                        } else {
-                            Image(systemName: "tv")
-                                .font(detailFont)
-                                .foregroundStyle(.secondary)
-                        }
+                    OzResilientImage(urls: [logo], contentMode: .fit) {
+                        Image(systemName: "tv")
+                            .font(detailFont)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(width: logoSize, height: logoSize)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))

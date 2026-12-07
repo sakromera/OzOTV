@@ -1686,6 +1686,36 @@ private struct DeskLiveVideoSurface: UIViewRepresentable {
 }
 
 struct TVLiveBroadcastDeskView: View {
+    private enum PreviewAudioLevel: Int {
+        case muted = 0
+        case low = 25
+        case full = 100
+
+        func next() -> PreviewAudioLevel {
+            switch self {
+            case .muted: return .low
+            case .low: return .full
+            case .full: return .muted
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .muted: return "speaker.slash.fill"
+            case .low: return "speaker.wave.1.fill"
+            case .full: return "speaker.wave.2.fill"
+            }
+        }
+
+        var badgeText: String {
+            switch self {
+            case .muted: return "LIVE · MUTED"
+            case .low: return "LIVE · LOW VOL"
+            case .full: return "LIVE · AUDIO ON"
+            }
+        }
+    }
+
     @Environment(\.appLanguage) private var lang
     @Environment(\.ozTheme) private var theme
 
@@ -1694,27 +1724,42 @@ struct TVLiveBroadcastDeskView: View {
     let credentials: ProviderCredentials
     let appSettings: AppSettings
     let isLowDataActive: Bool
+    @Binding var selectedFolderID: String?
+    @Binding var showHiddenCategories: Bool
     let resolvePlaybackURL: (StreamItem) -> URL?
     let onPlayFullscreen: (StreamItem, [StreamItem]) -> Void
     let onOpenMultiView: ([StreamItem]) -> Void
     let onOpenTVGuide: () -> Void
     let onOpenCustomLists: () -> Void
-    let onOpenFolders: () -> Void
+    let onUnlockHiddenCategories: () -> Void
     let onOpenSearch: () -> Void
     let onToggleFavourite: (StreamItem) -> Void
     var onSelectVODMovie: ((StreamItem) -> Void)? = nil
 
-    @State private var selectedPillID: String = "for-you"
+    @State private var selectedPillID: String = "recent"
     @State private var previewPlayer = VLCMediaPlayer()
     @State private var activeChannelID: String?
     @State private var isPreviewPlaying = false
-    @State private var isPreviewMuted: Bool = true
+    @State private var previewAudioLevel: PreviewAudioLevel = .muted
+    @State private var previewStartedWithNoAudio = true
+    @State private var previewReloadToken = 0
+    @State private var lastLoadedStageID: String?
+    @State private var lastFocusedFolderID: String?
     @State private var activeEPG: [EPGProgram] = []
     @State private var rowEPGCache: [String: EPGNowNext] = [:]
     @State private var overridingChannel: StreamItem?
     @FocusState private var focusedChannelID: String?
+    @FocusState private var focusedFolderID: String?
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
+
+    private func tf(_ key: String, _ args: String...) -> String {
+        var text = t(key)
+        for (idx, arg) in args.enumerated() {
+            text = text.replacingOccurrences(of: "{\(idx + 1)}", with: arg)
+        }
+        return text
+    }
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -1723,25 +1768,13 @@ struct TVLiveBroadcastDeskView: View {
         return f
     }()
 
-    private var liveShelves: (sportsNow: [LiveBroadcastMatch], moviesNow: [LiveBroadcastMatch]) {
-        store.liveOnNowShelves(
-            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-            kidsMode: userStore.activeProfile.isKids,
-            tasteProfile: userStore.tasteProfile,
-            limit: 48
-        )
-    }
-
     private var pills: [LiveDeskPill] {
-        let onNow = liveShelves
-        return LiveBroadcastDeskEngine.buildPills(
+        LiveBroadcastDeskEngine.buildPills(
             liveCategories: store.categories[.live] ?? [],
             favourites: userStore.favourites,
             customLists: userStore.customChannelLists,
             hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-            kidsMode: userStore.activeProfile.isKids,
-            hasLiveSportsNow: !onNow.sportsNow.isEmpty,
-            hasMoviesOnTVNow: !onNow.moviesNow.isEmpty
+            kidsMode: userStore.activeProfile.isKids
         )
     }
 
@@ -1749,25 +1782,40 @@ struct TVLiveBroadcastDeskView: View {
         pills.first(where: { $0.id == selectedPillID }) ?? pills[0]
     }
 
+    private var visibleLiveCategories: [ProviderCategory] {
+        LiveBroadcastDeskEngine.visibleCategories(
+            from: store.categories[.live] ?? [],
+            allLive: store.items[.live] ?? [],
+            pinnedCategoryKeys: userStore.pinnedCategoryKeys,
+            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+            includeHidden: showHiddenCategories,
+            kidsMode: userStore.activeProfile.isKids
+        )
+    }
+
     private var visibleChannels: [StreamItem] {
-        switch activePill.kind {
-        case .liveSportsNow:
-            return liveShelves.sportsNow.map(\.channel)
-        case .moviesOnTVNow:
-            return liveShelves.moviesNow.map(\.channel)
-        default:
-            return LiveBroadcastDeskEngine.channels(
-                for: activePill,
+        if activePill.kind == .categories, let folderID = selectedFolderID {
+            return LiveBroadcastDeskEngine.channelsInCategory(
+                folderID,
                 allLive: store.items[.live] ?? [],
                 liveCategories: store.categories[.live] ?? [],
-                favourites: userStore.favourites,
-                customLists: userStore.customChannelLists,
-                lastChannelID: userStore.lastChannelRecall.currentChannelID,
                 hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                kidsMode: userStore.activeProfile.isKids,
-                tasteProfile: userStore.tasteProfile
+                includeHidden: showHiddenCategories,
+                kidsMode: userStore.activeProfile.isKids
             )
         }
+        return LiveBroadcastDeskEngine.channels(
+            for: activePill,
+            allLive: store.items[.live] ?? [],
+            liveCategories: store.categories[.live] ?? [],
+            favourites: userStore.favourites,
+            customLists: userStore.customChannelLists,
+            recentChannelIDs: userStore.lastChannelRecall.recentChannelIDs,
+            lastChannelID: userStore.lastChannelRecall.currentChannelID,
+            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+            kidsMode: userStore.activeProfile.isKids,
+            tasteProfile: userStore.tasteProfile
+        )
     }
 
     private func stopPreview() {
@@ -1778,18 +1826,28 @@ struct TVLiveBroadcastDeskView: View {
 
     var body: some View {
         let channels = visibleChannels
-        let stageChannel = LiveBroadcastDeskEngine.previewChannel(in: channels, preferredID: activeChannelID)
+        let stageChannel = LiveBroadcastDeskEngine.stageChannel(
+            preferredID: activeChannelID,
+            allLive: store.items[.live] ?? [],
+            liveCategories: store.categories[.live] ?? [],
+            favourites: userStore.favourites,
+            lastChannelID: userStore.lastChannelRecall.currentChannelID,
+            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+            includeHidden: showHiddenCategories,
+            kidsMode: userStore.activeProfile.isKids
+        )
         let stagePrograms = !activeEPG.isEmpty ? activeEPG : (stageChannel.flatMap { store.xmltvPrograms(for: $0) } ?? [])
         let nowNext = EPGNowNext.resolve(from: stagePrograms, at: .now)
+        let fullscreenQueue = channels.contains(where: { $0.id == stageChannel?.id }) ? channels : (stageChannel.map { [$0] } ?? [])
 
         VStack(spacing: 16) {
-            // Upper Live Broadcast Stage
+            // Upper Live Broadcast Stage (stays active across all tabs & inline Categories)
             if let stageChannel {
                 HStack(alignment: .center, spacing: 32) {
                     // Live Video Mini-Canvas (click to expand full-screen!)
                     Button {
                         stopPreview()
-                        onPlayFullscreen(stageChannel, channels.isEmpty ? [stageChannel] : channels)
+                        onPlayFullscreen(stageChannel, fullscreenQueue)
                     } label: {
                         ZStack(alignment: .topLeading) {
                             if appSettings.livePreviewEnabled && !isLowDataActive {
@@ -1821,7 +1879,7 @@ struct TVLiveBroadcastDeskView: View {
                                 Circle()
                                     .fill(Color.red)
                                     .frame(width: 10, height: 10)
-                                Text(isPreviewMuted ? "LIVE · MUTED" : "LIVE · AUDIO ON")
+                                Text(previewAudioLevel.badgeText)
                                     .font(.system(size: 13, weight: .heavy, design: .rounded))
                                     .foregroundStyle(.white)
                             }
@@ -1899,7 +1957,7 @@ struct TVLiveBroadcastDeskView: View {
                         HStack(spacing: 12) {
                             Button {
                                 stopPreview()
-                                onPlayFullscreen(stageChannel, channels.isEmpty ? [stageChannel] : channels)
+                                onPlayFullscreen(stageChannel, fullscreenQueue)
                             } label: {
                                 Label(t("Watch Fullscreen"), systemImage: "play.fill")
                                     .font(.system(size: 20, weight: .bold, design: .rounded))
@@ -1912,8 +1970,7 @@ struct TVLiveBroadcastDeskView: View {
 
                             if let onSelectVODMovie,
                                let current = nowNext.current,
-                               let vodHit = liveShelves.moviesNow.first(where: { $0.channel.id == stageChannel.id })?.matchedVODMovie
-                                ?? store.matchingVODMovie(
+                               let vodHit = store.matchingVODMovie(
                                     for: current,
                                     hiddenCategoryKeys: userStore.hiddenCategoryKeys,
                                     kidsMode: userStore.activeProfile.isKids
@@ -1933,11 +1990,19 @@ struct TVLiveBroadcastDeskView: View {
                             }
 
                             Button {
-                                isPreviewMuted.toggle()
-                                previewPlayer.audio?.isMuted = isPreviewMuted
-                                previewPlayer.audio?.volume = isPreviewMuted ? 0 : 100
+                                let nextLevel = previewAudioLevel.next()
+                                previewAudioLevel = nextLevel
+                                if nextLevel == .muted {
+                                    previewPlayer.audio?.isMuted = true
+                                    previewPlayer.audio?.volume = 0
+                                } else if previewStartedWithNoAudio {
+                                    previewReloadToken &+= 1
+                                } else {
+                                    previewPlayer.audio?.isMuted = false
+                                    previewPlayer.audio?.volume = Int32(nextLevel.rawValue)
+                                }
                             } label: {
-                                Image(systemName: isPreviewMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                Image(systemName: previewAudioLevel.icon)
                                     .font(.system(size: 20, weight: .bold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 18)
@@ -1994,7 +2059,7 @@ struct TVLiveBroadcastDeskView: View {
                 .focusSection()
             }
 
-            // Middle Smart Channel Filter Pills
+            // Middle Clean Filter Bar: Search · Recently Played · Favourites · Categories · (Custom Lists)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
                     Button {
@@ -2013,10 +2078,14 @@ struct TVLiveBroadcastDeskView: View {
                     ForEach(pills) { pill in
                         let isSelected = pill.id == activePill.id
                         Button {
-                            if pill.kind == .allFolders {
-                                stopPreview()
-                                onOpenFolders()
+                            if pill.kind == .categories {
+                                if activePill.kind == .categories {
+                                    selectedFolderID = nil
+                                } else {
+                                    selectedPillID = pill.id
+                                }
                             } else {
+                                selectedFolderID = nil
                                 selectedPillID = pill.id
                             }
                         } label: {
@@ -2040,104 +2109,24 @@ struct TVLiveBroadcastDeskView: View {
             .scrollClipDisabled()
             .focusSection()
 
-            // Lower Live Surf Grid
-            ScrollView(.vertical) {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 3),
-                    spacing: 20
-                ) {
-                    ForEach(Array(channels.enumerated()), id: \.element.id) { idx, channel in
-                        let fav = userStore.isFavourite(channel, in: .live)
-                        let isStage = stageChannel?.id == channel.id
-                        let cachedNow = rowEPGCache[channel.id]?.current
-                            ?? store.xmltvPrograms(for: channel).flatMap { EPGNowNext.resolve(from: $0, at: .now).current }
-                        Button {
-                            stopPreview()
-                            onPlayFullscreen(channel, channels)
-                        } label: {
-                            HStack(spacing: 16) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(Color.white.opacity(0.08))
-                                    OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
-                                        Image(systemName: "dot.radiowaves.left.and.right")
-                                            .font(.system(size: 24))
-                                            .foregroundStyle(theme.accent)
-                                    }
-                                    .padding(8)
-                                }
-                                .frame(width: 82, height: 58)
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(String(format: "CH %02d", idx + 1))
-                                            .font(.system(size: 14, weight: .heavy, design: .monospaced))
-                                            .foregroundStyle(isStage ? theme.accent : .white.opacity(0.50))
-                                        if isStage {
-                                            Circle().fill(Color.green).frame(width: 8, height: 8)
-                                        }
-                                    }
-                                    Text(channel.name)
-                                        .font(.system(size: 21, weight: .bold, design: .rounded))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                    if let cachedNow {
-                                        Text(cachedNow.title)
-                                            .font(.system(size: 16, weight: .medium))
-                                            .foregroundStyle(theme.accent.opacity(0.92))
-                                            .lineLimit(1)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                                if fav {
-                                    Image(systemName: "heart.fill")
-                                        .font(.system(size: 18, weight: .bold))
-                                        .foregroundStyle(.pink)
-                                }
-                            }
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 14)
-                            .background(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .fill(isStage ? theme.accent.opacity(0.16) : Color.white.opacity(0.07))
-                            )
-                        }
-                        .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
-                        .focused($focusedChannelID, equals: channel.id)
-                        .contextMenu {
-                            Button {
-                                onToggleFavourite(channel)
-                            } label: {
-                                Label(fav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: fav ? "heart.slash" : "heart")
-                            }
-                            Button {
-                                stopPreview()
-                                let pair = stageChannel != nil && stageChannel?.id != channel.id ? [stageChannel!, channel] : [channel]
-                                onOpenMultiView(pair)
-                            } label: {
-                                Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
-                            }
-                            Button {
-                                stopPreview()
-                                overridingChannel = channel
-                            } label: {
-                                Label("Match EPG Channel…", systemImage: "wand.and.stars")
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 54)
-                .padding(.vertical, 16)
-            }
-            .focusSection()
+            // Lower Browse Pane (only lower pane swaps between Favourites, inline Categories/Folders, and Channels)
+            lowerBrowsePane(channels: channels, stageChannel: stageChannel)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear {
-            isPreviewMuted = appSettings.livePreviewMuted
+            previewAudioLevel = appSettings.livePreviewMuted ? .muted : .low
+            if activeChannelID == nil, let initial = stageChannel {
+                activeChannelID = initial.id
+            }
             store.ensureSmartEPGReady(
                 credentials: credentials,
                 preferredLanguages: userStore.tasteProfile.contentLanguages
             )
+        }
+        .onChange(of: stageChannel?.id) { _, newStageID in
+            if activeChannelID == nil, let newStageID {
+                activeChannelID = newStageID
+            }
         }
         .fullScreenCover(item: $overridingChannel) { target in
             EPGChannelOverrideSheet(
@@ -2160,34 +2149,47 @@ struct TVLiveBroadcastDeskView: View {
         .onChange(of: focusedChannelID) { _, newID in
             if let newID { activeChannelID = newID }
         }
-        .task(id: stageChannel?.id) {
+        .task(id: "\(stageChannel?.id ?? "")-\(previewReloadToken)") {
             stopPreview()
-            activeEPG = []
-            guard let channel = stageChannel else { return }
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled else { return }
-
-            let fetched = await store.fetchFullEPG(for: channel, credentials: credentials)
-            guard !Task.isCancelled else { return }
-            activeEPG = fetched
-            rowEPGCache[channel.id] = EPGNowNext.resolve(from: fetched, at: .now)
+            guard let channel = stageChannel else {
+                activeEPG = []
+                lastLoadedStageID = nil
+                return
+            }
+            let isChannelSwitch = channel.id != lastLoadedStageID
+            if isChannelSwitch {
+                activeEPG = []
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled else { return }
+                lastLoadedStageID = channel.id
+                let fetched = await store.fetchFullEPG(for: channel, credentials: credentials)
+                guard !Task.isCancelled else { return }
+                activeEPG = fetched
+                rowEPGCache[channel.id] = EPGNowNext.resolve(from: fetched, at: .now)
+            }
 
             guard appSettings.livePreviewEnabled && !isLowDataActive,
                   let url = resolvePlaybackURL(channel),
                   let media = VLCMedia(url: url) else { return }
             media.addOption(":network-caching=\(appSettings.liveCachingMs)")
             media.addOption(":live-caching=\(appSettings.liveCachingMs)")
+            let startMuted = previewAudioLevel == .muted
+            previewStartedWithNoAudio = startMuted
+            if startMuted {
+                media.addOption(":no-audio")
+            }
             previewPlayer.media = media
             previewPlayer.play()
-            previewPlayer.audio?.isMuted = isPreviewMuted
-            previewPlayer.audio?.volume = isPreviewMuted ? 0 : 100
+            previewPlayer.audio?.isMuted = startMuted
+            previewPlayer.audio?.volume = Int32(previewAudioLevel.rawValue)
 
-            for _ in 0..<32 {
-                try? await Task.sleep(for: .milliseconds(250))
+            for _ in 0..<80 {
+                try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled else { return }
+                let mutedNow = previewAudioLevel == .muted
+                previewPlayer.audio?.isMuted = mutedNow
+                previewPlayer.audio?.volume = Int32(previewAudioLevel.rawValue)
                 if previewPlayer.isPlaying {
-                    previewPlayer.audio?.isMuted = isPreviewMuted
-                    previewPlayer.audio?.volume = isPreviewMuted ? 0 : 100
                     isPreviewPlaying = true
                     break
                 }
@@ -2196,6 +2198,351 @@ struct TVLiveBroadcastDeskView: View {
         .onDisappear {
             stopPreview()
         }
+    }
+
+    @ViewBuilder
+    private func lowerBrowsePane(channels: [StreamItem], stageChannel: StreamItem?) -> some View {
+        if activePill.kind == .categories {
+            if let folderID = selectedFolderID {
+                let folderName = (store.categories[.live] ?? []).first(where: { $0.id == folderID })?.name ?? t("Categories")
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 16) {
+                        Button {
+                            selectedFolderID = nil
+                        } label: {
+                            Label(t("Categories"), systemImage: "chevron.left")
+                                .font(.system(size: 18, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9)
+                                .background(Color.white.opacity(0.12), in: Capsule())
+                        }
+                        .buttonStyle(OzPillButtonStyle())
+
+                        Text(folderName)
+                            .font(.system(size: 24, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+
+                        Text(tf("{1} titles", channels.count.formatted()))
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(theme.accent.opacity(0.15), in: Capsule())
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 54)
+                    .focusSection()
+
+                    if channels.isEmpty {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            Image(systemName: "tv.slash")
+                                .font(.system(size: 36))
+                                .foregroundStyle(.white.opacity(0.45))
+                            Text(t("This category is empty"))
+                                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.75))
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        channelGridView(channels: channels, stageChannel: stageChannel)
+                    }
+                }
+            } else if visibleLiveCategories.count <= 1 && !channels.isEmpty {
+                channelGridView(channels: channels, stageChannel: stageChannel)
+            } else {
+                inlineCategoriesGridView()
+            }
+        } else if activePill.kind == .recentlyPlayed && channels.isEmpty {
+            VStack(spacing: 14) {
+                Spacer()
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 46))
+                    .foregroundStyle(theme.accent)
+                Text(t("Recently Played"))
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                Text("Channels you watch appear here automatically for instant recall.")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.65))
+                Button {
+                    selectedPillID = "categories"
+                    selectedFolderID = nil
+                } label: {
+                    Label(t("Categories"), systemImage: "square.grid.2x2.fill")
+                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 11)
+                        .background(theme.accent, in: Capsule())
+                }
+                .buttonStyle(OzPillButtonStyle())
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+            .focusSection()
+        } else if activePill.kind == .favourites && channels.isEmpty {
+            VStack(spacing: 14) {
+                Spacer()
+                Image(systemName: "heart.circle.fill")
+                    .font(.system(size: 46))
+                    .foregroundStyle(theme.accent)
+                Text(t("No favourites yet"))
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                Text("Hold Select on any channel in Categories to add it to Favourites.")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.65))
+                Button {
+                    selectedPillID = "categories"
+                    selectedFolderID = nil
+                } label: {
+                    Label(t("Categories"), systemImage: "square.grid.2x2.fill")
+                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 11)
+                        .background(theme.accent, in: Capsule())
+                }
+                .buttonStyle(OzPillButtonStyle())
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+            .focusSection()
+        } else {
+            channelGridView(channels: channels, stageChannel: stageChannel)
+        }
+    }
+
+    private func inlineCategoriesGridView() -> some View {
+        let allLiveCategories = store.categories[.live] ?? []
+        let hiddenCount = allLiveCategories.filter { userStore.isCategoryHidden($0.id, in: .live) }.count
+        let categories = visibleLiveCategories
+        let previews = store.categoryPreviews[.live] ?? [:]
+
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !userStore.activeProfile.isKids && (hiddenCount > 0 || showHiddenCategories) {
+                        HStack {
+                            Spacer()
+                            Button {
+                                if showHiddenCategories {
+                                    showHiddenCategories = false
+                                } else if appSettings.hasParentalPIN {
+                                    onUnlockHiddenCategories()
+                                } else {
+                                    showHiddenCategories = true
+                                }
+                            } label: {
+                                Label(
+                                    showHiddenCategories ? t("Hide Hidden") : tf("Hidden ({1})", "\(hiddenCount)"),
+                                    systemImage: showHiddenCategories ? "eye.slash" : "eye"
+                                )
+                                .font(.system(size: 17, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.11), in: Capsule())
+                            }
+                            .buttonStyle(OzPillButtonStyle())
+                        }
+                        .padding(.horizontal, 54)
+                    }
+
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 3),
+                        spacing: 20
+                    ) {
+                        ForEach(categories) { category in
+                            let preview = previews[category.id]
+                            let count = preview?.itemCount ?? 0
+                            let isPinned = userStore.isPinnedCategory(category.id, in: .live)
+                            let isHidden = userStore.isCategoryHidden(category.id, in: .live)
+                            Button {
+                                lastFocusedFolderID = category.id
+                                selectedFolderID = category.id
+                            } label: {
+                                HStack(spacing: 16) {
+                                    ZStack {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color.white.opacity(0.08))
+                                            OzResilientImage(urls: [preview?.artworkURLs.first], contentMode: .fit) {
+                                                Image(systemName: isHidden ? "eye.slash.fill" : "square.grid.2x2.fill")
+                                                    .font(.system(size: 22, weight: .semibold))
+                                                    .foregroundStyle(isHidden ? .orange : theme.accent)
+                                            }
+                                            .padding(8)
+                                    }
+                                    .frame(width: 76, height: 56)
+
+                                    VStack(alignment: .leading, spacing: 4) {
+                                            Text(isPinned ? "📌 \(category.name)" : category.name)
+                                                .font(.system(size: 21, weight: .bold, design: .rounded))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()))
+                                                .font(.system(size: 16, weight: .medium))
+                                                .foregroundStyle(isHidden ? .orange : .white.opacity(0.58))
+                                                .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    Image(systemName: "chevron.right")
+                                            .font(.system(size: 16, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.45))
+                                }
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 15)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                            .fill(Color.white.opacity(isHidden ? 0.04 : 0.07))
+                                )
+                            }
+                            .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
+                            .focused($focusedFolderID, equals: category.id)
+                            .id("folder-\(category.id)")
+                            .contextMenu {
+                                Button {
+                                    userStore.togglePinnedCategory(category.id, in: .live)
+                                } label: {
+                                    Label(
+                                            isPinned ? t("Unpin Category") : t("Pin Category to Top"),
+                                            systemImage: isPinned ? "pin.slash" : "pin"
+                                    )
+                                }
+                                Button(role: isHidden ? nil : .destructive) {
+                                    userStore.toggleCategoryHidden(category.id, in: .live)
+                                } label: {
+                                    Label(
+                                            isHidden ? t("Unhide Category") : t("Hide Category"),
+                                            systemImage: isHidden ? "eye" : "eye.slash"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 54)
+                    .padding(.vertical, 14)
+                }
+            }
+            .onChange(of: focusedFolderID) { _, newValue in
+                if let newValue { lastFocusedFolderID = newValue }
+            }
+            .onAppear {
+                if let restore = lastFocusedFolderID, categories.contains(where: { $0.id == restore }) {
+                    DispatchQueue.main.async {
+                        proxy.scrollTo("folder-\(restore)", anchor: .center)
+                        focusedFolderID = restore
+                    }
+                }
+            }
+        }
+        .focusSection()
+    }
+
+    private func channelGridView(channels: [StreamItem], stageChannel: StreamItem?) -> some View {
+        ScrollView(.vertical) {
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 3),
+                spacing: 20
+            ) {
+                ForEach(Array(channels.enumerated()), id: \.element.id) { idx, channel in
+                    let fav = userStore.isFavourite(channel, in: .live)
+                    let isStage = stageChannel?.id == channel.id
+                    let cachedNow = rowEPGCache[channel.id]?.current
+                        ?? store.xmltvPrograms(for: channel).flatMap { EPGNowNext.resolve(from: $0, at: .now).current }
+                    Button {
+                        stopPreview()
+                        onPlayFullscreen(channel, channels)
+                    } label: {
+                        HStack(spacing: 16) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.white.opacity(0.08))
+                                OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
+                                    Image(systemName: "dot.radiowaves.left.and.right")
+                                            .font(.system(size: 24))
+                                            .foregroundStyle(theme.accent)
+                                }
+                                .padding(8)
+                            }
+                            .frame(width: 82, height: 58)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(String(format: "CH %02d", idx + 1))
+                                            .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                                            .foregroundStyle(isStage ? theme.accent : .white.opacity(0.50))
+                                    if isStage {
+                                            Circle().fill(Color.green).frame(width: 8, height: 8)
+                                    }
+                                }
+                                Text(channel.name)
+                                    .font(.system(size: 21, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                if let cachedNow {
+                                    Text(cachedNow.title)
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundStyle(theme.accent.opacity(0.92))
+                                            .lineLimit(1)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if fav {
+                                Image(systemName: "heart.fill")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundStyle(.pink)
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
+                        .background(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(isStage ? theme.accent.opacity(0.16) : Color.white.opacity(0.07))
+                        )
+                    }
+                    .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
+                    .focused($focusedChannelID, equals: channel.id)
+                    .contextMenu {
+                        Button {
+                            onToggleFavourite(channel)
+                        } label: {
+                            Label(fav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: fav ? "heart.slash" : "heart")
+                        }
+                        Button {
+                            stopPreview()
+                            let pair = stageChannel != nil && stageChannel?.id != channel.id ? [stageChannel!, channel] : [channel]
+                            onOpenMultiView(pair)
+                        } label: {
+                            Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
+                        }
+                        Button {
+                            stopPreview()
+                            overridingChannel = channel
+                        } label: {
+                            Label("Match EPG Channel…", systemImage: "wand.and.stars")
+                        }
+                        if activePill.kind == .recentlyPlayed {
+                            Button(role: .destructive) {
+                                userStore.removeRecentLiveChannel(channel.id)
+                            } label: {
+                                Label(t("Remove"), systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 54)
+            .padding(.vertical, 16)
+        }
+        .focusSection()
     }
 }
 

@@ -398,16 +398,6 @@ final class IPTVStore {
         }
     }
 
-    func loadXMLTVInBackground(from url: URL) {
-        let creds = ProviderCredentials(server: "", username: "", password: "", sourceType: .m3u, xmltvURL: url.absoluteString)
-        ensureSmartEPGReady(credentials: creds, forceRefresh: true)
-    }
-
-    /// Ensures XMLTV schedules + Smart EPG Linker mappings are loaded on demand (from 12h disk cache, custom/provider XMLTV, and auto-selected regional public `.xml.gz` packs).
-    func ensureXMLTVLoadedIfNeeded(credentials: ProviderCredentials) {
-        ensureSmartEPGReady(credentials: credentials, forceRefresh: false)
-    }
-
     func ensureSmartEPGReady(
         credentials: ProviderCredentials,
         preferredLanguages: [String] = [],
@@ -1475,6 +1465,7 @@ final class IPTVStore {
 
     @ObservationIgnored private var dedupCache: [String: [StackedStreamGroup]] = [:]
     @ObservationIgnored private var variantIndexBySection: [LibrarySection: [String: [StreamVariant]]] = [:]
+    @ObservationIgnored private var categoryNameBySection: [LibrarySection: [String: String]] = [:]
     @ObservationIgnored private var smartHubsCache: [String: [SmartHubMatch]] = [:]
     @ObservationIgnored private var topTenCache: [String: [TopTenEntry]] = [:]
     @ObservationIgnored private var editorialShelvesCache: [String: [EditorialShelf]] = [:]
@@ -1484,6 +1475,7 @@ final class IPTVStore {
     private func invalidateV2Caches() {
         dedupCache = [:]
         variantIndexBySection = [:]
+        categoryNameBySection = [:]
         smartHubsCache = [:]
         topTenCache = [:]
         editorialShelvesCache = [:]
@@ -1495,6 +1487,7 @@ final class IPTVStore {
         if v2CacheStamp != lastLibrarySyncDate {
             dedupCache = [:]
             variantIndexBySection = [:]
+            categoryNameBySection = [:]
             smartHubsCache = [:]
             topTenCache = [:]
             editorialShelvesCache = [:]
@@ -1674,7 +1667,14 @@ final class IPTVStore {
 
     func categoryName(for item: StreamItem, in section: LibrarySection) -> String? {
         guard let cid = item.categoryID else { return nil }
-        return categories[section]?.first(where: { $0.id == cid })?.name
+        ensureV2CachesFresh()
+        if let map = categoryNameBySection[section] {
+            return map[cid]
+        }
+        guard let list = categories[section] else { return nil }
+        let map = Dictionary(list.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        categoryNameBySection[section] = map
+        return map[cid]
     }
 
 }
@@ -1691,7 +1691,6 @@ final class UserLibraryStore {
     private static let lastPlayedKey = "ozotv.lastPlayed.v1"
     private static let hiddenCategoriesKey = "ozotv.hiddenCategories.v1"
     private static let hiddenCategoriesUpdatedAtKey = "ozotv.hiddenCategoriesUpdatedAt.v1"
-    private static let seriesSkipProfilesKey = "ozotv.seriesSkipProfiles.v1"
     private static let tasteProfileKey = "ozotv.tasteProfile.v1"
     private static let customChannelListsKey = "ozotv.customChannelLists.v1"
     private static let pinnedCategoriesKey = "ozotv.pinnedCategories.v1"
@@ -1712,7 +1711,6 @@ final class UserLibraryStore {
     var watchLater: [WatchLaterEntry]
     var lastPlayed: TopShelfEntry?
     var hiddenCategoryKeys: Set<String>
-    var seriesSkipProfiles: [String: SeriesSkipProfile]
     var tasteProfile: TasteProfile
     var customChannelLists: [CustomChannelList]
     var pinnedCategoryKeys: Set<String>
@@ -1721,13 +1719,13 @@ final class UserLibraryStore {
     var newEpisodeAlerts: [NewEpisodeAlert]
     var recommendations: RecommendationResult = .empty
 
-    private var knownSeriesEpisodeCounts: [String: Int]
-    private var newEpisodeScanTask: Task<Void, Never>?
-    private var historyClearedAt: Date?
-    private var favouritesUpdatedAt: Date
-    private var watchLaterUpdatedAt: Date
-    private var hiddenCategoriesUpdatedAt: Date
-    private var recommendationTask: Task<Void, Never>?
+    @ObservationIgnored private var knownSeriesEpisodeCounts: [String: Int]
+    @ObservationIgnored private var newEpisodeScanTask: Task<Void, Never>?
+    @ObservationIgnored private var historyClearedAt: Date?
+    @ObservationIgnored private var favouritesUpdatedAt: Date
+    @ObservationIgnored private var watchLaterUpdatedAt: Date
+    @ObservationIgnored private var hiddenCategoriesUpdatedAt: Date
+    @ObservationIgnored private var recommendationTask: Task<Void, Never>?
 
     var continueWatching: [WatchHistoryEntry] {
         WatchHistory.continueWatching(from: watchHistory)
@@ -1754,7 +1752,6 @@ final class UserLibraryStore {
         lastPlayed = Self.decode(TopShelfEntry.self, forKey: p + Self.lastPlayedKey, from: defaults)
         hiddenCategoryKeys = Set(defaults.stringArray(forKey: p + Self.hiddenCategoriesKey) ?? [])
         hiddenCategoriesUpdatedAt = (defaults.object(forKey: p + Self.hiddenCategoriesUpdatedAtKey) as? Date) ?? .distantPast
-        seriesSkipProfiles = Self.decode([String: SeriesSkipProfile].self, forKey: Self.seriesSkipProfilesKey, from: defaults) ?? [:]
         tasteProfile = Self.decode(TasteProfile.self, forKey: p + Self.tasteProfileKey, from: defaults) ?? .default
         customChannelLists = Self.decode([CustomChannelList].self, forKey: p + Self.customChannelListsKey, from: defaults) ?? []
         pinnedCategoryKeys = Set(defaults.stringArray(forKey: p + Self.pinnedCategoriesKey) ?? [])
@@ -1955,6 +1952,11 @@ final class UserLibraryStore {
         Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
     }
 
+    func removeRecentLiveChannel(_ channelID: String) {
+        lastChannelRecall.removeRecent(channelID)
+        Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
+    }
+
     func previousLiveChannel(in liveItems: [StreamItem]) -> StreamItem? {
         guard let prevID = lastChannelRecall.previousChannelID else { return nil }
         return liveItems.first { $0.id == prevID || $0.streamID == prevID }
@@ -2063,18 +2065,6 @@ final class UserLibraryStore {
     ) {
         guard section == .movies || section == .series else { return }
         watchLater = WatchLaterList.toggling(in: watchLater, section: section, item: item)
-        watchLaterUpdatedAt = .now
-        saveWatchLater(syncCloud: true)
-        syncTopShelf(playbackURLProvider: playbackURLProvider)
-    }
-
-    func removeFromWatchLater(
-        _ item: StreamItem,
-        in section: LibrarySection,
-        playbackURLProvider: (StreamItem, LibrarySection) -> URL?
-    ) {
-        guard isWatchLater(item, in: section) else { return }
-        watchLater = WatchLaterList.removing(in: watchLater, section: section, itemID: item.id)
         watchLaterUpdatedAt = .now
         saveWatchLater(syncCloud: true)
         syncTopShelf(playbackURLProvider: playbackURLProvider)
@@ -2340,24 +2330,6 @@ final class UserLibraryStore {
         }
     }
 
-    func skipProfile(forSeriesID seriesID: String) -> SeriesSkipProfile? {
-        seriesSkipProfiles[seriesID]
-    }
-
-    func recordIntroEnd(_ seconds: Double, forSeriesID seriesID: String) {
-        var profile = seriesSkipProfiles[seriesID] ?? SeriesSkipProfile()
-        profile.introEndSeconds = seconds
-        seriesSkipProfiles[seriesID] = profile
-        Self.encode(seriesSkipProfiles, forKey: Self.seriesSkipProfilesKey, into: UserDefaults.standard)
-    }
-
-    func recordCreditsDuration(_ seconds: Double, forSeriesID seriesID: String) {
-        var profile = seriesSkipProfiles[seriesID] ?? SeriesSkipProfile()
-        profile.creditsDurationSeconds = seconds
-        seriesSkipProfiles[seriesID] = profile
-        Self.encode(seriesSkipProfiles, forKey: Self.seriesSkipProfilesKey, into: UserDefaults.standard)
-    }
-
     func isCategoryHidden(_ categoryID: String, in section: LibrarySection) -> Bool {
         HiddenCategories.contains(hiddenCategoryKeys, section: section, categoryID: categoryID)
     }
@@ -2372,11 +2344,6 @@ final class UserLibraryStore {
         hiddenCategoryKeys = []
         hiddenCategoriesUpdatedAt = .now
         saveHiddenCategories(syncCloud: true)
-    }
-
-    func clearSeriesSkipProfiles() {
-        seriesSkipProfiles = [:]
-        UserDefaults.standard.removeObject(forKey: Self.seriesSkipProfilesKey)
     }
 
     func isFavourite(_ item: StreamItem, in section: LibrarySection) -> Bool {
@@ -2547,17 +2514,6 @@ final class UserLibraryStore {
         }
     }
 
-    func updateLastPlayedSnapshot(
-        _ jpegData: Data,
-        playbackURLProvider: (StreamItem, LibrarySection) -> URL?
-    ) {
-        _ = playbackURLProvider
-        guard var current = lastPlayed else { return }
-        current.snapshotJPEG = jpegData
-        lastPlayed = current
-        saveLastPlayed()
-    }
-
     func hideFromContinueWatching(
         _ entry: WatchHistoryEntry,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
@@ -2567,21 +2523,10 @@ final class UserLibraryStore {
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
 
-    func removeFromHistory(
-        _ entry: WatchHistoryEntry,
-        playbackURLProvider: (StreamItem, LibrarySection) -> URL?
-    ) {
-        watchHistory.removeAll { $0.id == entry.id }
-        saveHistory()
-        if lastPlayed?.id == entry.id {
-            lastPlayed = nil
-            UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
-        }
-        syncTopShelf(playbackURLProvider: playbackURLProvider)
-    }
-
     func clearHistory(playbackURLProvider: (StreamItem, LibrarySection) -> URL?) {
         watchHistory = []
+        lastChannelRecall = LastChannelRecall()
+        Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
         historyClearedAt = .now
         UserDefaults.standard.set(historyClearedAt, forKey: scopedKey(Self.historyClearedAtKey))
         saveHistory(syncCloud: true)
@@ -2674,12 +2619,12 @@ final class UserLibraryStore {
         }
     }
 
-    private weak var cachedStore: IPTVStore?
-    private var cachedLibraryItems: [LibrarySection: [StreamItem]] = [:]
-    private var cachedCategories: [LibrarySection: [ProviderCategory]] = [:]
-    private var cachedSettings: AppSettings = AppSettingsStore.load()
-    private var cachedCredentials: ProviderCredentials = ProviderCredentialsStore.load()
-    private var topShelfEnrichmentTask: Task<Void, Never>?
+    @ObservationIgnored private weak var cachedStore: IPTVStore?
+    @ObservationIgnored private var cachedLibraryItems: [LibrarySection: [StreamItem]] = [:]
+    @ObservationIgnored private var cachedCategories: [LibrarySection: [ProviderCategory]] = [:]
+    @ObservationIgnored private var cachedSettings: AppSettings = AppSettingsStore.load()
+    @ObservationIgnored private var cachedCredentials: ProviderCredentials = ProviderCredentialsStore.load()
+    @ObservationIgnored private var topShelfEnrichmentTask: Task<Void, Never>?
 
     func syncTopShelf(
         store: IPTVStore? = nil,
@@ -3027,11 +2972,11 @@ final class NearbyProviderSync {
 
     private static let serviceType = "_ozotv-sync._tcp"
     private static let companionServiceType = "_ozotv-remote._tcp"
-    private var listener: NWListener?
-    private var handoffListener: NWListener?
-    private var companionListener: NWListener?
-    private var browser: NWBrowser?
-    private var companionBrowser: NWBrowser?
+    @ObservationIgnored private var listener: NWListener?
+    @ObservationIgnored private var handoffListener: NWListener?
+    @ObservationIgnored private var companionListener: NWListener?
+    @ObservationIgnored private var browser: NWBrowser?
+    @ObservationIgnored private var companionBrowser: NWBrowser?
     var isSharing = false
     var isListeningForHandoff = false
     var isCompanionHostActive = false
@@ -3602,13 +3547,13 @@ final class DownloadManager {
     var lastCompletedTitle: String?
     var allowsCellularDownloads: Bool = false
 
-    private let storageDirectory: URL
-    private let manifestURL: URL
-    private let bridge: DownloadSessionBridge
-    private var session: URLSession!
-    private var runningTask: URLSessionDownloadTask?
-    private var runningJobID: String?
-    private var completedBannerTask: Task<Void, Never>?
+    @ObservationIgnored private let storageDirectory: URL
+    @ObservationIgnored private let manifestURL: URL
+    @ObservationIgnored private let bridge: DownloadSessionBridge
+    @ObservationIgnored private var session: URLSession!
+    @ObservationIgnored private var runningTask: URLSessionDownloadTask?
+    @ObservationIgnored private var runningJobID: String?
+    @ObservationIgnored private var completedBannerTask: Task<Void, Never>?
 
     var primaryActiveJob: ActiveDownload? {
         activeJobs.first(where: { $0.state == .downloading })

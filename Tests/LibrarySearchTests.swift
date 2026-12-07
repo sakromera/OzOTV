@@ -262,41 +262,6 @@ enum LibrarySearchTests {
         let prog = nowNext.current?.progress(at: now) ?? -1
         precondition(abs(prog - 0.5) < 0.001)
 
-        // UpNextTrigger (4-minute prompt window + 15-second auto-advance)
-        precondition(!UpNextTrigger.shouldPrompt(positionSeconds: 500, durationSeconds: 1800, isEnded: false, isDismissed: false, hasNext: true))
-        precondition(UpNextTrigger.shouldPrompt(positionSeconds: 1565, durationSeconds: 1800, isEnded: false, isDismissed: false, hasNext: true))
-        precondition(!UpNextTrigger.shouldAutoAdvance(positionSeconds: 1565, durationSeconds: 1800, isEnded: false))
-        precondition(UpNextTrigger.shouldAutoAdvance(positionSeconds: 1790, durationSeconds: 1800, isEnded: false))
-        precondition(!UpNextTrigger.shouldPrompt(positionSeconds: 1565, durationSeconds: 1800, isEnded: false, isDismissed: true, hasNext: true))
-        precondition(!UpNextTrigger.shouldPrompt(positionSeconds: 1565, durationSeconds: 1800, isEnded: false, isDismissed: false, hasNext: false))
-        precondition(UpNextTrigger.shouldPrompt(positionSeconds: 10, durationSeconds: 30, isEnded: true, isDismissed: false, hasNext: true))
-
-        // EpisodeSkipAdvisor (MKV chapters + per-series learned offsets + 4m default for series)
-        let chapters = [
-            MediaChapter(name: "Previously On", startSeconds: 0, endSeconds: 45),
-            MediaChapter(name: "Main Episode", startSeconds: 45, endSeconds: 2200),
-            MediaChapter(name: "End Credits", startSeconds: 2200, endSeconds: 2340)
-        ]
-        let chapterIntro = EpisodeSkipAdvisor.introWindow(chapters: chapters, profile: nil, isSeries: true)
-        precondition(chapterIntro == EpisodeSkipAdvisor.IntroWindow(startSeconds: 0, endSeconds: 45, label: "Skip Recap"))
-        precondition(EpisodeSkipAdvisor.creditsStartSeconds(chapters: chapters, durationSeconds: 2340, profile: nil) == 2200)
-
-        let defaultSeriesIntro = EpisodeSkipAdvisor.introWindow(chapters: [], profile: nil, isSeries: true)
-        precondition(defaultSeriesIntro == EpisodeSkipAdvisor.IntroWindow(startSeconds: 0, endSeconds: 240, label: "Skip Credits"))
-        precondition(EpisodeSkipAdvisor.introWindow(chapters: [], profile: nil, isSeries: false) == nil)
-
-        let learnedProfile = SeriesSkipProfile(introEndSeconds: 105, creditsDurationSeconds: 130)
-        let learnedIntro = EpisodeSkipAdvisor.introWindow(chapters: [], profile: learnedProfile, isSeries: true)
-        precondition(learnedIntro == EpisodeSkipAdvisor.IntroWindow(startSeconds: 0, endSeconds: 105, label: "Skip Credits"))
-        let learnedCreditsStart = EpisodeSkipAdvisor.creditsStartSeconds(chapters: [], durationSeconds: 2400, profile: learnedProfile)
-        precondition(learnedCreditsStart == 2270)
-        precondition(UpNextTrigger.shouldPrompt(positionSeconds: 2275, durationSeconds: 2400, isEnded: false, isDismissed: false, hasNext: true, creditsStartSeconds: learnedCreditsStart))
-        precondition(!UpNextTrigger.shouldPrompt(positionSeconds: 1800, durationSeconds: 2400, isEnded: false, isDismissed: false, hasNext: true, creditsStartSeconds: learnedCreditsStart))
-        precondition(EpisodeSkipAdvisor.learnedIntroEnd(fromSeekTarget: 95, startedAt: 0) == 95)
-        precondition(EpisodeSkipAdvisor.learnedIntroEnd(fromSeekTarget: 95, startedAt: 60) == nil)
-        precondition(EpisodeSkipAdvisor.learnedCreditsDuration(positionSeconds: 2250, durationSeconds: 2400) == 150)
-        precondition(EpisodeSkipAdvisor.learnedCreditsDuration(positionSeconds: 1000, durationSeconds: 2400) == nil)
-
         // HiddenCategories
         let catA: ProviderCategory = try decode(#"{"category_id":"10","category_name":"Sports"}"#)
         let catB: ProviderCategory = try decode(#"{"category_id":"20","category_name":"Adult"}"#)
@@ -343,9 +308,9 @@ enum LibrarySearchTests {
 
         // AppSettingsStore & TrackLanguageMatcher
         var customSettings = AppSettings.default
+        precondition(customSettings.livePreviewMuted == true, "Live preview should default to muted to avoid distraction")
         customSettings.skipStepSeconds = 120
-        customSettings.livePreviewMuted = true
-        customSettings.openingCreditsSeconds = 0
+        customSettings.livePreviewMuted = false
         customSettings.showMovieDetailsScreen = false
         customSettings.accentTheme = "amber"
         customSettings.startScreen = "lastChannel"
@@ -362,7 +327,6 @@ enum LibrarySearchTests {
         precondition(!ParentalRatingGuard.isRestricted(ageRating: "PG-13", maxAllowed: "PG-13"))
         precondition(ParentalRatingGuard.isRestricted(ageRating: "PG-13", maxAllowed: "PG"))
         precondition(!ParentalRatingGuard.isRestricted(ageRating: "R", maxAllowed: "all"))
-        precondition(EpisodeSkipAdvisor.introWindow(chapters: [], profile: nil, isSeries: true, defaultSeriesIntroSeconds: 0) == nil)
         precondition(TrackLanguageMatcher.matchingIndex(in: ["Track 1 - [English]", "Track 2 - Arabic"], languageCode: "ar") == 1)
         precondition(TrackLanguageMatcher.matchingIndex(in: ["Track 1 - English", "Track 2 - French"], languageCode: "en") == 0)
 
@@ -1039,7 +1003,16 @@ enum LibrarySearchTests {
         var recall = LastChannelRecall()
         recall.recordTune(to: "c1")
         recall.recordTune(to: "c2")
-        precondition(recall.previousChannelID == "c1" && recall.currentChannelID == "c2")
+        recall.recordTune(to: "c3")
+        recall.recordTune(to: "c1")
+        precondition(recall.previousChannelID == "c3" && recall.currentChannelID == "c1")
+        precondition(recall.recentChannelIDs == ["c1", "c3", "c2"], "Maintain MRU deduplicated recent Live channels")
+        let legacyRecallJSON = Data(#"{"currentChannelID":"c9","previousChannelID":"c8"}"#.utf8)
+        let migratedRecall = try JSONDecoder().decode(LastChannelRecall.self, from: legacyRecallJSON)
+        precondition(migratedRecall.recentChannelIDs == ["c9", "c8"], "Migrate legacy LastChannelRecall into recentChannelIDs")
+        var trimmedRecall = migratedRecall
+        trimmedRecall.removeRecent("c9")
+        precondition(trimmedRecall.recentChannelIDs == ["c8"] && trimmedRecall.currentChannelID == "c8")
 
         precondition(UserProfile.mainDefault.storagePrefix == "")
         precondition(UserProfile.kidsTemplate.storagePrefix == "profile.kids." && UserProfile.kidsTemplate.isKids)
@@ -1154,12 +1127,6 @@ enum LibrarySearchTests {
         precondition(stacked[0].primary.id == "d4k", "4K variant must win primary slot")
         precondition(stacked[0].primary.artwork?.absoluteString == "https://cdn.example.com/dune.jpg", "Primary must inherit artwork from sibling")
         precondition(stacked[0].variants.map(\.qualityLabel) == ["4K", "FHD", "Backup"])
-        let failover1 = stacked[0].nextFailoverVariant(after: "d4k", failedIDs: [])
-        precondition(failover1?.item.id == "dfhd")
-        let failover2 = stacked[0].nextFailoverVariant(after: "dfhd", failedIDs: ["d4k"])
-        precondition(failover2?.item.id == "dbk")
-        precondition(stacked[0].nextFailoverVariant(after: "dbk", failedIDs: ["d4k", "dfhd"]) == nil,
-                     "Failover must stop once every stream for the title has been tried")
 
         // Smart Visual Hubs
         let hubMatches = SmartHubCatalog.buildMatches(
@@ -1444,10 +1411,9 @@ enum LibrarySearchTests {
             StreamItem(id: "ch-2", name: "BBC World News HD", streamID: "102", categoryID: "l-nw")
         ]
         let deskPills = LiveBroadcastDeskEngine.buildPills(liveCategories: liveCats, favourites: [], customLists: [], hiddenCategoryKeys: [], kidsMode: false)
-        precondition(deskPills.first?.kind == .forYou && deskPills.last?.kind == .allFolders)
-        let sportsPill = deskPills.first(where: { $0.kind == .sports })!
-        let sportsChs = LiveBroadcastDeskEngine.channels(for: sportsPill, allLive: liveChs, liveCategories: liveCats, favourites: [], customLists: [], lastChannelID: "ch-2", hiddenCategoryKeys: [], kidsMode: false, tasteProfile: .default)
-        precondition(sportsChs.count == 1 && sportsChs.first?.id == "ch-1")
+        precondition(deskPills.map(\.kind) == [.recentlyPlayed, .favourites, .categories])
+        let catChs = LiveBroadcastDeskEngine.channelsInCategory("l-sp", allLive: liveChs, liveCategories: liveCats, hiddenCategoryKeys: [], kidsMode: false)
+        precondition(catChs.count == 1 && catChs.first?.id == "ch-1")
 
         let comedyPick = PlaySomethingEngine.pick(
             items: [.movies: sfMovies],

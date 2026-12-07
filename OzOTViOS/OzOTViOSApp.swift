@@ -274,7 +274,6 @@ private struct IOSRootView: View {
                 lastLibrarySyncDate: store.lastLibrarySyncDate,
                 hiddenCategoriesCount: userStore.hiddenCategoryKeys.count,
                 watchHistoryCount: userStore.watchHistory.count,
-                learnedSeriesCount: userStore.seriesSkipProfiles.count,
                 hasTasteProfile: userStore.tasteProfile.hasCompletedOnboarding || userStore.tasteProfile.hasAnyPreferences,
                 tasteSummary: userStore.tasteProfile.summaryText(language: activeLanguage),
                 dismissedRecsCount: userStore.tasteProfile.dismissedItemIDs.count,
@@ -316,9 +315,6 @@ private struct IOSRootView: View {
                 },
                 onClearWatchHistory: {
                     userStore.clearHistory(playbackURLProvider: resolvePlaybackURL)
-                },
-                onResetLearnedTimings: {
-                    userStore.clearSeriesSkipProfiles()
                 },
                 activeProfileName: userStore.activeProfile.name
             )
