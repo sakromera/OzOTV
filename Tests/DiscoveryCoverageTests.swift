@@ -765,5 +765,49 @@ enum DiscoveryCoverageTests {
                      "Repeatedly unclicked picks must incur fatigue penalty (\(fatiguedScoreRec) vs \(freshScoreRec))")
         RecommendationFatigueStore.clear(entryID: "Movies-en-m1", defaults: fatigueDefaults)
         precondition(RecommendationFatigueStore.loadCounts(defaults: fatigueDefaults, now: now)["Movies-en-m1"] == nil)
+
+        // 11. Watched titles (and their 4K/FHD duplicate streams) must be hidden across Top 10, Editorial Shelves,
+        // Smart Hubs, Storefront Filter Pills, and More Like This
+        let watchedOriginal = enMovies2024[0] // Alpha Horizon (2024) 4K, id: en-m1
+        let watchedDuplicateFHD = StreamItem(id: "en-m1-fhd", name: "Alpha Horizon (2024) FHD", categoryID: "en-hbo", artwork: URL(string: "https://ex.com/m1fhd.jpg"), rating: 8.8, addedTimestamp: recentAdded)
+        var watchedTaste = taste
+        watchedTaste.watchedItemIDs = ["Movies-\(watchedOriginal.id)"]
+        let moviesWithDup = allMovies + [watchedDuplicateFHD]
+
+        let topAfterWatch = OzStorefrontEngine.buildTopTen(
+            sections: [.movies], items: [.movies: moviesWithDup], categories: [.movies: cats[.movies]!],
+            hiddenCategoryKeys: [], kidsMode: false, tasteProfile: watchedTaste
+        )
+        precondition(!topAfterWatch.contains(where: { $0.item.id == "en-m1" || $0.item.id == "en-m1-fhd" }),
+                     "Top 10 must hide watched title and its duplicate stream")
+
+        let shelvesAfterWatch = OzStorefrontEngine.buildEditorialShelves(
+            sections: [.movies], items: [.movies: moviesWithDup], categories: [.movies: cats[.movies]!],
+            hiddenCategoryKeys: [], kidsMode: false, tasteProfile: watchedTaste, maxPerShelf: 16
+        )
+        precondition(!shelvesAfterWatch.flatMap(\.items).contains(where: { $0.item.id == "en-m1" || $0.item.id == "en-m1-fhd" }),
+                     "Editorial shelves must hide watched title and its duplicate stream")
+
+        let hubsAfterWatch = SmartHubCatalog.buildMatches(
+            items: [.movies: moviesWithDup], categories: [.movies: cats[.movies]!],
+            hiddenCategoryKeys: [], kidsMode: false, tasteProfile: watchedTaste
+        )
+        precondition(!hubsAfterWatch.flatMap(\.items).contains(where: { $0.item.id == "en-m1" || $0.item.id == "en-m1-fhd" }),
+                     "Smart Hubs must hide watched title and its duplicate stream")
+
+        let pill4K = StorefrontFilterPill(id: "4k", title: "4K UHD", icon: "4k.tv.fill", kind: .quality4K)
+        let pillItemsAfterWatch = OzStorefrontEngine.itemsMatchingPill(
+            pill4K, section: .movies, items: moviesWithDup, categories: cats[.movies]!,
+            hiddenCategoryKeys: [], kidsMode: false, tasteProfile: watchedTaste
+        )
+        precondition(!pillItemsAfterWatch.contains(where: { $0.id == "en-m1" || $0.id == "en-m1-fhd" }),
+                     "Storefront filter pills must hide watched title and its duplicate stream")
+
+        let moreAfterWatch = OzStorefrontEngine.moreLikeThis(
+            for: enMovies2024[1], section: .movies, items: moviesWithDup, categories: cats[.movies]!,
+            hiddenCategoryKeys: [], kidsMode: false, tasteProfile: watchedTaste
+        )
+        precondition(!moreAfterWatch.contains(where: { $0.id == "en-m1" || $0.id == "en-m1-fhd" }),
+                     "More Like This must hide watched title and its duplicate stream")
     }
 }

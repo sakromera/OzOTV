@@ -466,6 +466,7 @@ struct IOSMovieDetailView: View {
                     anchorInfo: info,
                     hiddenCategoryKeys: userStore.hiddenCategoryKeys,
                     kidsMode: userStore.activeProfile.isKids,
+                    tasteProfile: userStore.tasteProfile,
                     limit: 12
                 )
                 if !relatedMovies.isEmpty {
@@ -940,6 +941,7 @@ struct IOSSeriesDetailView: View {
                     anchorInfo: mediaInfo,
                     hiddenCategoryKeys: userStore.hiddenCategoryKeys,
                     kidsMode: userStore.activeProfile.isKids,
+                    tasteProfile: userStore.tasteProfile,
                     limit: 12
                 )
                 if !relatedSeries.isEmpty {

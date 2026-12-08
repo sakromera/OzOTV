@@ -1587,7 +1587,8 @@ struct TVMediaStorefrontView: View {
             if activePill.kind == .allFolders {
                 guard let folderID = selectedFolderID else { return [] }
                 let deduped = store.stackedGroups(in: section, categoryID: folderID).map(\.primary)
-                return folderSortOrder.sort(deduped)
+                let unwatched = store.filteredUnwatched(deduped, in: section, tasteProfile: userStore.tasteProfile)
+                return folderSortOrder.sort(unwatched)
             }
             guard activePill.kind != .featured else { return [] }
             if activePill.kind == .topTen {

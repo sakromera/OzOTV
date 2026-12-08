@@ -1602,15 +1602,53 @@ final class IPTVStore {
     }
 
     /// Fast bounded Home preview so cold-starting Home never deduplicates a 30k+ movie catalog on the main thread.
-    func homeRecentMovies(limit: Int = 14) -> [StackedStreamGroup] {
+    func homeRecentMovies(limit: Int = 14, tasteProfile: TasteProfile = .default) -> [StackedStreamGroup] {
         ensureV2CachesFresh()
+        let groups: [StackedStreamGroup]
         if let cached = homeMoviesCache {
-            return Array(cached.prefix(limit))
+            groups = cached
+        } else {
+            let sample = Array((items[.movies] ?? []).prefix(220))
+            let built = TitleDeduplicator.deduplicate(sample)
+            homeMoviesCache = built
+            groups = built
         }
-        let sample = Array((items[.movies] ?? []).prefix(220))
-        let groups = TitleDeduplicator.deduplicate(sample)
-        homeMoviesCache = groups
-        return Array(groups.prefix(limit))
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        guard !hiddenIDs.isEmpty else { return Array(groups.prefix(limit)) }
+        let hiddenCanonicals = OzStorefrontEngine.hiddenCanonicalKeys(
+            for: [.movies],
+            items: [.movies: items[.movies] ?? []],
+            tasteProfile: tasteProfile
+        )
+        let visible = groups.filter { group in
+            !hiddenIDs.contains("\(LibrarySection.movies.id)-\(group.primary.id)")
+                && !hiddenCanonicals.contains("\(LibrarySection.movies.id)-\(group.canonicalKey)")
+        }
+        return Array(visible.prefix(limit))
+    }
+
+    /// Filters out watched, dismissed, and disliked Movies/Series (and their 4K/FHD duplicate copies) for folder browsing.
+    func filteredUnwatched(
+        _ list: [StreamItem],
+        in section: LibrarySection,
+        tasteProfile: TasteProfile
+    ) -> [StreamItem] {
+        guard section != .live else { return list }
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        guard !hiddenIDs.isEmpty else { return list }
+        let hiddenCanonicals = OzStorefrontEngine.hiddenCanonicalKeys(
+            for: [section],
+            items: [section: items[section] ?? []],
+            tasteProfile: tasteProfile
+        )
+        return list.filter { item in
+            if hiddenIDs.contains("\(section.id)-\(item.id)") { return false }
+            if !hiddenCanonicals.isEmpty,
+               hiddenCanonicals.contains("\(section.id)-\(TitleDeduplicator.canonicalKey(for: item.name))") {
+                return false
+            }
+            return true
+        }
     }
 
     func stackedVariants(for item: StreamItem, in section: LibrarySection) -> [StreamVariant] {
@@ -1678,7 +1716,7 @@ final class IPTVStore {
     }
 
     private func tasteCacheSignature(_ t: TasteProfile) -> String {
-        "\(t.updatedAt.timeIntervalSince1970)|\(t.contentLanguages.joined(separator: ","))|\(t.preferredCountries.joined(separator: ","))|\(t.genres.joined(separator: ","))|\(t.excludedGenres.joined(separator: ","))|\(t.preferredEra)|\(t.minRating)|\(t.boostedCategoryKeys.count)|\(t.excludedCategoryKeys.count)|\(t.dismissedItemIDs.count)"
+        "\(t.updatedAt.timeIntervalSince1970)|\(t.contentLanguages.joined(separator: ","))|\(t.preferredCountries.joined(separator: ","))|\(t.genres.joined(separator: ","))|\(t.excludedGenres.joined(separator: ","))|\(t.preferredEra)|\(t.minRating)|\(t.boostedCategoryKeys.count)|\(t.excludedCategoryKeys.count)|\(t.dismissedItemIDs.count)|\(t.watchedItemIDs.count)|\(t.dislikedItemIDs.count)"
     }
 
     private func topTenCacheKey(
@@ -1925,11 +1963,13 @@ final class IPTVStore {
         anchorInfo: MediaInfoDetails? = nil,
         hiddenCategoryKeys: Set<String>,
         kidsMode: Bool,
+        tasteProfile: TasteProfile = .default,
         limit: Int = 14
     ) -> [StreamItem] {
         ensureV2CachesFresh()
         let infoSig = "\(anchorInfo?.genre ?? "")|\(anchorInfo?.director ?? "")|\(anchorInfo?.releaseYear ?? "")"
-        let cacheKey = "\(section.id)|\(anchor.id)|\(kidsMode ? 1 : 0)|\(limit)|\(infoSig)|\(hiddenCategoryKeys.count)"
+        let hiddenSig = "\(tasteProfile.watchedItemIDs.count)|\(tasteProfile.dismissedItemIDs.count)|\(tasteProfile.dislikedItemIDs.count)|\(tasteProfile.updatedAt.timeIntervalSince1970)"
+        let cacheKey = "\(section.id)|\(anchor.id)|\(kidsMode ? 1 : 0)|\(limit)|\(infoSig)|\(hiddenSig)|\(hiddenCategoryKeys.count)"
         if let cached = moreLikeThisCache[cacheKey] {
             return cached
         }
@@ -1942,6 +1982,7 @@ final class IPTVStore {
             mediaInfoCache: mediaInfoCache,
             hiddenCategoryKeys: hiddenCategoryKeys,
             kidsMode: kidsMode,
+            tasteProfile: tasteProfile,
             limit: limit
         )
         if moreLikeThisCache.count > 40 {
@@ -2072,6 +2113,27 @@ final class UserLibraryStore {
         knownSeriesEpisodeCounts = NewEpisodeRadarStore.loadKnownCounts(profilePrefix: p, defaults: defaults)
         newEpisodeAlerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
         syncFromICloud()
+        syncCompletedHistoryIntoWatchedIDs()
+    }
+
+    /// Ensures any Movie already completed in `watchHistory` is also recorded in `tasteProfile.watchedItemIDs`
+    /// so it stays hidden across charts, hubs, shelves, and category folders.
+    private func syncCompletedHistoryIntoWatchedIDs() {
+        var updated = tasteProfile
+        var changed = false
+        for entry in watchHistory where entry.section == .movies && entry.isCompleted {
+            if !updated.watchedItemIDs.contains(entry.id) {
+                updated.watchedItemIDs.append(entry.id)
+                changed = true
+            }
+        }
+        if updated.watchedItemIDs.count > 1000 {
+            updated.watchedItemIDs = Array(updated.watchedItemIDs.suffix(1000))
+            changed = true
+        }
+        if changed {
+            updateTasteProfile(updated)
+        }
     }
 
     // MARK: New Episode Radar
@@ -2173,6 +2235,7 @@ final class UserLibraryStore {
         knownSeriesEpisodeCounts = NewEpisodeRadarStore.loadKnownCounts(profilePrefix: p, defaults: defaults)
         newEpisodeAlerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
         syncFromICloud()
+        syncCompletedHistoryIntoWatchedIDs()
     }
 
     @discardableResult
@@ -2554,8 +2617,8 @@ final class UserLibraryStore {
         let entryID = "\(section.id)-\(item.id)"
         if !updated.watchedItemIDs.contains(entryID) {
             updated.watchedItemIDs.append(entryID)
-            if updated.watchedItemIDs.count > 300 {
-                updated.watchedItemIDs = Array(updated.watchedItemIDs.suffix(300))
+            if updated.watchedItemIDs.count > 1000 {
+                updated.watchedItemIDs = Array(updated.watchedItemIDs.suffix(1000))
             }
         }
         updated.dismissedItemIDs.removeAll { $0 == entryID }
@@ -2817,11 +2880,27 @@ final class UserLibraryStore {
         saveHistory(syncCloud: shouldSyncTopShelf)
 
         if let updatedEntry = historyEntry(for: item.id, in: section),
-           updatedEntry.isCompleted,
-           isWatchLater(item, in: section) {
-            watchLater = WatchLaterList.removing(in: watchLater, section: section, itemID: item.id)
-            watchLaterUpdatedAt = .now
-            saveWatchLater(syncCloud: true)
+           updatedEntry.isCompleted {
+            if isWatchLater(item, in: section) {
+                watchLater = WatchLaterList.removing(in: watchLater, section: section, itemID: item.id)
+                watchLaterUpdatedAt = .now
+                saveWatchLater(syncCloud: true)
+            }
+            // Automatically mark finished movies (and finished series with no remaining episode) as watched so they hide everywhere
+            if section == .movies || (section == .series && nextEpisode == nil) {
+                let entryID = "\(section.id)-\(item.id)"
+                if !tasteProfile.watchedItemIDs.contains(entryID) {
+                    var updatedTaste = tasteProfile
+                    updatedTaste.watchedItemIDs.append(entryID)
+                    if updatedTaste.watchedItemIDs.count > 1000 {
+                        updatedTaste.watchedItemIDs = Array(updatedTaste.watchedItemIDs.suffix(1000))
+                    }
+                    if let catID = item.categoryID {
+                        updatedTaste.watchedCategoryKeys["\(section.id)-\(catID)", default: 0] += 1
+                    }
+                    updateTasteProfile(updatedTaste)
+                }
+            }
         }
 
         if var currentLastPlayed = lastPlayed, currentLastPlayed.id == "\(section.id)-\(item.id)",

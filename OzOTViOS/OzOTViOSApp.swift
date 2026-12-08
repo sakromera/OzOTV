@@ -1225,7 +1225,7 @@ private struct IOSRootView: View {
             if let cw = userStore.continueWatching.first {
                 return (cw.section, cw.item, cw.subtitle, cw)
             }
-            if let recent = store.homeRecentMovies(limit: 1).first?.primary {
+            if let recent = store.homeRecentMovies(limit: 1, tasteProfile: userStore.tasteProfile).first?.primary {
                 return (.movies, recent, t("Movies"), nil)
             }
             return nil
@@ -2760,7 +2760,13 @@ private struct IOSCategoryItemsView: View {
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
     private var displayedItems: [StreamItem] {
-        let base = section == .live ? allItems : store.stackedGroups(in: section, categoryID: category.id).map(\.primary)
+        let base: [StreamItem]
+        if section == .live {
+            base = allItems
+        } else {
+            let stacked = store.stackedGroups(in: section, categoryID: category.id).map(\.primary)
+            base = store.filteredUnwatched(stacked, in: section, tasteProfile: userStore.tasteProfile)
+        }
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = query.isEmpty ? base : base.filter { $0.name.localizedStandardContains(query) }
         guard section != .live else { return filtered }

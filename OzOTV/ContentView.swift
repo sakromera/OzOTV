@@ -654,7 +654,7 @@ struct ContentView: View {
                                     if let hub = store.smartHubs(hiddenCategoryKeys: userStore.hiddenCategoryKeys, kidsMode: userStore.activeProfile.isKids, tasteProfile: userStore.tasteProfile).first {
                                         return .recommendation("hub-\(hub.hub.id)")
                                     }
-                                    if let movie = store.homeRecentMovies(limit: 14).first {
+                                    if let movie = store.homeRecentMovies(limit: 14, tasteProfile: userStore.tasteProfile).first {
                                         return .recommendation("movie-\(movie.primary.id)")
                                     }
                                     return nil
@@ -1623,7 +1623,8 @@ struct ContentView: View {
                     section: .series,
                     anchorInfo: store.mediaInfoCache["\(LibrarySection.series.id)-\(series.id)"],
                     hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                    kidsMode: userStore.activeProfile.isKids
+                    kidsMode: userStore.activeProfile.isKids,
+                    tasteProfile: userStore.tasteProfile
                 ),
                 onSelectRelated: { related in
                     select(related, in: .series, queue: [related])
@@ -1688,7 +1689,8 @@ struct ContentView: View {
                     section: .movies,
                     anchorInfo: store.mediaInfoCache["\(LibrarySection.movies.id)-\(movie.id)"],
                     hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                    kidsMode: userStore.activeProfile.isKids
+                    kidsMode: userStore.activeProfile.isKids,
+                    tasteProfile: userStore.tasteProfile
                 ),
                 onSelectRelated: { related in
                     select(related, in: .movies, queue: [related])
@@ -2294,7 +2296,7 @@ struct ContentView: View {
                 kidsMode: userStore.activeProfile.isKids,
                 tasteProfile: userStore.tasteProfile
             )
-        let recentMovies = (pickedRecs.isEmpty && !isHomeCurating) ? store.homeRecentMovies(limit: 14) : []
+        let recentMovies = (pickedRecs.isEmpty && !isHomeCurating) ? store.homeRecentMovies(limit: 14, tasteProfile: userStore.tasteProfile) : []
 
         let isHomeStageCompact: Bool = {
             guard let target = focusedHomeTarget else { return false }
@@ -3057,7 +3059,7 @@ struct ContentView: View {
                 }
             } else if key.hasPrefix("movie-") {
                 let id = String(key.dropFirst("movie-".count))
-                if let group = store.homeRecentMovies(limit: 14).first(where: { $0.primary.id == id }) {
+                if let group = store.homeRecentMovies(limit: 14, tasteProfile: userStore.tasteProfile).first(where: { $0.primary.id == id }) {
                     focusedStageItem = FocusedStageItem(
                         section: .movies,
                         item: group.primary,

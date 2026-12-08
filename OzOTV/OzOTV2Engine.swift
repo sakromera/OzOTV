@@ -271,6 +271,12 @@ nonisolated enum SmartHubCatalog {
         let adultTokens = ["xxx", "adult", "18+", "+18", "porn", "erotic", "nsfw"]
         let excludedCatSet = Set(tasteProfile.excludedCategoryKeys)
         let boostedCatSet = Set(tasteProfile.boostedCategoryKeys)
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        let hiddenCanonicals = OzStorefrontEngine.hiddenCanonicalKeys(
+            for: [.movies, .series],
+            items: items,
+            tasteProfile: tasteProfile
+        )
         let prefLangs = tasteProfile.contentLanguages
         let prefLangSet = Set(prefLangs)
         let prefCountrySet = Set(tasteProfile.preferredCountries)
@@ -316,7 +322,11 @@ nonisolated enum SmartHubCatalog {
 
                     var detectedLang: String?
                     var bonus = 0
+                    let dedupKey = "\(sec.id)-\(TitleDeduplicator.canonicalKey(for: item.name))"
                     if sec != .live {
+                        if hiddenIDs.contains("\(sec.id)-\(item.id)") || hiddenCanonicals.contains(dedupKey) {
+                            continue
+                        }
                         if kidsMode && !RecommendationEngine.isKidsCategory(haystack) { continue }
                         if !tasteProfile.excludedGenres.isEmpty,
                            RecommendationEngine.matchedGenre(in: haystack, preferredGenres: tasteProfile.excludedGenres) != nil {
@@ -341,7 +351,6 @@ nonisolated enum SmartHubCatalog {
                         guard RecommendationEngine.matchesEra(year, preferredEra: tasteProfile.preferredEra) else { continue }
                     }
 
-                    let dedupKey = "\(sec.id)-\(TitleDeduplicator.canonicalKey(for: item.name))"
                     guard seenKeys.insert(dedupKey).inserted else { continue }
 
                     if let catKey, boostedCatSet.contains(catKey) { bonus += 4 }
@@ -901,6 +910,27 @@ nonisolated enum OzStorefrontEngine {
     private static let adultTokens = ["xxx", "adult", "18+", "+18", "porn", "erotic", "nsfw"]
     private static let kidsTokens = ["kids", "family", "animation", "cartoon", "disney", "pixar", "nickelodeon", "أطفال", "كرتون", "عائل"]
 
+    /// Collects canonical title keys (`"\(section.id)-\(canonicalKey)"`) for every watched, dismissed, or disliked
+    /// VOD title so duplicate streams (e.g. 4K + FHD copies) are hidden uniformly across charts, hubs, shelves, and folders.
+    static func hiddenCanonicalKeys(
+        for sections: [LibrarySection],
+        items: [LibrarySection: [StreamItem]],
+        tasteProfile: TasteProfile
+    ) -> Set<String> {
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        guard !hiddenIDs.isEmpty else { return [] }
+        var keys: Set<String> = []
+        for sec in sections where sec != .live {
+            for item in items[sec] ?? [] {
+                if hiddenIDs.contains("\(sec.id)-\(item.id)") {
+                    let canon = TitleDeduplicator.canonicalKey(for: item.name)
+                    if !canon.isEmpty { keys.insert("\(sec.id)-\(canon)") }
+                }
+            }
+        }
+        return keys
+    }
+
     private static func isSafe(
         item: StreamItem,
         section: LibrarySection,
@@ -937,7 +967,8 @@ nonisolated enum OzStorefrontEngine {
     ) -> [TopTenEntry] {
         let excludedCats = Set(tasteProfile.excludedCategoryKeys)
         let boostedCats = Set(tasteProfile.boostedCategoryKeys)
-        let dismissed = Set(tasteProfile.dismissedItemIDs)
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        let hiddenCanonicals = OzStorefrontEngine.hiddenCanonicalKeys(for: sections, items: items, tasteProfile: tasteProfile)
         let explicitLangs = tasteProfile.contentLanguages
         let explicitLangSet = Set(explicitLangs)
         let preferredCountrySet = Set(tasteProfile.preferredCountries)
@@ -966,7 +997,11 @@ nonisolated enum OzStorefrontEngine {
 
             for item in raw {
                 let entryID = "\(sec.id)-\(item.id)"
-                if dismissed.contains(entryID) { continue }
+                if hiddenIDs.contains(entryID) { continue }
+                if !hiddenCanonicals.isEmpty,
+                   hiddenCanonicals.contains("\(sec.id)-\(TitleDeduplicator.canonicalKey(for: item.name))") {
+                    continue
+                }
                 let catName = item.categoryID.flatMap { catNameMap[$0] } ?? ""
                 let catLower = item.categoryID.flatMap { catLowerMap[$0] } ?? ""
                 guard isSafe(
@@ -1086,7 +1121,8 @@ nonisolated enum OzStorefrontEngine {
         maxPerShelf: Int = 16
     ) -> [EditorialShelf] {
         let excludedCats = Set(tasteProfile.excludedCategoryKeys)
-        let dismissed = Set(tasteProfile.dismissedItemIDs)
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        let hiddenCanonicals = OzStorefrontEngine.hiddenCanonicalKeys(for: sections, items: items, tasteProfile: tasteProfile)
         let explicitLangs = tasteProfile.contentLanguages
         let explicitLangSet = Set(explicitLangs)
         let preferredCountrySet = Set(tasteProfile.preferredCountries)
@@ -1126,7 +1162,9 @@ nonisolated enum OzStorefrontEngine {
 
             for item in raw {
                 let entryID = "\(sec.id)-\(item.id)"
-                if dismissed.contains(entryID) { continue }
+                if hiddenIDs.contains(entryID) { continue }
+                let canonical = "\(sec.id)-\(TitleDeduplicator.canonicalKey(for: item.name))"
+                if !hiddenCanonicals.isEmpty && hiddenCanonicals.contains(canonical) { continue }
                 let catName = item.categoryID.flatMap { catNameMap[$0] } ?? ""
                 let catLower = item.categoryID.flatMap { catLowerMap[$0] } ?? ""
                 guard isSafe(
@@ -1164,7 +1202,6 @@ nonisolated enum OzStorefrontEngine {
                     continue
                 }
 
-                let canonical = "\(sec.id)-\(TitleDeduplicator.canonicalKey(for: item.name))"
                 let catKey = "\(sec.id)-\(item.categoryID ?? "none")"
                 let rating = item.rating ?? 0
                 let cand = ShelfCandidate(
@@ -1415,10 +1452,17 @@ nonisolated enum OzStorefrontEngine {
         mediaInfoCache: [String: MediaInfoDetails] = [:],
         hiddenCategoryKeys: Set<String>,
         kidsMode: Bool,
+        tasteProfile: TasteProfile = .default,
         limit: Int = 14
     ) -> [StreamItem] {
         guard section != .live, !items.isEmpty, limit > 0 else { return [] }
         let anchorCanonical = TitleDeduplicator.canonicalKey(for: anchor.name)
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        let hiddenCanonicals = OzStorefrontEngine.hiddenCanonicalKeys(
+            for: [section],
+            items: [section: items],
+            tasteProfile: tasteProfile
+        )
         let catMap = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.name.lowercased()) })
         let anchorCatLower = anchor.categoryID.flatMap { catMap[$0] } ?? ""
         let anchorGenreRaw = (anchorInfo?.genre ?? "").lowercased()
@@ -1445,18 +1489,20 @@ nonisolated enum OzStorefrontEngine {
 
         for candidate in pool {
             guard seenIDs.insert(candidate.id).inserted else { continue }
+            if hiddenIDs.contains("\(section.id)-\(candidate.id)") { continue }
             let catLower = candidate.categoryID.flatMap { catMap[$0] } ?? ""
             guard isSafe(
                 item: candidate,
                 section: section,
                 catLower: catLower,
                 hiddenCategoryKeys: hiddenCategoryKeys,
-                excludedCategoryKeys: [],
+                excludedCategoryKeys: Set(tasteProfile.excludedCategoryKeys),
                 kidsMode: kidsMode
             ) else { continue }
 
             let candCanonical = TitleDeduplicator.canonicalKey(for: candidate.name)
-            guard !candCanonical.isEmpty, candCanonical != anchorCanonical else { continue }
+            guard !candCanonical.isEmpty, candCanonical != anchorCanonical,
+                  !hiddenCanonicals.contains("\(section.id)-\(candCanonical)") else { continue }
 
             var score = 0.0
             if let anchorCID = anchor.categoryID, candidate.categoryID == anchorCID {
@@ -1519,8 +1565,19 @@ nonisolated enum OzStorefrontEngine {
         })
         let excludedCats = Set(tasteProfile.excludedCategoryKeys)
         let preferredCountrySet = Set(tasteProfile.preferredCountries)
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        let hiddenCanonicals = OzStorefrontEngine.hiddenCanonicalKeys(
+            for: [section],
+            items: [section: items],
+            tasteProfile: tasteProfile
+        )
 
         func allowed(_ item: StreamItem, categoryName: String, categoryLower: String) -> Bool {
+            if hiddenIDs.contains("\(section.id)-\(item.id)") { return false }
+            if !hiddenCanonicals.isEmpty,
+               hiddenCanonicals.contains("\(section.id)-\(TitleDeduplicator.canonicalKey(for: item.name))") {
+                return false
+            }
             guard isSafe(
                 item: item, section: section, catLower: categoryLower, hiddenCategoryKeys: hiddenCategoryKeys,
                 excludedCategoryKeys: excludedCats, kidsMode: kidsMode

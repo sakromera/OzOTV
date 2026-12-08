@@ -4615,6 +4615,13 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
             || minRating > 0 || preferredEra != "all" || contentMix != "balanced" || recency != "all" || dubSubPreference != "any"
     }
 
+    /// Entry IDs (`"\(section.id)-\(item.id)"`) that must be hidden across all discovery, chart, hub, and browse views.
+    var hiddenVODEntryIDs: Set<String> {
+        Set(dismissedItemIDs)
+            .union(watchedItemIDs)
+            .union(dislikedItemIDs)
+    }
+
     func summaryText(language: AppLanguage) -> String {
         var parts: [String] = []
         if !contentLanguages.isEmpty {
