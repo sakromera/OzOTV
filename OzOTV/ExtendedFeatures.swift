@@ -2525,6 +2525,7 @@ nonisolated struct HandoffPlaybackPayload: Codable, Equatable, Sendable {
     var seasonNumber: Int?
     var episodeNumber: Int?
     var sentAt: Date
+    var seriesItem: StreamItem? = nil
 
     var playbackURL: URL? { URL(string: playbackURLString) }
 }

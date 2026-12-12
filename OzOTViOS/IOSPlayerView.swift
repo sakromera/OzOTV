@@ -718,12 +718,16 @@ struct IOSPlayerView: View {
                         }
                         .accessibilityLabel(t("Send to Apple TV"))
                     } else {
+                        Button {
+                            showSendToTVSheet = true
+                        } label: {
+                            Image(systemName: "appletv.fill")
+                                .font(.body.weight(.semibold))
+                                .frame(width: 34, height: 34)
+                        }
+                        .accessibilityLabel(t("Send to Apple TV"))
+
                         Menu {
-                            Button {
-                                showSendToTVSheet = true
-                            } label: {
-                                Label(t("Send to Apple TV"), systemImage: "appletv.fill")
-                            }
                             if pipController != nil {
                                 Button {
                                     if isPiPActive {
@@ -2324,23 +2328,52 @@ struct IOSPlayerView: View {
 
     @ViewBuilder
     private var sendToTVSheet: some View {
-        if let currentURL = urlProvider(currentItem) ?? currentItem.directSource {
-            SendToAppleTVSheet(
-                payload: HandoffPlaybackPayload(
-                    item: currentItem,
-                    section: session.section,
-                    playbackURLString: currentURL.absoluteString,
-                    positionSeconds: isLive ? 0 : currentSeconds,
-                    senderName: UIDevice.current.name,
-                    seriesTitle: session.parentSeries?.name,
-                    seasonNumber: session.seasonNumber.flatMap(Int.init),
-                    episodeNumber: currentItem.episodeNumber,
-                    sentAt: .now
-                ),
-                onSent: {
-                    player.pause()
+        // Always prefer a remote stream URL for Apple TV handoff so offline local `file://` downloads still play on TV
+        let remoteURL = store.playbackURL(
+            for: currentItem,
+            section: session.section,
+            server: credentials.server,
+            username: credentials.username,
+            password: credentials.password
+        )
+        let candidateURL = [remoteURL, urlProvider(currentItem), currentItem.directSource]
+            .compactMap { $0 }
+            .first { !$0.isFileURL }
+
+        return Group {
+            if let handoffURL = candidateURL {
+                SendToAppleTVSheet(
+                    payload: HandoffPlaybackPayload(
+                        item: currentItem,
+                        section: session.section,
+                        playbackURLString: handoffURL.absoluteString,
+                        positionSeconds: isLive ? 0 : currentSeconds,
+                        senderName: UIDevice.current.name,
+                        seriesTitle: session.parentSeries?.name,
+                        seasonNumber: session.seasonNumber.flatMap(Int.init),
+                        episodeNumber: currentItem.episodeNumber,
+                        sentAt: .now,
+                        seriesItem: session.parentSeries
+                    ),
+                    onSent: {
+                        saveProgress(force: true)
+                        player.pause()
+                    }
+                )
+            } else {
+                NavigationStack {
+                    ContentUnavailableView(
+                        t("Unable to Send to Apple TV"),
+                        systemImage: "appletv.fill",
+                        description: Text(t("Connect your provider to hand off locally downloaded streams to Apple TV."))
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button(t("Done")) { showSendToTVSheet = false }
+                        }
+                    }
                 }
-            )
+            }
         }
     }
 

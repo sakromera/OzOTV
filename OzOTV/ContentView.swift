@@ -466,16 +466,32 @@ struct ContentView: View {
 
     private func handleIncomingHandoff(_ payload: HandoffPlaybackPayload) {
         var playable = payload.item
-        if playable.directSource == nil, let url = payload.playbackURL {
+        if playable.directSource == nil, let url = payload.playbackURL, !url.isFileURL {
             playable.directSource = url
         }
         selectedPlaybackSection = payload.section
-        activePlaybackSeries = nil
         activeSeriesDetails = nil
         activeSeasonNumber = payload.seasonNumber.map(String.init)
         playbackStartOverrideSeconds = payload.positionSeconds > 3 ? payload.positionSeconds : nil
-        playbackQueue = payload.section == .live ? (store.items[.live] ?? [playable]) : [playable]
-        selectedItem = playable
+        if payload.section == .series {
+            let resolvedSeries: StreamItem? = payload.seriesItem
+                ?? payload.seriesTitle.flatMap { title in
+                    (store.items[.series] ?? []).first(where: { $0.name.caseInsensitiveCompare(title) == .orderedSame })
+                }
+            activePlaybackSeries = resolvedSeries
+            if let resolvedSeries {
+                playbackQueue = []
+                selectedItem = playable
+                loadSeriesQueueInBackground(for: resolvedSeries)
+            } else {
+                playbackQueue = [playable]
+                selectedItem = playable
+            }
+        } else {
+            activePlaybackSeries = nil
+            playbackQueue = payload.section == .live ? (store.items[.live] ?? [playable]) : [playable]
+            selectedItem = playable
+        }
     }
 
     private func toggleFavourite(_ item: StreamItem, in section: LibrarySection) {

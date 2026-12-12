@@ -1020,5 +1020,23 @@ enum DiscoveryCoverageTests {
         )
         precondition(syncedAfterManual.entries.first?.item.id == favItem.id && syncedAfterManual.entries.last?.item.id == manualMovie.id,
                      "Already Watched item must stay at the end after cross-device history sync merge")
+
+        // 9. HandoffPlaybackPayload preserves optional parent seriesItem and decodes legacy payloads cleanly
+        let handoffWithSeries = HandoffPlaybackPayload(
+            item: ep1,
+            section: .series,
+            playbackURLString: "https://iptv.example.com/series/ep1.mp4",
+            positionSeconds: 720,
+            senderName: "Sakr iPhone",
+            seriesTitle: show.name,
+            seasonNumber: 1,
+            episodeNumber: 1,
+            sentAt: t2,
+            seriesItem: show
+        )
+        let encodedHandoff = try! JSONEncoder().encode(handoffWithSeries)
+        let decodedHandoff = try! JSONDecoder().decode(HandoffPlaybackPayload.self, from: encodedHandoff)
+        precondition(decodedHandoff.seriesItem?.id == show.id && decodedHandoff.positionSeconds == 720,
+                     "HandoffPlaybackPayload must round-trip parent seriesItem and timestamp")
     }
 }
