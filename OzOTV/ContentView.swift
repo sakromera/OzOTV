@@ -29,6 +29,7 @@ struct ContentView: View {
     @State private var storefrontLastFolderBySection: [LibrarySection: String] = [:]
     @State private var storefrontLastItemBySection: [LibrarySection: String] = [:]
     @State private var contentFocusTrigger: Int = 0
+    @State private var keepFocusInNavBar = false
     @State private var showingDiscover = false
     @State private var multiViewSeedChannels: [StreamItem] = []
     @State private var isConciergePlayback = false
@@ -102,6 +103,7 @@ struct ContentView: View {
     @FocusState private var focusedSearchField: Bool
     @FocusState private var focusedHomeTarget: HomeFocusTarget?
     @FocusState private var focusedFavouriteID: String?
+    @FocusState private var focusedMyStuffPrimary: Bool
     @FocusState private var focusedPostWatchAction: PostWatchAction?
 
     init(pendingDeepLink: Binding<TopShelfPlayPayload?> = .constant(nil)) {
@@ -389,8 +391,10 @@ struct ContentView: View {
     private func handleSidebarSelection(_ dest: TVSidebarDestination) {
         switch dest {
         case .search:
+            keepFocusInNavBar = false
             showingSearchOverlay = true
         case .home:
+            keepFocusInNavBar = true
             selectedSection = nil
             showingDiscover = false
             showingMyStuff = false
@@ -400,6 +404,7 @@ struct ContentView: View {
             showingSearchOverlay = false
             searchText = ""
         case .discover:
+            keepFocusInNavBar = true
             showingSearchOverlay = false
             selectedSection = nil
             showingMyStuff = false
@@ -411,6 +416,7 @@ struct ContentView: View {
                 userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings), force: true)
             }
         case .liveTV:
+            keepFocusInNavBar = true
             showingSearchOverlay = false
             showingDiscover = false
             showingMyStuff = false
@@ -419,6 +425,7 @@ struct ContentView: View {
             showingWatchHistory = false
             selectedSection = .live
         case .movies:
+            keepFocusInNavBar = true
             showingSearchOverlay = false
             showingDiscover = false
             showingMyStuff = false
@@ -427,6 +434,7 @@ struct ContentView: View {
             showingWatchHistory = false
             selectedSection = .movies
         case .series:
+            keepFocusInNavBar = true
             showingSearchOverlay = false
             showingDiscover = false
             showingMyStuff = false
@@ -435,6 +443,7 @@ struct ContentView: View {
             showingWatchHistory = false
             selectedSection = .series
         case .myStuff:
+            keepFocusInNavBar = true
             showingSearchOverlay = false
             showingDiscover = false
             selectedSection = nil
@@ -443,10 +452,13 @@ struct ContentView: View {
             showingWatchHistory = false
             showingMyStuff = true
         case .playSomething:
+            keepFocusInNavBar = false
             triggerPlaySomething(vibe: .surprise)
         case .profiles:
+            keepFocusInNavBar = false
             showingProfiles = true
         case .settings:
+            keepFocusInNavBar = false
             showingSearchOverlay = false
             showingAppSettings = true
         }
@@ -752,9 +764,12 @@ struct ContentView: View {
                         showSmartRecommendations: appSettings.showSmartRecommendations,
                         onSelect: handleSidebarSelection,
                         onMoveDown: {
+                            keepFocusInNavBar = false
                             if selectedSection != nil {
                                 contentFocusTrigger &+= 1
-                            } else if !showingMyStuff && !showingFavourites && !showingDownloads && !showingWatchHistory && !showingDiscover {
+                            } else if showingMyStuff {
+                                focusedMyStuffPrimary = true
+                            } else if !showingFavourites && !showingDownloads && !showingWatchHistory && !showingDiscover {
                                 let fallback: HomeFocusTarget? = {
                                     if let alert = userStore.newEpisodeAlerts.first { return .recommendation("newep-\(alert.seriesID)") }
                                     if let cw = userStore.continueWatching.first { return .continueWatching(cw.id) }
@@ -1993,6 +2008,7 @@ struct ContentView: View {
                     lastFocusedFolderID: $liveLastFocusedFolderID,
                     lastFocusedChannelID: $liveLastFocusedChannelID,
                     focusTrigger: contentFocusTrigger,
+                    autoFocusOnAppear: !keepFocusInNavBar,
                     resolvePlaybackURL: { ch in resolvePlaybackURL(for: ch, section: .live) },
                     onPlayFullscreen: { ch, queue in select(ch, in: .live, queue: queue) },
                     onOpenMultiView: { seeds in
@@ -2035,6 +2051,7 @@ struct ContentView: View {
                     lastFocusedFolderID: lastFolderBinding,
                     lastFocusedItemID: lastItemBinding,
                     focusTrigger: contentFocusTrigger,
+                    autoFocusOnAppear: !keepFocusInNavBar,
                     onUnlockHiddenCategories: { pinPromptMode = .unlockHiddenCategories },
                     onSelectItem: { sec, item, queue in select(item, in: sec, queue: queue) },
                     onToggleFavourite: { item, sec in toggleFavourite(item, in: sec) },
@@ -2053,6 +2070,7 @@ struct ContentView: View {
     }
 
     private func select(_ item: StreamItem, in section: LibrarySection, queue: [StreamItem], startFromBeginning: Bool = false) {
+        keepFocusInNavBar = false
         selectedPlaybackSection = section
         playbackStartOverrideSeconds = startFromBeginning ? 0 : nil
         if section == .series {
@@ -3052,7 +3070,9 @@ struct ContentView: View {
                         updateFocusedStage(for: target)
                         DispatchQueue.main.async {
                             verticalProxy.scrollTo(homeShelfID(for: target), anchor: .center)
-                            focusedHomeTarget = target
+                            if !keepFocusInNavBar {
+                                focusedHomeTarget = target
+                            }
                         }
                     }
                 }
@@ -3063,6 +3083,7 @@ struct ContentView: View {
         .focusSection()
         .onChange(of: focusedHomeTarget) { _, newValue in
             guard let newValue else { return }
+            keepFocusInNavBar = false
             lastFocusedHomeTarget = newValue
             stageFocusDebounceTask?.cancel()
             stageFocusDebounceTask = Task { @MainActor in
@@ -3560,6 +3581,7 @@ struct ContentView: View {
                             .font(.system(size: 21, weight: .semibold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
+                    .focused($focusedMyStuffPrimary)
 
                     Button {
                         showingMyStuff = false

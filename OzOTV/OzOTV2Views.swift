@@ -848,7 +848,14 @@ struct TVFloatingGlassNavBar: View {
                     let isSelected = activeDestination == item
                     let isFocused = focusedItem == item
                     Button {
+                        let staysInBar = item != .search && item != .playSomething && item != .profiles && item != .settings
                         onSelect(item)
+                        if staysInBar {
+                            focusedItem = item
+                            DispatchQueue.main.async {
+                                focusedItem = item
+                            }
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             if item == .search || item == .playSomething {
@@ -1619,6 +1626,7 @@ struct TVMediaStorefrontView: View {
     @Binding var lastFocusedFolderID: String?
     @Binding var lastFocusedItemID: String?
     var focusTrigger: Int = 0
+    var autoFocusOnAppear: Bool = true
     let onUnlockHiddenCategories: () -> Void
     let onSelectItem: (LibrarySection, StreamItem, [StreamItem]) -> Void
     let onToggleFavourite: (StreamItem, LibrarySection) -> Void
@@ -1840,7 +1848,9 @@ struct TVMediaStorefrontView: View {
                             if let targetID {
                                 DispatchQueue.main.async {
                                     proxy.scrollTo("mitem-\(targetID)", anchor: .center)
-                                    focusedCardKey = "cat-\(targetID)"
+                                    if autoFocusOnAppear {
+                                        focusedCardKey = "cat-\(targetID)"
+                                    }
                                 }
                             }
                         }
@@ -1987,7 +1997,9 @@ struct TVMediaStorefrontView: View {
                     if let target {
                         DispatchQueue.main.async {
                             proxy.scrollTo("mfolder-\(target)", anchor: .center)
-                            focusedFolderID = target
+                            if autoFocusOnAppear {
+                                focusedFolderID = target
+                            }
                         }
                     }
                 }
@@ -2183,6 +2195,7 @@ struct TVLiveBroadcastDeskView: View {
     @Binding var lastFocusedFolderID: String?
     @Binding var lastFocusedChannelID: String?
     var focusTrigger: Int = 0
+    var autoFocusOnAppear: Bool = true
     let resolvePlaybackURL: (StreamItem) -> URL?
     let onPlayFullscreen: (StreamItem, [StreamItem]) -> Void
     let onOpenMultiView: ([StreamItem]) -> Void
@@ -2848,7 +2861,9 @@ struct TVLiveBroadcastDeskView: View {
                 if let restore = lastFocusedFolderID, categories.contains(where: { $0.id == restore }) {
                     DispatchQueue.main.async {
                         proxy.scrollTo("folder-\(restore)", anchor: .center)
-                        focusedFolderID = restore
+                        if autoFocusOnAppear {
+                            focusedFolderID = restore
+                        }
                     }
                 }
             }
@@ -2972,7 +2987,9 @@ struct TVLiveBroadcastDeskView: View {
                 if let target {
                     DispatchQueue.main.async {
                         proxy.scrollTo("ch-\(target)", anchor: .center)
-                        focusedChannelID = target
+                        if autoFocusOnAppear {
+                            focusedChannelID = target
+                        }
                     }
                 }
             }
