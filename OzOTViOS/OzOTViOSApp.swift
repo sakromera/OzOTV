@@ -1245,8 +1245,9 @@ private struct IOSRootView: View {
                     Button {
                         showingFavouritesSheet = true
                     } label: {
-                        Image(systemName: "heart.fill").foregroundStyle(.pink)
+                        Image(systemName: "bookmark.fill").foregroundStyle(activeTheme.accent)
                     }
+                    .accessibilityLabel(t("My List"))
                 }
                 Button {
                     showingProviderSheet = true
@@ -1573,7 +1574,7 @@ private struct IOSRootView: View {
                                         .font(.caption.weight(.bold))
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
-                                    if let nowProg = store.xmltvPrograms(for: channel).flatMap({ EPGNowNext.resolve(from: $0, at: .now).current }) {
+                                    if let nowProg = store.currentProgram(for: channel) {
                                         Text(nowProg.title)
                                             .font(.caption2)
                                             .foregroundStyle(activeTheme.accent)

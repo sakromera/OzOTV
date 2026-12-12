@@ -2895,7 +2895,7 @@ struct TVLiveBroadcastDeskView: View {
                         let fav = userStore.isFavourite(channel, in: .live)
                         let isStage = stageChannel?.id == channel.id
                         let cachedNow = rowEPGCache[channel.id]?.current
-                            ?? store.xmltvPrograms(for: channel).flatMap { EPGNowNext.resolve(from: $0, at: .now).current }
+                            ?? store.currentProgram(for: channel)
                         Button {
                             lastFocusedChannelID = channel.id
                             stopPreview()

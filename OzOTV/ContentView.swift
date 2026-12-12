@@ -723,11 +723,13 @@ struct ContentView: View {
             showingMyStuff = false
         } else if showingFavourites {
             showingFavourites = false
+            showingMyStuff = true
         } else if showingWatchHistory {
             showingWatchHistory = false
             showingMyStuff = true
         } else if showingDownloads {
             showingDownloads = false
+            showingMyStuff = true
         } else if showingAppSettings {
             showingAppSettings = false
         } else if showingSearchOverlay {
@@ -2754,7 +2756,7 @@ struct ContentView: View {
                                                                 .font(.system(size: 20, weight: .bold, design: .rounded))
                                                                 .foregroundStyle(.white)
                                                                 .lineLimit(1)
-                                                            if let nowProg = store.xmltvPrograms(for: channel).flatMap({ EPGNowNext.resolve(from: $0, at: .now).current }) {
+                                                            if let nowProg = store.currentProgram(for: channel) {
                                                                 Text(nowProg.title)
                                                                     .font(.system(size: 15, weight: .medium))
                                                                     .foregroundStyle(activeTheme.accent)
@@ -4007,13 +4009,14 @@ struct ContentView: View {
             HStack(spacing: 18) {
                 Button {
                     showingFavourites = false
+                    showingMyStuff = true
                 } label: {
-                    Label(t("Home"), systemImage: "chevron.left")
+                    Label(t("My Stuff"), systemImage: "chevron.left")
                         .font(.system(size: 26, weight: .semibold))
                 }
                 .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
 
-                Text(t("Favourites"))
+                Label(t("My List"), systemImage: "bookmark.fill")
                     .font(.system(size: 40, weight: .bold, design: .rounded))
                     .lineLimit(1)
 
@@ -4027,9 +4030,9 @@ struct ContentView: View {
 
             if favouriteEntries.isEmpty {
                 ContentUnavailableView(
-                    t("No favourites yet"),
-                    systemImage: "heart.fill",
-                    description: Text(t("Tap the heart button in the player or series view, or press and hold Select on any title."))
+                    t("My List is empty"),
+                    systemImage: "bookmark.fill",
+                    description: Text(t("Tap Add to My List in the player or details view, or press and hold Select on any title."))
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -4099,7 +4102,7 @@ struct ContentView: View {
                                                     Button(role: .destructive) {
                                                         toggleFavourite(fav.item, in: fav.section)
                                                     } label: {
-                                                        Label(t("Remove from Favourites"), systemImage: "heart.slash")
+                                                        Label(t("Remove from My List"), systemImage: "bookmark.slash")
                                                     }
                                                 }
                                             }
@@ -4137,8 +4140,9 @@ struct ContentView: View {
             HStack(spacing: 18) {
                 Button {
                     showingDownloads = false
+                    showingMyStuff = true
                 } label: {
-                    Label(t("Home"), systemImage: "chevron.left")
+                    Label(t("My Stuff"), systemImage: "chevron.left")
                         .font(.system(size: 26, weight: .semibold))
                 }
                 .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))

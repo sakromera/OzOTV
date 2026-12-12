@@ -260,7 +260,7 @@ final class IPTVStore {
                 lowDataActive: lowDataActive
             )
             if !lowDataActive {
-                ensureSmartEPGReady(credentials: clean, forceRefresh: forceRefresh)
+                ensureSmartEPGReady(credentials: clean, forceRefresh: forceRefresh, initialDelaySeconds: forceRefresh ? 0 : 1.5)
             }
         }
     }
@@ -437,7 +437,8 @@ final class IPTVStore {
     func ensureSmartEPGReady(
         credentials: ProviderCredentials,
         preferredLanguages: [String] = [],
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        initialDelaySeconds: Double = 0
     ) {
         guard !isDemoMode, !(items[.live]?.isEmpty ?? true) else { return }
         let clean = credentials.normalized
@@ -483,6 +484,11 @@ final class IPTVStore {
         xmltvLoadTask = Task { [weak self] in
             defer {
                 Task { @MainActor in self?.isLoadingXMLTV = false }
+            }
+
+            if initialDelaySeconds > 0 {
+                try? await Task.sleep(for: .milliseconds(Int(initialDelaySeconds * 1000)))
+                guard !Task.isCancelled else { return }
             }
 
             // Off-main-thread Cold-Launch Disk Cache Hit (zero main-thread JSON decode stall)
@@ -646,6 +652,8 @@ final class IPTVStore {
             self.liveItemByStreamOrID = computed.1
             self.linkedEPGChannelByStreamID = computed.2
             if let enrichedLive = computed.3 {
+                self.itemsByIDCache.removeValue(forKey: .live)
+                self.itemsByCategoryCache.removeValue(forKey: .live)
                 self.items[.live] = enrichedLive
             }
             self.cachedPrimaryEPGIndex = computed.4
@@ -1017,7 +1025,7 @@ final class IPTVStore {
         return programs.map { $0.shifted(byMinutes: delta) }
     }
 
-    func xmltvPrograms(for item: StreamItem) -> [EPGProgram]? {
+    private func rawXMLTVPrograms(for item: StreamItem) -> [EPGProgram]? {
         guard !xmltvPrograms.isEmpty else { return nil }
         let linkedID: String?
         if manualEPGOverrides.isEmpty {
@@ -1031,14 +1039,25 @@ final class IPTVStore {
         }
         if let linkedID {
             guard let matched = xmltvPrograms[linkedID], !matched.isEmpty else { return nil }
-            return applyOffset(matched, for: item)
+            return matched
         }
         // Once SmartEPGLinker has indexed the catalog, unlinked streams have no match — skip fallback regexes on UI scroll
         guard linkedEPGChannelByStreamID.isEmpty else { return nil }
-        guard let matched = EPGChannelMatcher.matchPrograms(for: item, in: xmltvPrograms, linkedChannelID: nil) else {
-            return nil
-        }
+        return EPGChannelMatcher.matchPrograms(for: item, in: xmltvPrograms, linkedChannelID: nil)
+    }
+
+    func xmltvPrograms(for item: StreamItem) -> [EPGProgram]? {
+        guard let matched = rawXMLTVPrograms(for: item) else { return nil }
         return applyOffset(matched, for: item)
+    }
+
+    /// Zero-allocation current-program lookup for Live TV grids/shelves — shifts the query timestamp instead of copying every program array.
+    func currentProgram(for item: StreamItem, at date: Date = .now) -> EPGProgram? {
+        guard let matched = rawXMLTVPrograms(for: item) else { return nil }
+        let delta = effectiveEPGOffsetMinutes(for: item)
+        let queryDate = delta == 0 ? date : date.addingTimeInterval(TimeInterval(-delta * 60))
+        guard let found = EPGNowNext.resolve(from: matched, at: queryDate).current else { return nil }
+        return delta == 0 ? found : found.shifted(byMinutes: delta)
     }
 
     /// O(1) lookup against the background-built VOD movie title index (never scans catalog on main thread).

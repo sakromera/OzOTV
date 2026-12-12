@@ -4015,17 +4015,24 @@ final class OzArtworkCache {
         imageCache.countLimit = 450
         imageCache.totalCostLimit = 72 * 1024 * 1024
 
+        let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let artworkDiskCacheDir = cachesDir.appendingPathComponent("ozotv-artwork-urlcache-v1", isDirectory: true)
+
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 9
         config.timeoutIntervalForResource = 16
         config.requestCachePolicy = .returnCacheDataElseLoad
+        config.urlCache = URLCache(
+            memoryCapacity: 16 * 1024 * 1024,
+            diskCapacity: 150 * 1024 * 1024,
+            directory: artworkDiskCacheDir
+        )
         config.httpAdditionalHeaders = [
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) OzOTV/3.0"
         ]
         session = URLSession(configuration: config)
 
-        let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
         posterMapFileURL = cachesDir.appendingPathComponent("ozotv-imdb-posters-v1.json")
         if let data = try? Data(contentsOf: posterMapFileURL),
            let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
