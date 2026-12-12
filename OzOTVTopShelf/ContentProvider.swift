@@ -426,13 +426,13 @@ final class ContentProvider: TVTopShelfContentProvider {
     }
 
     private static func imageCacheToken(for url: URL) -> String {
-        // FNV-1a 32-bit hash + v3 salt so HeadBoard immediately invalidates previously cached zoomed/stale bitmaps
+        // FNV-1a 32-bit hash + v4 salt so HeadBoard immediately invalidates previously cached grey/zoomed bitmaps
         var hash: UInt32 = 2_166_136_261
         for byte in url.absoluteString.utf8 {
             hash ^= UInt32(byte)
             hash &*= 16_777_619
         }
-        return "v3-" + String(hash, radix: 16)
+        return "v4-" + String(hash, radix: 16)
     }
 
     private static func cleanupLegacyCacheFiles() {

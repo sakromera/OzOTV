@@ -2844,7 +2844,7 @@ actor TopShelfArtworkResolver {
         let query: Query?
     }
 
-    private static func imageDimensions(from data: Data) -> (width: Int, height: Int)? {
+    private static func imageProperties(from data: Data) -> (width: Int, height: Int, hasAlpha: Bool)? {
         guard !data.isEmpty,
               let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
@@ -2853,7 +2853,8 @@ actor TopShelfArtworkResolver {
               w > 0, h > 0 else {
             return nil
         }
-        return (w, h)
+        let hasAlpha = (props[kCGImagePropertyHasAlpha] as? Bool) ?? false
+        return (w, h, hasAlpha)
     }
 
     func verifyReachableHTTPS(
@@ -2882,7 +2883,7 @@ actor TopShelfArtworkResolver {
             urlValidityCache[key] = false
             return nil
         }
-        if aspect != .any, let dims = Self.imageDimensions(from: data) {
+        if aspect != .any, let dims = Self.imageProperties(from: data) {
             let ratio = Double(dims.width) / Double(dims.height)
             switch aspect {
             case .portraitPoster:
@@ -2892,8 +2893,10 @@ actor TopShelfArtworkResolver {
                     return nil
                 }
             case .squareIcon:
-                // Only accept true square (1:1) icons for `.square` Live Now cards; wide wordmarks fall through to brand icon lookup
-                if ratio > 1.25 || ratio < 0.80 || min(dims.width, dims.height) < 120 {
+                // Reject non-square AND transparent edge-to-edge PNG cutouts (they render grey & zoomed on tvOS HeadBoard);
+                // opaque padded 1:1 tiles (e.g. App Store mzstatic.com icons or opaque JPEGs) render crisp and full-color.
+                let isOfficialAppIcon = (safe.host?.lowercased().contains("mzstatic.com") ?? false)
+                if ratio > 1.25 || ratio < 0.80 || min(dims.width, dims.height) < 120 || (!isOfficialAppIcon && dims.hasAlpha) {
                     urlValidityCache[key] = false
                     return nil
                 }
@@ -3140,6 +3143,17 @@ actor TopShelfArtworkResolver {
                     )
 
                     if isLive {
+                        // Priority 1: Keep already-resolved official opaque 1:1 App Store brand icon
+                        if let existing = entry.artworkURL,
+                           existing.host?.lowercased().contains("mzstatic.com") == true,
+                           let verifiedOfficial = await self.verifyReachableHTTPS(existing, aspect: .squareIcon, session: session) {
+                            return (idx, verifiedOfficial, validBackdrop)
+                        }
+                        // Priority 2: Official full-color padded 512x512 network brand icon (beIN, Rotana, MBC, OSN, etc.)
+                        if let brandIcon = await self.resolveChannelBrandIconURL(channelName: entry.title, session: session) {
+                            return (idx, brandIcon, validBackdrop)
+                        }
+                        // Priority 3: Opaque 1:1 HTTPS logo from provider or iptv-org (rejecting transparent edge-to-edge cutouts)
                         var validArtwork = await self.verifyReachableHTTPS(
                             entry.artworkURL,
                             aspect: .squareIcon,
@@ -3148,9 +3162,6 @@ actor TopShelfArtworkResolver {
                         if validArtwork == nil,
                            let logo = ChannelLogoCatalog.lookup(name: entry.title, in: logoIndex) {
                             validArtwork = await self.verifyReachableHTTPS(logo, aspect: .squareIcon, session: session)
-                        }
-                        if validArtwork == nil {
-                            validArtwork = await self.resolveChannelBrandIconURL(channelName: entry.title, session: session)
                         }
                         return (idx, validArtwork, validBackdrop)
                     }

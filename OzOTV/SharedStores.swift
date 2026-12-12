@@ -3726,10 +3726,10 @@ final class UserLibraryStore {
                             }
                         }
                     }
-                    // Also pick up iptv-org enriched logo if live artwork was updated after initial sync
-                    if let updatedLive = resolvedStore.items[.live]?.first(where: { $0.id == target.item.id }),
-                       let updatedArt = updatedLive.artwork,
-                       enriched[idx].artworkURL != updatedArt {
+                    // Only backfill live artwork if Pass 1 couldn't resolve a verified brand icon (never clobber mzstatic.com icons with raw transparent PNGs)
+                    if enriched[idx].artworkURL == nil,
+                       let updatedLive = resolvedStore.item(withID: target.item.id, in: .live),
+                       let updatedArt = updatedLive.artwork {
                         enriched[idx].artworkURL = updatedArt
                         changed = true
                     }
