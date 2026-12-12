@@ -2340,37 +2340,35 @@ struct IOSPlayerView: View {
             .compactMap { $0 }
             .first { !$0.isFileURL }
 
-        return Group {
-            if let handoffURL = candidateURL {
-                SendToAppleTVSheet(
-                    payload: HandoffPlaybackPayload(
-                        item: currentItem,
-                        section: session.section,
-                        playbackURLString: handoffURL.absoluteString,
-                        positionSeconds: isLive ? 0 : currentSeconds,
-                        senderName: UIDevice.current.name,
-                        seriesTitle: session.parentSeries?.name,
-                        seasonNumber: session.seasonNumber.flatMap(Int.init),
-                        episodeNumber: currentItem.episodeNumber,
-                        sentAt: .now,
-                        seriesItem: session.parentSeries
-                    ),
-                    onSent: {
-                        saveProgress(force: true)
-                        player.pause()
-                    }
+        if let handoffURL = candidateURL {
+            SendToAppleTVSheet(
+                payload: HandoffPlaybackPayload(
+                    item: currentItem,
+                    section: session.section,
+                    playbackURLString: handoffURL.absoluteString,
+                    positionSeconds: isLive ? 0 : currentSeconds,
+                    senderName: UIDevice.current.name,
+                    seriesTitle: session.parentSeries?.name,
+                    seasonNumber: session.seasonNumber.flatMap(Int.init),
+                    episodeNumber: currentItem.episodeNumber,
+                    sentAt: .now,
+                    seriesItem: session.parentSeries
+                ),
+                onSent: {
+                    saveProgress(force: true)
+                    player.pause()
+                }
+            )
+        } else {
+            NavigationStack {
+                ContentUnavailableView(
+                    t("Unable to Send to Apple TV"),
+                    systemImage: "appletv.fill",
+                    description: Text(t("Connect your provider to hand off locally downloaded streams to Apple TV."))
                 )
-            } else {
-                NavigationStack {
-                    ContentUnavailableView(
-                        t("Unable to Send to Apple TV"),
-                        systemImage: "appletv.fill",
-                        description: Text(t("Connect your provider to hand off locally downloaded streams to Apple TV."))
-                    )
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button(t("Done")) { showSendToTVSheet = false }
-                        }
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(t("Done")) { showSendToTVSheet = false }
                     }
                 }
             }
