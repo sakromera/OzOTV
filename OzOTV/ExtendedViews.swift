@@ -841,8 +841,12 @@ struct TVGuideView: View {
 
     private func tvChannelListRow(_ channel: StreamItem) -> some View {
         let isSelected = activeTVChannel?.id == channel.id
-        let effectivePrograms = epgByChannel[channel.id] ?? store.xmltvPrograms(for: channel) ?? []
-        let nowNext = EPGNowNext.resolve(from: effectivePrograms, at: .now)
+        let currentProgram: EPGProgram? = {
+            if let cached = epgByChannel[channel.id] {
+                return EPGNowNext.resolve(from: cached, at: .now).current
+            }
+            return store.currentProgram(for: channel)
+        }()
         return Button {
             let url = store.playbackURL(
                 for: channel,
@@ -880,7 +884,7 @@ struct TVGuideView: View {
                         }
                     }
 
-                    if let current = nowNext.current {
+                    if let current = currentProgram {
                         Text(current.title)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(theme.accent)
@@ -1754,12 +1758,13 @@ struct EPGChannelOverrideSheet: View {
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 10) {
+                            let effectiveDelta = store.effectiveEPGOffsetMinutes(for: channel)
+                            let queryDate = effectiveDelta == 0 ? Date.now : Date.now.addingTimeInterval(TimeInterval(-effectiveDelta * 60))
                             ForEach(candidateDescriptors, id: \.id) { desc in
                                 let primaryName = desc.displayNames.first ?? desc.id
                                 let key = desc.id.lowercased()
-                                let effectiveDelta = store.effectiveEPGOffsetMinutes(for: channel)
-                                let shiftedList = (store.xmltvPrograms[key] ?? []).map { $0.shifted(byMinutes: effectiveDelta) }
-                                let liveNow = EPGNowNext.resolve(from: shiftedList, at: .now).current
+                                let rawCurrent = EPGNowNext.resolve(from: store.xmltvPrograms[key] ?? [], at: queryDate).current
+                                let liveNow = effectiveDelta == 0 ? rawCurrent : rawCurrent?.shifted(byMinutes: effectiveDelta)
                                 let isSelected = currentOverrideID?.lowercased() == key
 
                                 Button {
@@ -1965,12 +1970,13 @@ struct EPGChannelOverrideSheet: View {
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 12) {
+                            let effectiveDelta = store.effectiveEPGOffsetMinutes(for: channel)
+                            let queryDate = effectiveDelta == 0 ? Date.now : Date.now.addingTimeInterval(TimeInterval(-effectiveDelta * 60))
                             ForEach(candidateDescriptors, id: \.id) { desc in
                                 let primaryName = desc.displayNames.first ?? desc.id
                                 let key = desc.id.lowercased()
-                                let effectiveDelta = store.effectiveEPGOffsetMinutes(for: channel)
-                                let shiftedList = (store.xmltvPrograms[key] ?? []).map { $0.shifted(byMinutes: effectiveDelta) }
-                                let liveNow = EPGNowNext.resolve(from: shiftedList, at: .now).current
+                                let rawCurrent = EPGNowNext.resolve(from: store.xmltvPrograms[key] ?? [], at: queryDate).current
+                                let liveNow = effectiveDelta == 0 ? rawCurrent : rawCurrent?.shifted(byMinutes: effectiveDelta)
                                 let isSelected = currentOverrideID?.lowercased() == key
 
                                 Button {
