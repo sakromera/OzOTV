@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import zlib
 
@@ -1114,6 +1115,7 @@ nonisolated enum PublicEPGPackSelectionStore {
     ) {
         let sorted = ids.sorted()
         defaults.set(sorted, forKey: key)
+        ManualEPGOverrideStore.touchConfigUpdatedAt(defaults: defaults)
         cloud?.set(sorted, forKey: key)
         cloud?.synchronize()
     }
@@ -1122,6 +1124,19 @@ nonisolated enum PublicEPGPackSelectionStore {
 nonisolated enum ManualEPGOverrideStore {
     private static let key = "ozotv.manualEPGOverrides.v1"
     private static let offsetsKey = "ozotv.channelEPGOffsets.v1"
+    private static let configUpdatedAtKey = "ozotv.epgConfig.updatedAt.v1"
+
+    static func configUpdatedAt(defaults: UserDefaults = .standard) -> Date {
+        (defaults.object(forKey: configUpdatedAtKey) as? Date) ?? .distantPast
+    }
+
+    static func setConfigUpdatedAt(_ date: Date, defaults: UserDefaults = .standard) {
+        defaults.set(date, forKey: configUpdatedAtKey)
+    }
+
+    static func touchConfigUpdatedAt(defaults: UserDefaults = .standard) {
+        defaults.set(Date.now, forKey: configUpdatedAtKey)
+    }
 
     /// Builds a fingerprint key shared by `4K`/`UHD`/`FHD`/`HD`/`SD`/`Backup` sibling streams of the exact same channel, region, audio track, and timeshift.
     static func siblingGroupKey(for item: StreamItem, categoryName: String? = nil) -> String? {
@@ -1154,6 +1169,7 @@ nonisolated enum ManualEPGOverrideStore {
     ) {
         guard let data = try? JSONEncoder().encode(overrides) else { return }
         defaults.set(data, forKey: key)
+        touchConfigUpdatedAt(defaults: defaults)
         cloud?.set(data, forKey: key)
         cloud?.synchronize()
     }
@@ -1223,6 +1239,7 @@ nonisolated enum ManualEPGOverrideStore {
     ) {
         guard let data = try? JSONEncoder().encode(offsets) else { return }
         defaults.set(data, forKey: offsetsKey)
+        touchConfigUpdatedAt(defaults: defaults)
         cloud?.set(data, forKey: offsetsKey)
         cloud?.synchronize()
     }
@@ -1918,6 +1935,8 @@ nonisolated struct UserProfile: Identifiable, Codable, Equatable, Hashable, Send
 
 nonisolated enum UserProfileStore {
     private static let profilesKey = "ozotv.userProfiles.v1"
+    private static let profilesUpdatedAtKey = "ozotv.userProfiles.updatedAt.v1"
+    private static let deletedProfilesKey = "ozotv.userProfiles.deleted.v1"
     private static let activeIDKey = "ozotv.activeUserProfileID.v1"
 
     static func loadProfiles(defaults: UserDefaults = .standard) -> [UserProfile] {
@@ -1929,10 +1948,39 @@ nonisolated enum UserProfileStore {
         return decoded
     }
 
-    static func saveProfiles(_ profiles: [UserProfile], defaults: UserDefaults = .standard) {
+    static func profilesUpdatedAt(defaults: UserDefaults = .standard) -> Date {
+        (defaults.object(forKey: profilesUpdatedAtKey) as? Date) ?? .distantPast
+    }
+
+    static func loadDeletedProfileIDs(defaults: UserDefaults = .standard) -> [String: Date] {
+        guard let data = defaults.data(forKey: deletedProfilesKey),
+              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    static func saveDeletedProfileIDs(_ map: [String: Date], defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        defaults.set(data, forKey: deletedProfilesKey)
+    }
+
+    static func recordProfileDeletion(id: String, at date: Date = .now, defaults: UserDefaults = .standard) {
+        guard id != UserProfile.defaultID else { return }
+        var map = loadDeletedProfileIDs(defaults: defaults)
+        map[id] = date
+        saveDeletedProfileIDs(map, defaults: defaults)
+    }
+
+    static func saveProfiles(
+        _ profiles: [UserProfile],
+        updatedAt: Date = .now,
+        defaults: UserDefaults = .standard
+    ) {
         let nonEmpty = profiles.isEmpty ? [.mainDefault] : Array(profiles.prefix(6))
         guard let data = try? JSONEncoder().encode(nonEmpty) else { return }
         defaults.set(data, forKey: profilesKey)
+        defaults.set(updatedAt, forKey: profilesUpdatedAtKey)
     }
 
     static func activeProfileID(defaults: UserDefaults = .standard) -> String {
@@ -1944,7 +1992,528 @@ nonisolated enum UserProfileStore {
     }
 }
 
-// MARK: - Bonjour Handoff ("Send to Apple TV") Wire Envelope
+// MARK: - Transport-Agnostic Multi-Device Profile & Config Sync (Layer 1 LAN / Layer 2 iCloud / Layer 3 Future)
+
+nonisolated enum OzSyncAccountKey {
+    /// Deterministic SHA-256 account key from normalized provider server + username so unrelated accounts never merge.
+    static func make(from credentials: ProviderCredentials) -> String {
+        let clean = credentials.normalized
+        guard clean.isComplete else { return "" }
+        let raw = "\(clean.sourceType.rawValue)|\(clean.server.lowercased())|\(clean.username.lowercased())"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+nonisolated enum OzSyncDeviceIdentity {
+    private static let key = "ozotv.syncDeviceID.v1"
+
+    static func deviceID(defaults: UserDefaults = .standard) -> String {
+        if let existing = defaults.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let fresh = UUID().uuidString.lowercased()
+        defaults.set(fresh, forKey: key)
+        return fresh
+    }
+}
+
+/// Synced subset of `AppSettings`; device-local hardware/playback/network fields stay per-device.
+nonisolated struct SyncedSharedSettings: Codable, Equatable, Sendable {
+    var updatedAt: Date = .distantPast
+    var appLanguage: String = "system"
+    var accentTheme: String = "cyan"
+    var startScreen: String = "home"
+    var defaultSortAlphabetically: Bool = false
+    var showContinueWatchingOnHome: Bool = true
+    var preferredAudioLanguage: String = "system"
+    var preferredSubtitleLanguage: String = "off"
+    var subtitleSize: String = "medium"
+    var subtitleColor: String = "white"
+    var subtitleBackgroundOpacity: Int = 128
+    var rememberTrackLanguages: Bool = true
+    var autoPlayNextEpisode: Bool = true
+    var showMovieDetailsScreen: Bool = true
+    var parentalPIN: String = ""
+    var maxMovieRating: String = "all"
+    var libraryRefreshHours: Int = 24
+    var showProfilePickerOnLaunch: Bool = true
+    var deviceSyncIntervalMinutes: Int = 15
+    var showSmartRecommendations: Bool = false
+
+    init(
+        updatedAt: Date = .distantPast,
+        appLanguage: String = "system",
+        accentTheme: String = "cyan",
+        startScreen: String = "home",
+        defaultSortAlphabetically: Bool = false,
+        showContinueWatchingOnHome: Bool = true,
+        preferredAudioLanguage: String = "system",
+        preferredSubtitleLanguage: String = "off",
+        subtitleSize: String = "medium",
+        subtitleColor: String = "white",
+        subtitleBackgroundOpacity: Int = 128,
+        rememberTrackLanguages: Bool = true,
+        autoPlayNextEpisode: Bool = true,
+        showMovieDetailsScreen: Bool = true,
+        parentalPIN: String = "",
+        maxMovieRating: String = "all",
+        libraryRefreshHours: Int = 24,
+        showProfilePickerOnLaunch: Bool = true,
+        deviceSyncIntervalMinutes: Int = 15,
+        showSmartRecommendations: Bool = false
+    ) {
+        self.updatedAt = updatedAt
+        self.appLanguage = appLanguage
+        self.accentTheme = accentTheme
+        self.startScreen = startScreen
+        self.defaultSortAlphabetically = defaultSortAlphabetically
+        self.showContinueWatchingOnHome = showContinueWatchingOnHome
+        self.preferredAudioLanguage = preferredAudioLanguage
+        self.preferredSubtitleLanguage = preferredSubtitleLanguage
+        self.subtitleSize = subtitleSize
+        self.subtitleColor = subtitleColor
+        self.subtitleBackgroundOpacity = subtitleBackgroundOpacity
+        self.rememberTrackLanguages = rememberTrackLanguages
+        self.autoPlayNextEpisode = autoPlayNextEpisode
+        self.showMovieDetailsScreen = showMovieDetailsScreen
+        self.parentalPIN = parentalPIN
+        self.maxMovieRating = maxMovieRating
+        self.libraryRefreshHours = libraryRefreshHours
+        self.showProfilePickerOnLaunch = showProfilePickerOnLaunch
+        self.deviceSyncIntervalMinutes = deviceSyncIntervalMinutes
+        self.showSmartRecommendations = showSmartRecommendations
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? .distantPast
+        appLanguage = (try? c.decode(String.self, forKey: .appLanguage)) ?? "system"
+        accentTheme = (try? c.decode(String.self, forKey: .accentTheme)) ?? "cyan"
+        startScreen = (try? c.decode(String.self, forKey: .startScreen)) ?? "home"
+        defaultSortAlphabetically = (try? c.decode(Bool.self, forKey: .defaultSortAlphabetically)) ?? false
+        showContinueWatchingOnHome = (try? c.decode(Bool.self, forKey: .showContinueWatchingOnHome)) ?? true
+        preferredAudioLanguage = (try? c.decode(String.self, forKey: .preferredAudioLanguage)) ?? "system"
+        preferredSubtitleLanguage = (try? c.decode(String.self, forKey: .preferredSubtitleLanguage)) ?? "off"
+        subtitleSize = (try? c.decode(String.self, forKey: .subtitleSize)) ?? "medium"
+        subtitleColor = (try? c.decode(String.self, forKey: .subtitleColor)) ?? "white"
+        subtitleBackgroundOpacity = (try? c.decode(Int.self, forKey: .subtitleBackgroundOpacity)) ?? 128
+        rememberTrackLanguages = (try? c.decode(Bool.self, forKey: .rememberTrackLanguages)) ?? true
+        autoPlayNextEpisode = (try? c.decode(Bool.self, forKey: .autoPlayNextEpisode)) ?? true
+        showMovieDetailsScreen = (try? c.decode(Bool.self, forKey: .showMovieDetailsScreen)) ?? true
+        parentalPIN = (try? c.decode(String.self, forKey: .parentalPIN)) ?? ""
+        maxMovieRating = (try? c.decode(String.self, forKey: .maxMovieRating)) ?? "all"
+        libraryRefreshHours = (try? c.decode(Int.self, forKey: .libraryRefreshHours)) ?? 24
+        showProfilePickerOnLaunch = (try? c.decode(Bool.self, forKey: .showProfilePickerOnLaunch)) ?? true
+        deviceSyncIntervalMinutes = (try? c.decode(Int.self, forKey: .deviceSyncIntervalMinutes)) ?? 15
+        showSmartRecommendations = (try? c.decode(Bool.self, forKey: .showSmartRecommendations)) ?? false
+    }
+
+    static func from(_ s: AppSettings, updatedAt: Date) -> SyncedSharedSettings {
+        SyncedSharedSettings(
+            updatedAt: updatedAt,
+            appLanguage: s.appLanguage,
+            accentTheme: s.accentTheme,
+            startScreen: s.startScreen,
+            defaultSortAlphabetically: s.defaultSortAlphabetically,
+            showContinueWatchingOnHome: s.showContinueWatchingOnHome,
+            preferredAudioLanguage: s.preferredAudioLanguage,
+            preferredSubtitleLanguage: s.preferredSubtitleLanguage,
+            subtitleSize: s.subtitleSize,
+            subtitleColor: s.subtitleColor,
+            subtitleBackgroundOpacity: s.subtitleBackgroundOpacity,
+            rememberTrackLanguages: s.rememberTrackLanguages,
+            autoPlayNextEpisode: s.autoPlayNextEpisode,
+            showMovieDetailsScreen: s.showMovieDetailsScreen,
+            parentalPIN: s.parentalPIN,
+            maxMovieRating: s.maxMovieRating,
+            libraryRefreshHours: s.libraryRefreshHours,
+            showProfilePickerOnLaunch: s.showProfilePickerOnLaunch,
+            deviceSyncIntervalMinutes: s.deviceSyncIntervalMinutes,
+            showSmartRecommendations: s.showSmartRecommendations
+        )
+    }
+
+    /// Applies shared settings onto a device's local `AppSettings`, preserving all device-local playback/hardware settings.
+    func applying(to local: AppSettings) -> AppSettings {
+        var copy = local
+        copy.appLanguage = appLanguage
+        copy.accentTheme = accentTheme
+        copy.startScreen = startScreen
+        copy.defaultSortAlphabetically = defaultSortAlphabetically
+        copy.showContinueWatchingOnHome = showContinueWatchingOnHome
+        copy.preferredAudioLanguage = preferredAudioLanguage
+        copy.preferredSubtitleLanguage = preferredSubtitleLanguage
+        copy.subtitleSize = subtitleSize
+        copy.subtitleColor = subtitleColor
+        copy.subtitleBackgroundOpacity = subtitleBackgroundOpacity
+        copy.rememberTrackLanguages = rememberTrackLanguages
+        copy.autoPlayNextEpisode = autoPlayNextEpisode
+        copy.showMovieDetailsScreen = showMovieDetailsScreen
+        copy.parentalPIN = parentalPIN
+        copy.maxMovieRating = maxMovieRating
+        copy.libraryRefreshHours = libraryRefreshHours
+        copy.showProfilePickerOnLaunch = showProfilePickerOnLaunch
+        copy.deviceSyncIntervalMinutes = deviceSyncIntervalMinutes
+        copy.showSmartRecommendations = showSmartRecommendations
+        return copy
+    }
+}
+
+nonisolated struct SyncedEPGConfig: Codable, Equatable, Sendable {
+    var updatedAt: Date = .distantPast
+    var manualOverrides: [String: String] = [:]
+    var channelOffsets: [String: Int] = [:]
+    var selectedPackIDs: [String] = []
+}
+
+nonisolated struct ProfileSyncSnapshot: Codable, Equatable, Sendable {
+    var taste: TasteProfile = .default
+    var watchHistory: [WatchHistoryEntry] = []
+    var historyClearedAt: Date? = nil
+    var favourites: SyncedCollectionEnvelope<[FavouriteEntry]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+    var watchLater: SyncedCollectionEnvelope<[WatchLaterEntry]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+    var hiddenCategoryKeys: SyncedCollectionEnvelope<[String]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+    var pinnedCategoryKeys: SyncedCollectionEnvelope<[String]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+    var customChannelLists: SyncedCollectionEnvelope<[CustomChannelList]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+}
+
+nonisolated struct OzSyncBundle: Codable, Equatable, Sendable {
+    var schemaVersion: Int = 1
+    var accountKey: String
+    var deviceID: String
+    var deviceName: String
+    var generatedAt: Date
+    var profiles: [UserProfile]
+    var profilesUpdatedAt: Date
+    var deletedProfileIDs: [String: Date]
+    var profileData: [String: ProfileSyncSnapshot]
+    var sharedSettings: SyncedSharedSettings
+    var epgConfig: SyncedEPGConfig
+}
+
+/// Authenticated payload sent ONLY during explicit initial Apple TV setup from iPhone.
+nonisolated struct OzDeviceSetupPayload: Codable, Equatable, Sendable {
+    var pairingCode: String
+    var credentials: ProviderCredentials
+    var bundle: OzSyncBundle
+}
+
+/// Length-prefixed zlib framing (`"OZSF"` + UInt32 big-endian compressed byte count + zlib payload)
+/// so multi-profile sync bundles travel reliably over TCP without single-read truncation.
+nonisolated enum OzSyncFrameCodec {
+    static let magicBytes: [UInt8] = [0x4F, 0x5A, 0x53, 0x46] // "OZSF"
+    static let headerLength = 8
+    static let maxFrameBytes = 4 * 1024 * 1024
+
+    static func encode(_ rawPayload: Data) -> Data? {
+        guard let compressed = try? (rawPayload as NSData).compressed(using: .zlib) as Data,
+              compressed.count <= maxFrameBytes else {
+            return nil
+        }
+        var out = Data(capacity: headerLength + compressed.count)
+        out.append(contentsOf: magicBytes)
+        var lengthBE = UInt32(compressed.count).bigEndian
+        withUnsafeBytes(of: &lengthBE) { out.append(contentsOf: $0) }
+        out.append(compressed)
+        return out
+    }
+
+    static func hasMagicHeader(_ data: Data) -> Bool {
+        data.count >= 4 && Array(data.prefix(4)) == magicBytes
+    }
+
+    static func expectedTotalLength(fromHeader data: Data) -> Int? {
+        guard data.count >= headerLength, hasMagicHeader(data) else { return nil }
+        let lenBytes = data[data.startIndex.advanced(by: 4)..<data.startIndex.advanced(by: 8)]
+        let payloadLen = lenBytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard payloadLen > 0 && Int(payloadLen) <= maxFrameBytes else { return nil }
+        return headerLength + Int(payloadLen)
+    }
+
+    static func decodePayload(fromFrame frame: Data) -> Data? {
+        guard let totalLen = expectedTotalLength(fromHeader: frame),
+              frame.count >= totalLen else {
+            return nil
+        }
+        let start = frame.startIndex.advanced(by: headerLength)
+        let end = frame.startIndex.advanced(by: totalLen)
+        let compressed = frame[start..<end]
+        return try? (Data(compressed) as NSData).decompressed(using: .zlib) as Data
+    }
+}
+
+/// Pure, deterministic conflict-free merge engine for `OzSyncBundle`.
+nonisolated enum OzSyncMerger {
+    struct MergeOutcome: Sendable {
+        let merged: OzSyncBundle
+        let didChangeLocal: Bool
+    }
+
+    static func merge(
+        local: OzSyncBundle,
+        remote: OzSyncBundle,
+        allowCrossAccountOverride: Bool = false
+    ) -> MergeOutcome {
+        if !allowCrossAccountOverride {
+            guard !local.accountKey.isEmpty, local.accountKey == remote.accountKey else {
+                return MergeOutcome(merged: local, didChangeLocal: false)
+            }
+        }
+
+        // 1. Merge deletion tombstones (latest tombstone per profile ID wins)
+        var mergedDeleted = local.deletedProfileIDs
+        for (id, date) in remote.deletedProfileIDs where id != UserProfile.defaultID {
+            if let existing = mergedDeleted[id] {
+                if date > existing { mergedDeleted[id] = date }
+            } else {
+                mergedDeleted[id] = date
+            }
+        }
+
+        // 2. Merge Profiles list
+        let latestProfilesDate = max(local.profilesUpdatedAt, remote.profilesUpdatedAt)
+        let preferRemoteProfileEdits = remote.profilesUpdatedAt > local.profilesUpdatedAt
+        var profileByID: [String: UserProfile] = [:]
+        var orderedIDs: [String] = []
+        for p in local.profiles {
+            profileByID[p.id] = p
+            orderedIDs.append(p.id)
+        }
+        for p in remote.profiles {
+            if profileByID[p.id] == nil {
+                profileByID[p.id] = p
+                orderedIDs.append(p.id)
+            } else if preferRemoteProfileEdits {
+                profileByID[p.id] = p
+            }
+        }
+        var mergedProfiles: [UserProfile] = orderedIDs.compactMap { id -> UserProfile? in
+            if id != UserProfile.defaultID,
+               let deletedAt = mergedDeleted[id],
+               deletedAt >= latestProfilesDate {
+                return nil
+            }
+            return profileByID[id]
+        }
+        if !mergedProfiles.contains(where: { $0.id == UserProfile.defaultID }) {
+            mergedProfiles.insert(.mainDefault, at: 0)
+        }
+        mergedProfiles = Array(mergedProfiles.prefix(6))
+
+        // 3. Merge per-profile snapshots
+        var mergedProfileData: [String: ProfileSyncSnapshot] = [:]
+        for profile in mergedProfiles {
+            let lSnap = local.profileData[profile.id]
+            let rSnap = remote.profileData[profile.id]
+            switch (lSnap, rSnap) {
+            case let (l?, r?):
+                mergedProfileData[profile.id] = mergeProfileSnapshot(local: l, remote: r)
+            case let (l?, nil):
+                mergedProfileData[profile.id] = l
+            case let (nil, r?):
+                mergedProfileData[profile.id] = r
+            case (nil, nil):
+                mergedProfileData[profile.id] = ProfileSyncSnapshot()
+            }
+        }
+
+        // 4. Merge Shared Settings (newer updatedAt wins)
+        let mergedSettings: SyncedSharedSettings = remote.sharedSettings.updatedAt > local.sharedSettings.updatedAt
+            ? remote.sharedSettings
+            : local.sharedSettings
+
+        // 5. Merge EPG Config (newer updatedAt wins; if equal timestamps, union maps)
+        let mergedEPG: SyncedEPGConfig = {
+            if remote.epgConfig.updatedAt > local.epgConfig.updatedAt {
+                return remote.epgConfig
+            }
+            if local.epgConfig.updatedAt > remote.epgConfig.updatedAt {
+                return local.epgConfig
+            }
+            var combinedOverrides = local.epgConfig.manualOverrides
+            for (k, v) in remote.epgConfig.manualOverrides where combinedOverrides[k] == nil {
+                combinedOverrides[k] = v
+            }
+            var combinedOffsets = local.epgConfig.channelOffsets
+            for (k, v) in remote.epgConfig.channelOffsets where combinedOffsets[k] == nil {
+                combinedOffsets[k] = v
+            }
+            let packs = local.epgConfig.selectedPackIDs.isEmpty ? remote.epgConfig.selectedPackIDs : local.epgConfig.selectedPackIDs
+            return SyncedEPGConfig(
+                updatedAt: max(local.epgConfig.updatedAt, remote.epgConfig.updatedAt),
+                manualOverrides: combinedOverrides,
+                channelOffsets: combinedOffsets,
+                selectedPackIDs: packs
+            )
+        }()
+
+        let resolvedAccountKey = local.accountKey.isEmpty ? remote.accountKey : local.accountKey
+        let merged = OzSyncBundle(
+            schemaVersion: 1,
+            accountKey: resolvedAccountKey,
+            deviceID: local.deviceID,
+            deviceName: local.deviceName,
+            generatedAt: max(local.generatedAt, remote.generatedAt),
+            profiles: mergedProfiles,
+            profilesUpdatedAt: latestProfilesDate,
+            deletedProfileIDs: mergedDeleted,
+            profileData: mergedProfileData,
+            sharedSettings: mergedSettings,
+            epgConfig: mergedEPG
+        )
+
+        let changed = merged.profiles != local.profiles
+            || merged.deletedProfileIDs != local.deletedProfileIDs
+            || merged.profileData != local.profileData
+            || merged.sharedSettings != local.sharedSettings
+            || merged.epgConfig != local.epgConfig
+            || merged.accountKey != local.accountKey
+
+        return MergeOutcome(merged: merged, didChangeLocal: changed)
+    }
+
+    static func mergeProfileSnapshot(
+        local: ProfileSyncSnapshot,
+        remote: ProfileSyncSnapshot
+    ) -> ProfileSyncSnapshot {
+        let mergedHistory = UserLibrarySyncMerger.mergeHistory(
+            local: local.watchHistory,
+            localClearedAt: local.historyClearedAt,
+            remote: SyncedHistoryPayload(
+                updatedAt: remote.watchHistory.first?.watchedAt ?? remote.historyClearedAt ?? .distantPast,
+                clearedAt: remote.historyClearedAt,
+                entries: remote.watchHistory
+            )
+        )
+        let favs = UserLibrarySyncMerger.resolveLatest(
+            local: local.favourites.value,
+            localUpdatedAt: local.favourites.updatedAt,
+            remote: remote.favourites
+        )
+        let wl = UserLibrarySyncMerger.resolveLatest(
+            local: local.watchLater.value,
+            localUpdatedAt: local.watchLater.updatedAt,
+            remote: remote.watchLater
+        )
+        let hidden = UserLibrarySyncMerger.resolveLatest(
+            local: local.hiddenCategoryKeys.value,
+            localUpdatedAt: local.hiddenCategoryKeys.updatedAt,
+            remote: remote.hiddenCategoryKeys
+        )
+        let pinned = UserLibrarySyncMerger.resolveLatest(
+            local: local.pinnedCategoryKeys.value,
+            localUpdatedAt: local.pinnedCategoryKeys.updatedAt,
+            remote: remote.pinnedCategoryKeys
+        )
+        let lists = UserLibrarySyncMerger.resolveLatest(
+            local: local.customChannelLists.value,
+            localUpdatedAt: local.customChannelLists.updatedAt,
+            remote: remote.customChannelLists
+        )
+        return ProfileSyncSnapshot(
+            taste: mergeTasteProfile(local: local.taste, remote: remote.taste),
+            watchHistory: mergedHistory.entries,
+            historyClearedAt: mergedHistory.clearedAt,
+            favourites: SyncedCollectionEnvelope(updatedAt: favs.updatedAt, value: favs.value),
+            watchLater: SyncedCollectionEnvelope(updatedAt: wl.updatedAt, value: wl.value),
+            hiddenCategoryKeys: SyncedCollectionEnvelope(updatedAt: hidden.updatedAt, value: hidden.value),
+            pinnedCategoryKeys: SyncedCollectionEnvelope(updatedAt: pinned.updatedAt, value: pinned.value),
+            customChannelLists: SyncedCollectionEnvelope(updatedAt: lists.updatedAt, value: lists.value)
+        )
+    }
+
+    /// Field-level TasteProfile merge: unions behavioral sets (watched, loved, disliked, dismissed, directors, actors)
+    /// while picking explicit taste preferences from whichever side has the newer `preferencesUpdatedAt`.
+    static func mergeTasteProfile(local: TasteProfile, remote: TasteProfile) -> TasteProfile {
+        let preferRemotePrefs = remote.preferencesUpdatedAt > local.preferencesUpdatedAt
+        var merged = preferRemotePrefs ? remote : local
+
+        func unionOrdered(_ a: [String], _ b: [String], cap: Int) -> [String] {
+            var seen: Set<String> = []
+            var out: [String] = []
+            for item in a + b where seen.insert(item).inserted {
+                out.append(item)
+            }
+            return out.count > cap ? Array(out.suffix(cap)) : out
+        }
+
+        let preferRemoteSignals = remote.updatedAt > local.updatedAt
+        let firstLoved = preferRemoteSignals ? remote.lovedItemIDs : local.lovedItemIDs
+        let secondLoved = preferRemoteSignals ? local.lovedItemIDs : remote.lovedItemIDs
+        let firstDisliked = preferRemoteSignals ? remote.dislikedItemIDs : local.dislikedItemIDs
+        let secondDisliked = preferRemoteSignals ? local.dislikedItemIDs : remote.dislikedItemIDs
+
+        var loved = unionOrdered(firstLoved, secondLoved, cap: 300)
+        var disliked = unionOrdered(firstDisliked, secondDisliked, cap: 300)
+        // Resolve loved vs disliked conflict in favor of the newer side
+        if preferRemoteSignals {
+            let remoteDislikedSet = Set(remote.dislikedItemIDs)
+            let remoteLovedSet = Set(remote.lovedItemIDs)
+            loved.removeAll { remoteDislikedSet.contains($0) }
+            disliked.removeAll { remoteLovedSet.contains($0) }
+        } else {
+            let localDislikedSet = Set(local.dislikedItemIDs)
+            let localLovedSet = Set(local.lovedItemIDs)
+            loved.removeAll { localDislikedSet.contains($0) }
+            disliked.removeAll { localLovedSet.contains($0) }
+        }
+
+        merged.lovedItemIDs = loved
+        merged.dislikedItemIDs = disliked
+        merged.watchedItemIDs = unionOrdered(local.watchedItemIDs, remote.watchedItemIDs, cap: 1000)
+        merged.dismissedItemIDs = unionOrdered(local.dismissedItemIDs, remote.dismissedItemIDs, cap: 300)
+        merged.seedItemIDs = unionOrdered(local.seedItemIDs, remote.seedItemIDs, cap: 200)
+        merged.seedCategoryKeys = unionOrdered(local.seedCategoryKeys, remote.seedCategoryKeys, cap: 60)
+        merged.likedDirectors = unionOrdered(local.likedDirectors, remote.likedDirectors, cap: 100)
+        merged.likedActors = unionOrdered(local.likedActors, remote.likedActors, cap: 150)
+
+        var mergedWatchedCats = local.watchedCategoryKeys
+        for (k, v) in remote.watchedCategoryKeys {
+            mergedWatchedCats[k] = max(mergedWatchedCats[k] ?? 0, v)
+        }
+        merged.watchedCategoryKeys = mergedWatchedCats
+
+        var mergedDownvotedCats = local.downvotedCategoryKeys
+        for (k, v) in remote.downvotedCategoryKeys {
+            mergedDownvotedCats[k] = max(mergedDownvotedCats[k] ?? 0, v)
+        }
+        merged.downvotedCategoryKeys = mergedDownvotedCats
+
+        merged.updatedAt = max(local.updatedAt, remote.updatedAt)
+        merged.preferencesUpdatedAt = max(local.preferencesUpdatedAt, remote.preferencesUpdatedAt)
+        return merged
+    }
+}
+
+/// Layer 2 Sync Transport: stores & loads the compressed canonical `OzSyncBundle` in iCloud Key-Value Store
+/// (gracefully no-ops locally when iCloud KVS is unavailable or disabled).
+nonisolated enum OzCloudSyncAdapter {
+    private static let bundleKey = "ozotv.icloud.syncBundle.v1"
+    private static let maxKVSBytes = 512 * 1024
+
+    static func load(cloud: NSUbiquitousKeyValueStore = .default) -> OzSyncBundle? {
+        cloud.synchronize()
+        guard let framed = cloud.data(forKey: bundleKey),
+              let raw = OzSyncFrameCodec.decodePayload(fromFrame: framed) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(OzSyncBundle.self, from: raw)
+    }
+
+    @discardableResult
+    static func save(_ bundle: OzSyncBundle, cloud: NSUbiquitousKeyValueStore = .default) -> Bool {
+        guard let raw = try? JSONEncoder().encode(bundle),
+              let framed = OzSyncFrameCodec.encode(raw),
+              framed.count <= maxKVSBytes else {
+            return false
+        }
+        cloud.set(framed, forKey: bundleKey)
+        return cloud.synchronize()
+    }
+}
+
+// MARK: - Bonjour Handoff ("Send to Apple TV") & Multi-Device Sync Wire Envelope
 
 nonisolated struct HandoffPlaybackPayload: Codable, Equatable, Sendable {
     var item: StreamItem
@@ -1965,6 +2534,8 @@ nonisolated enum NearbySyncMessage: Equatable, Sendable {
     case handoff(HandoffPlaybackPayload)
     case companionCommand(CompanionCommand)
     case companionStatus(CompanionNowPlayingState)
+    case syncExchange(OzSyncBundle)
+    case deviceSetup(OzDeviceSetupPayload)
 }
 
 nonisolated struct NearbySyncEnvelope: Codable, Sendable {
@@ -1973,6 +2544,8 @@ nonisolated struct NearbySyncEnvelope: Codable, Sendable {
         case handoff
         case companionCommand
         case companionStatus
+        case syncExchange
+        case deviceSetup
     }
 
     var kind: Kind
@@ -1980,6 +2553,8 @@ nonisolated struct NearbySyncEnvelope: Codable, Sendable {
     var handoff: HandoffPlaybackPayload?
     var companionCommand: CompanionCommand?
     var companionStatus: CompanionNowPlayingState?
+    var syncBundle: OzSyncBundle?
+    var deviceSetup: OzDeviceSetupPayload?
 
     static func encode(_ message: NearbySyncMessage) -> Data? {
         switch message {
@@ -1991,11 +2566,18 @@ nonisolated struct NearbySyncEnvelope: Codable, Sendable {
             return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .companionCommand, companionCommand: cmd))
         case .companionStatus(let status):
             return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .companionStatus, companionStatus: status))
+        case .syncExchange(let bundle):
+            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .syncExchange, syncBundle: bundle))
+        case .deviceSetup(let setup):
+            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .deviceSetup, deviceSetup: setup))
         }
     }
 
     static func decode(from data: Data) -> NearbySyncMessage? {
-        if let envelope = try? JSONDecoder().decode(NearbySyncEnvelope.self, from: data) {
+        let jsonData = OzSyncFrameCodec.hasMagicHeader(data)
+            ? (OzSyncFrameCodec.decodePayload(fromFrame: data) ?? data)
+            : data
+        if let envelope = try? JSONDecoder().decode(NearbySyncEnvelope.self, from: jsonData) {
             switch envelope.kind {
             case .credentials:
                 if let creds = envelope.credentials?.normalized, creds.isComplete {
@@ -2013,10 +2595,18 @@ nonisolated struct NearbySyncEnvelope: Codable, Sendable {
                 if let status = envelope.companionStatus {
                     return .companionStatus(status)
                 }
+            case .syncExchange:
+                if let bundle = envelope.syncBundle {
+                    return .syncExchange(bundle)
+                }
+            case .deviceSetup:
+                if let setup = envelope.deviceSetup, setup.credentials.normalized.isComplete {
+                    return .deviceSetup(setup)
+                }
             }
         }
         // Backwards-compatible fallback for older clients sending raw ProviderCredentials JSON
-        if let rawCreds = try? JSONDecoder().decode(ProviderCredentials.self, from: data).normalized,
+        if let rawCreds = try? JSONDecoder().decode(ProviderCredentials.self, from: jsonData).normalized,
            rawCreds.isComplete {
             return .credentials(rawCreds)
         }

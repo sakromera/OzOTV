@@ -22,7 +22,14 @@ struct ContentView: View {
     @State private var downloadManager = DownloadManager()
     @State private var selectedSection: LibrarySection?
     @State private var liveDeskCategoryID: String?
-    @State private var storefrontFolderID: String?
+    @State private var liveDeskPillID: String = "recent"
+    @State private var liveLastFocusedFolderID: String?
+    @State private var liveLastFocusedChannelID: String?
+    @State private var storefrontFolderBySection: [LibrarySection: String] = [:]
+    @State private var storefrontLastFolderBySection: [LibrarySection: String] = [:]
+    @State private var storefrontLastItemBySection: [LibrarySection: String] = [:]
+    @State private var contentFocusTrigger: Int = 0
+    @State private var showingDiscover = false
     @State private var multiViewSeedChannels: [StreamItem] = []
     @State private var isConciergePlayback = false
     @State private var activeConciergeVibe: ConciergeVibe = .surprise
@@ -31,6 +38,8 @@ struct ContentView: View {
     @State private var selectedInSightPerson: InSightPerson?
     @State private var showingFavourites = false
     @State private var showingDownloads = false
+    @State private var showingWatchHistory = false
+    @State private var confirmClearHistoryAlert = false
     @State private var showingMyStuff = false
     @State private var selectedSmartHub: SmartHubMatch?
     @State private var deferredCatalogDeepLink: TopShelfPlayPayload?
@@ -69,9 +78,15 @@ struct ContentView: View {
     @State private var selectedMovieQueue: [StreamItem] = []
     private enum HomeFocusTarget: Hashable {
         case continueWatching(String)
+        case favourite(String)
         case watchLater(String)
+        case recentLive(String)
         case downloadItem(String)
         case recommendation(String)
+    }
+
+    private enum PostWatchAction: Hashable {
+        case loved, liked, notForMe
     }
 
     @State private var searchText = ""
@@ -87,6 +102,7 @@ struct ContentView: View {
     @FocusState private var focusedSearchField: Bool
     @FocusState private var focusedHomeTarget: HomeFocusTarget?
     @FocusState private var focusedFavouriteID: String?
+    @FocusState private var focusedPostWatchAction: PostWatchAction?
 
     init(pendingDeepLink: Binding<TopShelfPlayPayload?> = .constant(nil)) {
         _pendingDeepLink = pendingDeepLink
@@ -192,11 +208,17 @@ struct ContentView: View {
         if showingMyStuff {
             return "my-stuff"
         }
+        if showingDiscover {
+            return "discover"
+        }
         if showingFavourites {
             return "favourites"
         }
         if showingDownloads {
             return "downloads"
+        }
+        if showingWatchHistory {
+            return "watch-history"
         }
         if showingAppSettings {
             return "settings"
@@ -250,8 +272,36 @@ struct ContentView: View {
     }
 
     private func refreshLANShareState() {
-        // Advertise on the home Wi-Fi for credential sync, Handoff, and Second-Screen Companion remote control
+        // Advertise on home Wi-Fi for Companion remote, 2-way profile/taste/config sync, and Handoff
+        lanSync.syncAccountKey = OzSyncAccountKey.make(from: credentials)
+        lanSync.syncExchangeHandler = { incoming in
+            var mutableSettings = appSettings
+            let local = userStore.exportSyncBundle(credentials: credentials, appSettings: mutableSettings)
+            let outcome = OzSyncMerger.merge(local: local, remote: incoming)
+            if outcome.didChangeLocal {
+                _ = userStore.applyMergedSyncBundle(outcome.merged, currentSettings: &mutableSettings, iptvStore: store)
+                appSettings = mutableSettings
+                let effective = userStore.effectiveSettingsForProfile(mutableSettings)
+                userStore.refreshRecommendations(store: store, settings: effective)
+                userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
+            }
+            return outcome.merged
+        }
+        lanSync.deviceSetupHandler = { setup in
+            let cleanCreds = setup.credentials.normalized
+            guard cleanCreds.isComplete else { return false }
+            var mutableSettings = appSettings
+            let local = userStore.exportSyncBundle(credentials: cleanCreds, appSettings: mutableSettings)
+            let outcome = OzSyncMerger.merge(local: local, remote: setup.bundle, allowCrossAccountOverride: true)
+            _ = userStore.applyMergedSyncBundle(outcome.merged, currentSettings: &mutableSettings, iptvStore: store)
+            appSettings = mutableSettings
+            lanSync.activeSetupPairingCode = nil
+            showingSettings = false
+            saveProviderCredentials(cleanCreds, syncWithICloud: syncWithICloud)
+            return true
+        }
         lanSync.startCompanionHost()
+        lanSync.startCompanionBrowsing()
         if syncWithICloud && credentials.isComplete {
             lanSync.stopHandoffReceiver()
             lanSync.startSharing(credentials: credentials)
@@ -259,6 +309,30 @@ struct ContentView: View {
             lanSync.stopSharing()
             lanSync.startHandoffReceiver()
         }
+    }
+
+    private func triggerDeviceSyncNow() async {
+        await lanSync.syncNow(
+            credentials: credentials,
+            userStore: userStore,
+            store: store,
+            appSettings: appSettings,
+            onSettingsUpdated: { updated in
+                appSettings = updated
+            }
+        )
+    }
+
+    private func triggerDeviceSyncIfDue() async {
+        await lanSync.syncIfDue(
+            credentials: credentials,
+            userStore: userStore,
+            store: store,
+            appSettings: appSettings,
+            onSettingsUpdated: { updated in
+                appSettings = updated
+            }
+        )
     }
 
     private func triggerPlaySomething(vibe: ConciergeVibe = .surprise) {
@@ -293,10 +367,11 @@ struct ContentView: View {
 
     private var activeSidebarDestination: TVSidebarDestination {
         if showingSearchOverlay { return .search }
+        if showingDiscover { return .discover }
         if selectedSection == .live { return .liveTV }
         if selectedSection == .movies { return .movies }
         if selectedSection == .series { return .series }
-        if showingMyStuff || showingFavourites || showingDownloads { return .myStuff }
+        if showingMyStuff || showingFavourites || showingDownloads || showingWatchHistory { return .myStuff }
         if showingAppSettings { return .settings }
         return .home
     }
@@ -317,44 +392,55 @@ struct ContentView: View {
             showingSearchOverlay = true
         case .home:
             selectedSection = nil
-            liveDeskCategoryID = nil
-            storefrontFolderID = nil
+            showingDiscover = false
             showingMyStuff = false
             showingFavourites = false
             showingDownloads = false
+            showingWatchHistory = false
             showingSearchOverlay = false
             searchText = ""
-        case .liveTV:
-            showingSearchOverlay = false
-            showingMyStuff = false
-            showingFavourites = false
-            showingDownloads = false
-            selectedSection = .live
-            liveDeskCategoryID = nil
-            storefrontFolderID = nil
-        case .movies:
-            showingSearchOverlay = false
-            showingMyStuff = false
-            showingFavourites = false
-            showingDownloads = false
-            selectedSection = .movies
-            liveDeskCategoryID = nil
-            storefrontFolderID = nil
-        case .series:
-            showingSearchOverlay = false
-            showingMyStuff = false
-            showingFavourites = false
-            showingDownloads = false
-            selectedSection = .series
-            liveDeskCategoryID = nil
-            storefrontFolderID = nil
-        case .myStuff:
+        case .discover:
             showingSearchOverlay = false
             selectedSection = nil
-            liveDeskCategoryID = nil
-            storefrontFolderID = nil
+            showingMyStuff = false
             showingFavourites = false
             showingDownloads = false
+            showingWatchHistory = false
+            showingDiscover = true
+            if userStore.recommendations.pickedForYou.isEmpty {
+                userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings), force: true)
+            }
+        case .liveTV:
+            showingSearchOverlay = false
+            showingDiscover = false
+            showingMyStuff = false
+            showingFavourites = false
+            showingDownloads = false
+            showingWatchHistory = false
+            selectedSection = .live
+        case .movies:
+            showingSearchOverlay = false
+            showingDiscover = false
+            showingMyStuff = false
+            showingFavourites = false
+            showingDownloads = false
+            showingWatchHistory = false
+            selectedSection = .movies
+        case .series:
+            showingSearchOverlay = false
+            showingDiscover = false
+            showingMyStuff = false
+            showingFavourites = false
+            showingDownloads = false
+            showingWatchHistory = false
+            selectedSection = .series
+        case .myStuff:
+            showingSearchOverlay = false
+            showingDiscover = false
+            selectedSection = nil
+            showingFavourites = false
+            showingDownloads = false
+            showingWatchHistory = false
             showingMyStuff = true
         case .playSomething:
             triggerPlaySomething(vibe: .surprise)
@@ -424,14 +510,18 @@ struct ContentView: View {
     }
 
     private func markAlreadyWatched(_ item: StreamItem, in section: LibrarySection) {
-        userStore.markAlreadyWatched(item, in: section, playbackURLProvider: resolvePlaybackURL)
-        userStore.refreshRecommendations(store: store, settings: appSettings)
+        userStore.markAlreadyWatched(item, in: section, store: store, playbackURLProvider: resolvePlaybackURL)
+        if appSettings.showSmartRecommendations {
+            userStore.refreshRecommendations(store: store, settings: appSettings)
+        }
         userStore.syncTopShelf(store: store, credentials: credentials, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
     }
 
     private func dismissRecommendation(_ item: StreamItem, in section: LibrarySection) {
-        userStore.dismissRecommendation(item, in: section)
-        userStore.refreshRecommendations(store: store, settings: appSettings)
+        userStore.dismissRecommendation(item, in: section, store: store)
+        if appSettings.showSmartRecommendations {
+            userStore.refreshRecommendations(store: store, settings: appSettings)
+        }
         userStore.syncTopShelf(store: store, credentials: credentials, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
     }
 
@@ -548,21 +638,33 @@ struct ContentView: View {
         }
     }
 
+    private var isShowingPostWatchPrompt: Bool {
+        selectedItem == nil && postWatchPrompt != nil
+    }
+
     private var canHandleExitCommand: Bool {
-        selectedItem != nil
+        isShowingPostWatchPrompt
+            || selectedItem != nil
             || selectedSeries != nil
             || selectedMovie != nil
             || selectedSmartHub != nil
+            || showingDiscover
             || showingMyStuff
             || showingFavourites
             || showingDownloads
+            || showingWatchHistory
             || showingAppSettings
             || showingSearchOverlay
             || selectedSection != nil
     }
 
     private func handleExitCommand() {
-        if selectedItem != nil {
+        if isShowingPostWatchPrompt {
+            postWatchDismissTask?.cancel()
+            withAnimation(.easeOut(duration: 0.2)) {
+                postWatchPrompt = nil
+            }
+        } else if selectedItem != nil {
             if playerSubtitlesVisible {
                 playerSubtitlesVisible = false
             } else if playerOptionsVisible {
@@ -585,10 +687,15 @@ struct ContentView: View {
             selectedMovieQueue = []
         } else if selectedSmartHub != nil {
             selectedSmartHub = nil
+        } else if showingDiscover {
+            showingDiscover = false
         } else if showingMyStuff {
             showingMyStuff = false
         } else if showingFavourites {
             showingFavourites = false
+        } else if showingWatchHistory {
+            showingWatchHistory = false
+            showingMyStuff = true
         } else if showingDownloads {
             showingDownloads = false
         } else if showingAppSettings {
@@ -598,8 +705,8 @@ struct ContentView: View {
             searchText = ""
         } else if selectedSection == .live, liveDeskCategoryID != nil {
             liveDeskCategoryID = nil
-        } else if selectedSection != nil, storefrontFolderID != nil {
-            storefrontFolderID = nil
+        } else if let sec = selectedSection, storefrontFolderBySection[sec] != nil {
+            storefrontFolderBySection[sec] = nil
         } else if selectedSection != nil {
             selectedSection = nil
         }
@@ -642,31 +749,35 @@ struct ContentView: View {
                         activeProfileName: userStore.activeProfile.name,
                         isKidsProfile: userStore.activeProfile.isKids,
                         badgeCountMyStuff: userStore.favourites.count + userStore.watchLater.count + downloadManager.downloads.count,
+                        showSmartRecommendations: appSettings.showSmartRecommendations,
                         onSelect: handleSidebarSelection,
                         onMoveDown: {
-                            if selectedSection == nil && !showingMyStuff && !showingFavourites && !showingDownloads {
+                            if selectedSection != nil {
+                                contentFocusTrigger &+= 1
+                            } else if !showingMyStuff && !showingFavourites && !showingDownloads && !showingDiscover {
                                 let fallback: HomeFocusTarget? = {
                                     if let alert = userStore.newEpisodeAlerts.first { return .recommendation("newep-\(alert.seriesID)") }
                                     if let cw = userStore.continueWatching.first { return .continueWatching(cw.id) }
-                                    let top10 = store.topTen(hiddenCategoryKeys: userStore.hiddenCategoryKeys, kidsMode: userStore.activeProfile.isKids, tasteProfile: userStore.tasteProfile)
-                                    if let t1 = top10.first { return .recommendation("top10-\(t1.section.id)-\(t1.item.id)") }
-                                    if let picked = userStore.recommendations.pickedForYou.first { return .recommendation("picked-\(picked.id)") }
-                                    if let hub = store.smartHubs(hiddenCategoryKeys: userStore.hiddenCategoryKeys, kidsMode: userStore.activeProfile.isKids, tasteProfile: userStore.tasteProfile).first {
-                                        return .recommendation("hub-\(hub.hub.id)")
-                                    }
-                                    if let movie = store.homeRecentMovies(limit: 14, tasteProfile: userStore.tasteProfile).first {
-                                        return .recommendation("movie-\(movie.primary.id)")
-                                    }
+                                    if let fav = userStore.favourites.first { return .favourite(fav.id) }
+                                    if let wl = userStore.watchLater.first { return .watchLater(wl.id) }
+                                    if let liveID = userStore.lastChannelRecall.recentChannelIDs.first { return .recentLive(liveID) }
+                                    if let dl = downloadManager.downloads.first { return .downloadItem(dl.id) }
                                     return nil
                                 }()
                                 if let target = lastFocusedHomeTarget ?? fallback {
                                     focusedHomeTarget = target
+                                }
+                            } else if showingDiscover {
+                                if let picked = userStore.recommendations.pickedForYou.first {
+                                    focusedHomeTarget = .recommendation("picked-\(picked.id)")
                                 }
                             }
                         }
                     )
                 }
             }
+            .disabled(isShowingPostWatchPrompt)
+            .accessibilityHidden(isShowingPostWatchPrompt)
 
             if selectedItem == nil && !showingDownloads {
                 AnyView(floatingDownloadPopup)
@@ -760,75 +871,77 @@ struct ContentView: View {
             }
 
             if selectedItem == nil, let prompt = postWatchPrompt {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 18) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundStyle(activeTheme.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(t("How was it?"))
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.72))
-                            Text(TopShelfEntry.cleanDisplayTitle(prompt.item.name))
-                                .font(.system(size: 23, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 16)
-                        Button {
-                            submitPostWatchReaction(.loved, for: prompt)
-                        } label: {
-                            Label(t("Loved it"), systemImage: "heart.fill")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(.pink)
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 11))
-
-                        Button {
-                            submitPostWatchReaction(.liked, for: prompt)
-                        } label: {
-                            Label(t("Liked it"), systemImage: "hand.thumbsup.fill")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(activeTheme.accent)
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 11))
-
-                        Button {
-                            submitPostWatchReaction(.notForMe, for: prompt)
-                        } label: {
-                            Label(t("Not for me"), systemImage: "hand.thumbsdown.fill")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(.orange)
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 11))
-
-                        Button {
-                            postWatchDismissTask?.cancel()
-                            withAnimation(.easeOut(duration: 0.2)) { postWatchPrompt = nil }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 20, weight: .bold))
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 14, verticalPadding: 11))
+                AnyView(
+                OzTVModalShell(
+                    style: .dialog(width: 780),
+                    title: t("How was it?"),
+                    subtitle: TopShelfEntry.cleanDisplayTitle(prompt.item.name),
+                    onClose: {
+                        postWatchDismissTask?.cancel()
+                        withAnimation(.easeOut(duration: 0.2)) { postWatchPrompt = nil }
                     }
-                    .padding(.horizontal, 26)
-                    .padding(.vertical, 18)
-                    .background(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .fill(Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.96))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                    .stroke(activeTheme.accent.opacity(0.42), lineWidth: 1.5)
-                            )
-                    )
-                    .shadow(color: .black.opacity(0.6), radius: 22, y: 10)
-                    .padding(.horizontal, 64)
-                    .padding(.bottom, 34)
+                ) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text(t("Your rating sharpens future recommendations on all your devices."))
+                            .font(.system(size: 17, weight: .medium, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.68))
+
+                        HStack(spacing: 16) {
+                            Button {
+                                submitPostWatchReaction(.loved, for: prompt)
+                            } label: {
+                                Label(t("Loved it"), systemImage: "heart.fill")
+                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.pink)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 14))
+                            .focused($focusedPostWatchAction, equals: .loved)
+
+                            Button {
+                                submitPostWatchReaction(.liked, for: prompt)
+                            } label: {
+                                Label(t("Liked it"), systemImage: "hand.thumbsup.fill")
+                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .foregroundStyle(activeTheme.accent)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 14))
+                            .focused($focusedPostWatchAction, equals: .liked)
+
+                            Button {
+                                submitPostWatchReaction(.notForMe, for: prompt)
+                            } label: {
+                                Label(t("Not for me"), systemImage: "hand.thumbsdown.fill")
+                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.orange)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 14))
+                            .focused($focusedPostWatchAction, equals: .notForMe)
+                        }
+                    }
                     .focusSection()
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .onAppear {
+                    DispatchQueue.main.async {
+                        focusedPostWatchAction = .loved
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        if isShowingPostWatchPrompt && focusedPostWatchAction == nil {
+                            focusedPostWatchAction = .loved
+                        }
+                    }
+                }
+                .onChange(of: focusedPostWatchAction) { oldVal, newVal in
+                    // Once user actively navigates between reaction buttons, don't auto-dismiss mid-selection
+                    if oldVal != nil && newVal != nil && oldVal != newVal {
+                        postWatchDismissTask?.cancel()
+                    }
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .zIndex(30)
+                )
             }
         }
         .animation(.easeInOut(duration: 0.24), value: pageIdentity)
@@ -851,6 +964,17 @@ struct ContentView: View {
         }
         .onChange(of: appSettings) { previous, updated in
             AppSettingsStore.save(updated)
+            if previous.showSmartRecommendations != updated.showSmartRecommendations {
+                if updated.showSmartRecommendations {
+                    userStore.refreshRecommendations(
+                        store: store,
+                        settings: userStore.effectiveSettingsForProfile(updated),
+                        force: true
+                    )
+                } else {
+                    showingDiscover = false
+                }
+            }
             if previous.topShelfStyle != updated.topShelfStyle
                 || previous.topShelfContent != updated.topShelfContent
                 || previous.appLanguage != updated.appLanguage
@@ -901,6 +1025,7 @@ struct ContentView: View {
                 initialCredentials: credentials,
                 initialSyncWithICloud: syncWithICloud,
                 isDemoMode: store.isDemoMode,
+                hostSync: lanSync,
                 onTryDemo: {
                     if store.isDemoMode {
                         store.clearLibrary()
@@ -1085,7 +1210,7 @@ struct ContentView: View {
             if isClosed && postWatchPrompt != nil {
                 postWatchDismissTask?.cancel()
                 postWatchDismissTask = Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(9))
+                    try? await Task.sleep(for: .seconds(15))
                     guard !Task.isCancelled else { return }
                     withAnimation(.easeOut(duration: 0.25)) {
                         postWatchPrompt = nil
@@ -1136,9 +1261,28 @@ struct ContentView: View {
         .task(id: "\(store.lastLibrarySyncDate?.timeIntervalSince1970 ?? 0)-\(userStore.activeProfile.id)-\(userStore.tasteProfile.updatedAt.timeIntervalSince1970)-\(userStore.watchHistory.count)-\(userStore.favourites.count)-\(userStore.watchLater.count)-\(userStore.hiddenCategoryKeys.count)-\(appSettings.maxMovieRating)-\(appSettings.hasParentalPIN)") {
             userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings))
         }
+        .onChange(of: userStore.syncMutationRevision) { _, _ in
+            lanSync.scheduleDebouncedSync(
+                credentials: credentials,
+                userStore: userStore,
+                store: store,
+                appSettingsProvider: { appSettings },
+                onSettingsUpdated: { updated in appSettings = updated }
+            )
+        }
+        .onChange(of: appSettings) { _, _ in
+            lanSync.scheduleDebouncedSync(
+                credentials: credentials,
+                userStore: userStore,
+                store: store,
+                appSettingsProvider: { appSettings },
+                onSettingsUpdated: { updated in appSettings = updated }
+            )
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) { _ in
             guard syncWithICloud else { return }
             userStore.syncFromICloud()
+            Task { await triggerDeviceSyncNow() }
             let synced = ProviderCredentialsStore.load()
             if synced != credentials, synced.isComplete {
                 credentials = synced
@@ -1157,6 +1301,7 @@ struct ContentView: View {
                 lanSync.stopSharing()
                 lanSync.stopHandoffReceiver()
                 lanSync.stopCompanionHost()
+                lanSync.stopCompanionBrowsing()
                 return
             }
             downloadManager.refreshManifest()
@@ -1195,6 +1340,10 @@ struct ContentView: View {
                 }
             }
             refreshLANShareState()
+            Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                await triggerDeviceSyncIfDue()
+            }
         }
         .task {
             syncWithICloud = ProviderCredentialsStore.isICloudSyncEnabled()
@@ -1204,6 +1353,10 @@ struct ContentView: View {
             }
             userStore.syncFromICloud()
             refreshLANShareState()
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                await triggerDeviceSyncIfDue()
+            }
 
             if let payload = pendingDeepLink {
                 handleDeepLink(payload)
@@ -1346,6 +1499,7 @@ struct ContentView: View {
                     initialSyncWithICloud: syncWithICloud,
                     allowsCancel: false,
                     isDemoMode: store.isDemoMode,
+                    hostSync: lanSync,
                     onTryDemo: { activateDemoMode() }
                 ) { updated, shouldSync in
                     saveProviderCredentials(updated, syncWithICloud: shouldSync)
@@ -1366,8 +1520,7 @@ struct ContentView: View {
                 if let override = playbackStartOverrideSeconds {
                     return override
                 }
-                guard let savedHistory, savedHistory.playableItem.id == item.id else { return 0 }
-                return savedHistory.resumeSeconds
+                return savedHistory?.resumeSeconds(forEpisodeID: item.id) ?? 0
             }()
             if let url = resolvePlaybackURL(for: item, section: selectedPlaybackSection) {
                 let isLocalDownload = url.isFileURL
@@ -1513,7 +1666,9 @@ struct ContentView: View {
                         }
                     },
                     onBack: { selectedItem = nil },
-                    siblingVariants: store.stackedVariants(for: item, in: selectedPlaybackSection),
+                    loadSiblingVariants: {
+                        await store.resolveStackedVariants(for: item, in: selectedPlaybackSection)
+                    },
                     resolveVariantURL: { variantItem in
                         resolvePlaybackURL(for: variantItem, section: selectedPlaybackSection)
                     },
@@ -1730,7 +1885,7 @@ struct ContentView: View {
             .id(pageIdentity)
             .transition(pageTransition)
         } else if showingMyStuff {
-            myStuffScreen
+            AnyView(myStuffScreen)
                 .id(pageIdentity)
                 .transition(pageTransition)
         } else if showingFavourites {
@@ -1739,6 +1894,10 @@ struct ContentView: View {
                 .transition(pageTransition)
         } else if showingDownloads {
             downloadsScreen
+                .id(pageIdentity)
+                .transition(pageTransition)
+        } else if showingWatchHistory {
+            AnyView(watchHistoryScreen)
                 .id(pageIdentity)
                 .transition(pageTransition)
         } else if showingAppSettings {
@@ -1789,6 +1948,10 @@ struct ContentView: View {
                     )
                     userStore.syncTopShelf(store: store, credentials: credentials, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
                 },
+                lanSync: lanSync,
+                onSyncDevicesNow: {
+                    await triggerDeviceSyncNow()
+                },
                 onUnhideAllCategories: {
                     userStore.unhideAllCategories()
                     showHiddenCategories = false
@@ -1812,6 +1975,10 @@ struct ContentView: View {
             )
             .id(pageIdentity)
             .transition(pageTransition)
+        } else if showingDiscover {
+            AnyView(discoverScreen)
+                .id(pageIdentity)
+                .transition(pageTransition)
         } else if let section = selectedSection {
             if section == .live {
                 TVLiveBroadcastDeskView(
@@ -1822,6 +1989,10 @@ struct ContentView: View {
                     isLowDataActive: isLowDataActive,
                     selectedFolderID: $liveDeskCategoryID,
                     showHiddenCategories: $showHiddenCategories,
+                    selectedPillID: $liveDeskPillID,
+                    lastFocusedFolderID: $liveLastFocusedFolderID,
+                    lastFocusedChannelID: $liveLastFocusedChannelID,
+                    focusTrigger: contentFocusTrigger,
                     resolvePlaybackURL: { ch in resolvePlaybackURL(for: ch, section: .live) },
                     onPlayFullscreen: { ch, queue in select(ch, in: .live, queue: queue) },
                     onOpenMultiView: { seeds in
@@ -1839,6 +2010,18 @@ struct ContentView: View {
                 .id(pageIdentity)
                 .transition(pageTransition)
             } else {
+                let folderBinding = Binding<String?>(
+                    get: { storefrontFolderBySection[section] },
+                    set: { storefrontFolderBySection[section] = $0 }
+                )
+                let lastFolderBinding = Binding<String?>(
+                    get: { storefrontLastFolderBySection[section] },
+                    set: { storefrontLastFolderBySection[section] = $0 }
+                )
+                let lastItemBinding = Binding<String?>(
+                    get: { storefrontLastItemBySection[section] },
+                    set: { storefrontLastItemBySection[section] = $0 }
+                )
                 TVMediaStorefrontView(
                     section: section,
                     store: store,
@@ -1847,18 +2030,23 @@ struct ContentView: View {
                     credentials: credentials,
                     appSettings: appSettings,
                     ambientColor: $ambientStageColor,
-                    selectedFolderID: $storefrontFolderID,
+                    selectedFolderID: folderBinding,
                     showHiddenCategories: $showHiddenCategories,
+                    lastFocusedFolderID: lastFolderBinding,
+                    lastFocusedItemID: lastItemBinding,
+                    focusTrigger: contentFocusTrigger,
                     onUnlockHiddenCategories: { pinPromptMode = .unlockHiddenCategories },
                     onSelectItem: { sec, item, queue in select(item, in: sec, queue: queue) },
                     onToggleFavourite: { item, sec in toggleFavourite(item, in: sec) },
-                    onToggleWatchLater: { item, sec in toggleWatchLater(item, in: sec) }
+                    onToggleWatchLater: { item, sec in toggleWatchLater(item, in: sec) },
+                    onMarkAlreadyWatched: { item, sec in markAlreadyWatched(item, in: sec) },
+                    onDismissRecommendation: { item, sec in dismissRecommendation(item, in: sec) }
                 )
                 .id(pageIdentity)
                 .transition(pageTransition)
             }
         } else {
-            homeScreen
+            AnyView(homeScreen)
                 .id(pageIdentity)
                 .transition(pageTransition)
         }
@@ -2262,19 +2450,639 @@ struct ContentView: View {
         }
     }
 
+    private func homeShelfID(for target: HomeFocusTarget) -> String {
+        switch target {
+        case .continueWatching: return "shelf-cw"
+        case .favourite: return "shelf-favs"
+        case .watchLater: return "shelf-wl"
+        case .recentLive: return "shelf-live"
+        case .downloadItem: return "shelf-dl"
+        case .recommendation(let key):
+            if key.hasPrefix("newep-") { return "shelf-newep" }
+            return "shelf-cw"
+        }
+    }
+
+    private var recentLiveChannelsForHome: [StreamItem] {
+        let allLive = store.items[.live] ?? []
+        guard !allLive.isEmpty else { return [] }
+        let byID = Dictionary(uniqueKeysWithValues: allLive.map { ($0.id, $0) })
+        var ordered: [StreamItem] = []
+        var seen: Set<String> = []
+        if let cur = userStore.lastChannelRecall.currentChannelID, let ch = byID[cur], seen.insert(cur).inserted {
+            ordered.append(ch)
+        }
+        for id in userStore.lastChannelRecall.recentChannelIDs {
+            if let ch = byID[id], seen.insert(id).inserted {
+                ordered.append(ch)
+            }
+            if ordered.count >= 14 { break }
+        }
+        return ordered
+    }
+
     private var homeScreen: some View {
         let continueEntries = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
-        let hasContinueWatching = !continueEntries.isEmpty
+        let favouriteEntries = userStore.favourites
         let watchLaterEntries = userStore.watchLater
-        let hubs = store.smartHubs(
+        let newAlerts = userStore.newEpisodeAlerts
+        let recentLive = recentLiveChannelsForHome
+        let hasAnyActivity = !newAlerts.isEmpty
+            || !continueEntries.isEmpty
+            || !favouriteEntries.isEmpty
+            || !watchLaterEntries.isEmpty
+            || !recentLive.isEmpty
+            || downloadManager.hasAnyItems
+
+        let isHomeStageCompact: Bool = {
+            guard let target = focusedHomeTarget else { return false }
+            switch target {
+            case .continueWatching:
+                return false
+            case .recommendation(let key):
+                return !key.hasPrefix("newep-")
+            case .favourite:
+                return !continueEntries.isEmpty || !newAlerts.isEmpty
+            case .watchLater, .recentLive, .downloadItem:
+                return true
+            }
+        }()
+
+        return VStack(spacing: 0) {
+            TVLivingFocusStage(
+                focused: focusedStageItem ?? defaultActivityStageItem(
+                    continueEntries: continueEntries,
+                    favourites: favouriteEntries,
+                    watchLater: watchLaterEntries,
+                    recentLive: recentLive
+                ),
+                store: store,
+                credentials: credentials,
+                tasteProfile: userStore.tasteProfile,
+                compact: isHomeStageCompact,
+                showMatchBadge: false,
+                ambientColor: $ambientStageColor
+            )
+
+            ScrollViewReader { verticalProxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        if store.isLoading && !hasAnyActivity {
+                            HStack(spacing: 16) {
+                                ProgressView()
+                                    .scaleEffect(1.2)
+                                    .tint(activeTheme.accent)
+                                Text(t("Loading your library…"))
+                                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white.opacity(0.78))
+                            }
+                            .padding(.horizontal, 26)
+                            .padding(.vertical, 18)
+                            .background(
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .fill(Color.white.opacity(0.06))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                    )
+                            )
+                        } else if !hasAnyActivity {
+                            VStack(alignment: .leading, spacing: 18) {
+                                Text(t("Your Home is Ready"))
+                                    .font(.system(size: 36, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                Text(t("Start watching Live TV, Movies, or Series — your watch history, favourites, Watch Later, and downloads will appear right here."))
+                                    .font(.system(size: 22, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.72))
+                                    .frame(maxWidth: 960, alignment: .leading)
+                                HStack(spacing: 18) {
+                                    Button {
+                                        handleSidebarSelection(.liveTV)
+                                    } label: {
+                                        Label(t("Live TV"), systemImage: "dot.radiowaves.left.and.right")
+                                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                                    }
+                                    .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 14))
+                                    Button {
+                                        handleSidebarSelection(.movies)
+                                    } label: {
+                                        Label(t("Movies"), systemImage: "film.fill")
+                                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                                    }
+                                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 14))
+                                    Button {
+                                        handleSidebarSelection(.series)
+                                    } label: {
+                                        Label(t("Series"), systemImage: "tv.fill")
+                                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                                    }
+                                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 14))
+                                }
+                            }
+                            .padding(.top, 24)
+                            .focusSection()
+                        }
+
+                        // 1. New Episodes for series the user watches or favourited
+                        if !newAlerts.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "sparkles.tv.fill").foregroundStyle(.green)
+                                    Text(t("New Episodes"))
+                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    Spacer()
+                                }
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 22) {
+                                            ForEach(newAlerts) { alert in
+                                                if let seriesItem = (store.items[.series] ?? []).first(where: { $0.id == alert.seriesID })
+                                                    ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
+                                                    Button {
+                                                        lastFocusedHomeTarget = .recommendation("newep-\(alert.seriesID)")
+                                                        selectedSeries = seriesItem
+                                                    } label: {
+                                                        HStack(spacing: 16) {
+                                                            OzResilientImage(urls: [seriesItem.artwork, seriesItem.backdrop], contentMode: .fill) {
+                                                                Color.white.opacity(0.08)
+                                                            }
+                                                            .frame(width: 78, height: 112)
+                                                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                                                            VStack(alignment: .leading, spacing: 6) {
+                                                                Text("+\(alert.newCount) \(t("NEW"))")
+                                                                    .font(.system(size: 14, weight: .heavy))
+                                                                    .foregroundStyle(.black)
+                                                                    .padding(.horizontal, 10)
+                                                                    .padding(.vertical, 4)
+                                                                    .background(Color.green, in: Capsule())
+                                                                Text(alert.seriesName)
+                                                                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                                                                    .foregroundStyle(.white)
+                                                                    .lineLimit(2)
+                                                                Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
+                                                                    .font(.system(size: 17, weight: .medium))
+                                                                    .foregroundStyle(.white.opacity(0.68))
+                                                            }
+                                                        }
+                                                        .padding(14)
+                                                        .frame(width: 360, alignment: .leading)
+                                                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                                    }
+                                                    .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05))
+                                                    .focused($focusedHomeTarget, equals: .recommendation("newep-\(alert.seriesID)"))
+                                                    .id("newep-\(alert.seriesID)")
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if case let .recommendation(key) = lastFocusedHomeTarget, key.hasPrefix("newep-") {
+                                            rowProxy.scrollTo(key, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("shelf-newep")
+                            .focusSection()
+                        }
+
+                        // 2. Continue Watching / Up Next
+                        if !continueEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(t("Up Next"))
+                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    Spacer()
+                                    Text(tf(continueEntries.count == 1 ? "{1} title" : "{1} titles", continueEntries.count.formatted()))
+                                        .font(.system(size: 20, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(continueEntries.prefix(16)) { entry in
+                                                wideUpNextButton(entry)
+                                                    .focused($focusedHomeTarget, equals: .continueWatching(entry.id))
+                                                    .id(entry.id)
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if case let .continueWatching(entryID) = lastFocusedHomeTarget {
+                                            rowProxy.scrollTo(entryID, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("shelf-cw")
+                            .focusSection()
+                        }
+
+                        // 3. Favourites (explicitly favourited Live, Movies & Series)
+                        if !favouriteEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Label(t("Favourites"), systemImage: "heart.fill")
+                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    Spacer()
+                                    Text(tf(favouriteEntries.count == 1 ? "{1} title" : "{1} titles", favouriteEntries.count.formatted()))
+                                        .font(.system(size: 20, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(favouriteEntries.prefix(20)) { entry in
+                                                let sectionQueue = favouriteEntries.filter { $0.section == entry.section }.map(\.item)
+                                                Button {
+                                                    lastFocusedHomeTarget = .favourite(entry.id)
+                                                    select(entry.item, in: entry.section, queue: sectionQueue)
+                                                } label: {
+                                                    StreamCard(
+                                                        item: entry.item,
+                                                        section: entry.section,
+                                                        isFavourite: true,
+                                                        progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress,
+                                                        downloadProgress: downloadManager.activeJob(section: entry.section, itemID: entry.item.id)?.progress,
+                                                        isDownloaded: downloadManager.isDownloaded(section: entry.section, itemID: entry.item.id),
+                                                        posterHeight: 270
+                                                    )
+                                                    .frame(width: 205)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                                .focused($focusedHomeTarget, equals: .favourite(entry.id))
+                                                .id(entry.id)
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        toggleFavourite(entry.item, in: entry.section)
+                                                    } label: {
+                                                        Label(t("Remove from Favourites"), systemImage: "heart.slash")
+                                                    }
+                                                    if entry.section != .live {
+                                                        Button {
+                                                            markAlreadyWatched(entry.item, in: entry.section)
+                                                        } label: {
+                                                            Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if case let .favourite(entryID) = lastFocusedHomeTarget {
+                                            rowProxy.scrollTo(entryID, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("shelf-favs")
+                            .focusSection()
+                        }
+
+                        // 4. Watch Later
+                        if !watchLaterEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Label(t("Watch Later"), systemImage: "bookmark.fill")
+                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    Spacer()
+                                    Text(tf(watchLaterEntries.count == 1 ? "{1} title" : "{1} titles", watchLaterEntries.count.formatted()))
+                                        .font(.system(size: 20, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(watchLaterEntries) { entry in
+                                                let favourited = userStore.isFavourite(entry.item, in: entry.section)
+                                                let sectionQueue = watchLaterEntries.filter { $0.section == entry.section }.map(\.item)
+                                                Button {
+                                                    lastFocusedHomeTarget = .watchLater(entry.id)
+                                                    select(entry.item, in: entry.section, queue: sectionQueue)
+                                                } label: {
+                                                    StreamCard(
+                                                        item: entry.item,
+                                                        section: entry.section,
+                                                        isFavourite: favourited,
+                                                        progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress,
+                                                        downloadProgress: downloadManager.activeJob(section: entry.section, itemID: entry.item.id)?.progress,
+                                                        isDownloaded: downloadManager.isDownloaded(section: entry.section, itemID: entry.item.id),
+                                                        posterHeight: 270
+                                                    )
+                                                    .frame(width: 205)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                                .focused($focusedHomeTarget, equals: .watchLater(entry.id))
+                                                .id(entry.id)
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        toggleWatchLater(entry.item, in: entry.section)
+                                                    } label: {
+                                                        Label(t("Remove from Watch Later"), systemImage: "bookmark.slash")
+                                                    }
+                                                    Button {
+                                                        toggleFavourite(entry.item, in: entry.section)
+                                                    } label: {
+                                                        Label(
+                                                            favourited ? t("Remove from Favourites") : t("Add to Favourites"),
+                                                            systemImage: favourited ? "heart.slash" : "heart"
+                                                        )
+                                                    }
+                                                    if entry.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: entry.item.id) {
+                                                        Button {
+                                                            startDownload(entry.item, in: .movies)
+                                                        } label: {
+                                                            Label(t("Download"), systemImage: "arrow.down.circle")
+                                                        }
+                                                    }
+                                                    Button {
+                                                        markAlreadyWatched(entry.item, in: entry.section)
+                                                    } label: {
+                                                        Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if case let .watchLater(entryID) = lastFocusedHomeTarget {
+                                            rowProxy.scrollTo(entryID, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("shelf-wl")
+                            .focusSection()
+                        }
+
+                        // 5. Recently Played Live Channels
+                        if !recentLive.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Label(t("Recently Played Live"), systemImage: "dot.radiowaves.left.and.right")
+                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    Spacer()
+                                }
+
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 20) {
+                                            ForEach(recentLive) { channel in
+                                                let fav = userStore.isFavourite(channel, in: .live)
+                                                Button {
+                                                    lastFocusedHomeTarget = .recentLive(channel.id)
+                                                    select(channel, in: .live, queue: recentLive)
+                                                } label: {
+                                                    HStack(spacing: 14) {
+                                                        ZStack {
+                                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                                .fill(Color.white.opacity(0.08))
+                                                            OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
+                                                                Image(systemName: "dot.radiowaves.left.and.right")
+                                                                    .font(.system(size: 24))
+                                                                    .foregroundStyle(activeTheme.accent)
+                                                            }
+                                                            .padding(8)
+                                                        }
+                                                        .frame(width: 82, height: 58)
+
+                                                        VStack(alignment: .leading, spacing: 4) {
+                                                            Text(channel.name)
+                                                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                                                                .foregroundStyle(.white)
+                                                                .lineLimit(1)
+                                                            if let nowProg = store.xmltvPrograms(for: channel).flatMap({ EPGNowNext.resolve(from: $0, at: .now).current }) {
+                                                                Text(nowProg.title)
+                                                                    .font(.system(size: 15, weight: .medium))
+                                                                    .foregroundStyle(activeTheme.accent)
+                                                                    .lineLimit(1)
+                                                            } else {
+                                                                Text(t("Live TV"))
+                                                                    .font(.system(size: 15, weight: .medium))
+                                                                    .foregroundStyle(.white.opacity(0.6))
+                                                            }
+                                                        }
+                                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                                        if fav {
+                                                            Image(systemName: "heart.fill")
+                                                                .font(.system(size: 16, weight: .bold))
+                                                                .foregroundStyle(.pink)
+                                                        }
+                                                    }
+                                                    .padding(.horizontal, 16)
+                                                    .padding(.vertical, 14)
+                                                    .frame(width: 340, alignment: .leading)
+                                                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.04, fillOnFocus: true))
+                                                .focused($focusedHomeTarget, equals: .recentLive(channel.id))
+                                                .id(channel.id)
+                                                .contextMenu {
+                                                    Button {
+                                                        toggleFavourite(channel, in: .live)
+                                                    } label: {
+                                                        Label(fav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: fav ? "heart.slash" : "heart")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 20)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if case let .recentLive(chID) = lastFocusedHomeTarget {
+                                            rowProxy.scrollTo(chID, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("shelf-live")
+                            .focusSection()
+                        }
+
+                        // 6. Downloads
+                        if downloadManager.hasAnyItems {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .center) {
+                                    Label(t("Downloads"), systemImage: "arrow.down.circle.fill")
+                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    if downloadManager.totalStorageBytes > 0 {
+                                        Text(downloadManager.formattedTotalStorage)
+                                            .font(.system(size: 19, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(activeTheme.accent)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .background(activeTheme.accent.opacity(0.16), in: Capsule())
+                                    }
+                                    Spacer()
+                                    Button(t("Downloads")) {
+                                        showingDownloads = true
+                                    }
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 8))
+                                }
+
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(downloadManager.activeJobs) { job in
+                                                Button {
+                                                    showingDownloads = true
+                                                } label: {
+                                                    VStack(alignment: .leading, spacing: 8) {
+                                                        StreamCard(
+                                                            item: job.parentSeries ?? job.item,
+                                                            section: job.section,
+                                                            isFavourite: false,
+                                                            progress: nil,
+                                                            downloadProgress: job.progress,
+                                                            posterHeight: 270
+                                                        )
+                                                        let statusLabel: String = switch job.state {
+                                                        case .queued: t("Queued")
+                                                        case .downloading: "\(t("Downloading")) \(Int(job.progress * 100))%"
+                                                        case .paused: "\(t("Paused")) · \(Int(job.progress * 100))%"
+                                                        case .failed: t("Download Failed")
+                                                        }
+                                                        Text(statusLabel)
+                                                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                                                            .foregroundStyle(job.state == .paused ? .orange : activeTheme.accent)
+                                                            .lineLimit(1)
+                                                            .padding(.horizontal, 8)
+                                                            .padding(.bottom, 6)
+                                                    }
+                                                    .frame(width: 205)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                                .focused($focusedHomeTarget, equals: .downloadItem("job-\(job.id)"))
+                                                .id("job-\(job.id)")
+                                            }
+
+                                            ForEach(downloadManager.downloads) { entry in
+                                                Button {
+                                                    lastFocusedHomeTarget = .downloadItem(entry.id)
+                                                    playDownloadedItem(entry)
+                                                } label: {
+                                                    VStack(alignment: .leading, spacing: 8) {
+                                                        StreamCard(
+                                                            item: entry.section == .series ? StreamItem(
+                                                                id: entry.item.id,
+                                                                name: entry.displayTitle,
+                                                                artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork
+                                                            ) : StreamItem(
+                                                                id: entry.item.id,
+                                                                name: entry.item.name,
+                                                                artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork
+                                                            ),
+                                                            section: entry.section,
+                                                            isFavourite: false,
+                                                            progress: userStore.historyEntry(for: (entry.parentSeries ?? entry.item).id, in: entry.section)?.progress,
+                                                            posterHeight: 270
+                                                        )
+                                                        Text("\(t("Offline")) · \(entry.formattedSize)")
+                                                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                                                            .foregroundStyle(.green)
+                                                            .lineLimit(1)
+                                                            .padding(.horizontal, 8)
+                                                            .padding(.bottom, 6)
+                                                    }
+                                                    .frame(width: 205)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                                .focused($focusedHomeTarget, equals: .downloadItem(entry.id))
+                                                .id(entry.id)
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        downloadManager.deleteDownload(id: entry.id)
+                                                    } label: {
+                                                        Label(t("Delete Download"), systemImage: "trash")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if case let .downloadItem(dlID) = lastFocusedHomeTarget {
+                                            rowProxy.scrollTo(dlID, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("shelf-dl")
+                            .focusSection()
+                        }
+                    }
+                    .padding(.horizontal, 44)
+                    .padding(.top, 10)
+                    .padding(.bottom, 48)
+                }
+                .onAppear {
+                    let fallbackTarget: HomeFocusTarget? = {
+                        if let firstAlert = newAlerts.first { return .recommendation("newep-\(firstAlert.seriesID)") }
+                        if let firstCW = continueEntries.first { return .continueWatching(firstCW.id) }
+                        if let firstFav = favouriteEntries.first { return .favourite(firstFav.id) }
+                        if let firstWL = watchLaterEntries.first { return .watchLater(firstWL.id) }
+                        if let firstLive = recentLive.first { return .recentLive(firstLive.id) }
+                        if let firstDL = downloadManager.downloads.first { return .downloadItem(firstDL.id) }
+                        return nil
+                    }()
+                    let target = lastFocusedHomeTarget ?? fallbackTarget
+                    if let target {
+                        updateFocusedStage(for: target)
+                        DispatchQueue.main.async {
+                            verticalProxy.scrollTo(homeShelfID(for: target), anchor: .center)
+                            focusedHomeTarget = target
+                        }
+                    }
+                }
+            }
+            .focusSection()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .focusSection()
+        .onChange(of: focusedHomeTarget) { _, newValue in
+            guard let newValue else { return }
+            lastFocusedHomeTarget = newValue
+            stageFocusDebounceTask?.cancel()
+            stageFocusDebounceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled else { return }
+                updateFocusedStage(for: newValue)
+            }
+        }
+    }
+
+    /// Opt-in Smart Recommendations page (shown only when `appSettings.showSmartRecommendations` is enabled).
+    private var discoverScreen: some View {
+        let pickedRecs = userStore.recommendations.pickedForYou
+        let becauseRecs = userStore.recommendations.becauseYouWatched
+        let homeTopTen = store.topTen(
             hiddenCategoryKeys: userStore.hiddenCategoryKeys,
             kidsMode: userStore.activeProfile.isKids,
             tasteProfile: userStore.tasteProfile
         )
-        let newAlerts = userStore.newEpisodeAlerts
-        let pickedRecs = userStore.recommendations.pickedForYou
-        let becauseRecs = userStore.recommendations.becauseYouWatched
-        let homeTopTen = store.topTen(
+        let hubs = store.smartHubs(
             hiddenCategoryKeys: userStore.hiddenCategoryKeys,
             kidsMode: userStore.activeProfile.isKids,
             tasteProfile: userStore.tasteProfile
@@ -2284,11 +3092,7 @@ struct ContentView: View {
             kidsMode: userStore.activeProfile.isKids,
             tasteProfile: userStore.tasteProfile
         )
-        let showPersonalizeBanner = !userStore.tasteProfile.hasCompletedOnboarding
-            && !userStore.tasteProfile.dismissedOnboardingBanner
-            && !userStore.tasteProfile.hasAnyPreferences
-            && !store.items.values.allSatisfy(\.isEmpty)
-        let isHomeCurating = store.isLoading
+        let isCurating = store.isLoading
             || userStore.isRefreshingRecommendations
             || store.isDiscoveryLoading(
                 sections: [.movies, .series],
@@ -2296,233 +3100,73 @@ struct ContentView: View {
                 kidsMode: userStore.activeProfile.isKids,
                 tasteProfile: userStore.tasteProfile
             )
-        let recentMovies = (pickedRecs.isEmpty && !isHomeCurating) ? store.homeRecentMovies(limit: 14, tasteProfile: userStore.tasteProfile) : []
-
-        let isHomeStageCompact: Bool = {
-            guard let target = focusedHomeTarget else { return false }
-            switch target {
-            case .continueWatching:
-                return false
-            case .recommendation(let key):
-                if !newAlerts.isEmpty && key.hasPrefix("newep-") { return false }
-                if !hasContinueWatching && newAlerts.isEmpty && key.hasPrefix("top10-") { return false }
-                return true
-            case .watchLater, .downloadItem:
-                return true
-            }
-        }()
 
         return VStack(spacing: 0) {
-            // Dynamic Living Focus Stage (Netflix / Apple TV+ / Max): gently compacts as you scroll into lower shelves
             TVLivingFocusStage(
-                focused: focusedStageItem ?? defaultStageItem(continueEntries: continueEntries, pickedRecs: pickedRecs, recentMovies: recentMovies),
+                focused: focusedStageItem ?? defaultStageItem(continueEntries: [], pickedRecs: pickedRecs, recentMovies: []),
                 store: store,
                 credentials: credentials,
                 tasteProfile: userStore.tasteProfile,
-                compact: isHomeStageCompact,
+                compact: false,
+                showMatchBadge: true,
                 ambientColor: $ambientStageColor
             )
 
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 20) {
-                    if isHomeCurating && homeTopTen.isEmpty && pickedRecs.isEmpty && editorialShelves.isEmpty {
+                VStack(alignment: .leading, spacing: 22) {
+                    HStack {
+                        Label(t("Discover"), systemImage: "sparkles")
+                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Button {
+                            showingTasteOnboarding = true
+                        } label: {
+                            Label(t("Taste Studio"), systemImage: "wand.and.stars")
+                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+                    }
+                    .focusSection()
+
+                    if isCurating && homeTopTen.isEmpty && pickedRecs.isEmpty && editorialShelves.isEmpty {
                         HStack(spacing: 16) {
                             ProgressView()
                                 .scaleEffect(1.2)
                                 .tint(activeTheme.accent)
-                            Text(store.isLoading ? t("Loading your library…") : t("Curating your picks…"))
+                            Text(t("Curating your picks…"))
                                 .font(.system(size: 22, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.78))
                         }
                         .padding(.horizontal, 26)
                         .padding(.vertical, 18)
-                        .background(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                                )
-                        )
-                    }
-                    if !newAlerts.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "sparkles.tv.fill").foregroundStyle(.green)
-                                Text(t("New Episodes"))
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                                Spacer()
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 22) {
-                                    ForEach(newAlerts) { alert in
-                                        if let seriesItem = (store.items[.series] ?? []).first(where: { $0.id == alert.seriesID })
-                                            ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
-                                            Button {
-                                                selectedSeries = seriesItem
-                                            } label: {
-                                                HStack(spacing: 16) {
-                                                    OzResilientImage(urls: [seriesItem.artwork, seriesItem.backdrop], contentMode: .fill) {
-                                                        Color.white.opacity(0.08)
-                                                    }
-                                                    .frame(width: 78, height: 112)
-                                                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                                                    VStack(alignment: .leading, spacing: 6) {
-                                                        Text("+\(alert.newCount) \(t("NEW"))")
-                                                            .font(.system(size: 14, weight: .heavy))
-                                                            .foregroundStyle(.black)
-                                                            .padding(.horizontal, 10)
-                                                            .padding(.vertical, 4)
-                                                            .background(Color.green, in: Capsule())
-                                                        Text(alert.seriesName)
-                                                            .font(.system(size: 22, weight: .bold, design: .rounded))
-                                                            .foregroundStyle(.white)
-                                                            .lineLimit(2)
-                                                        Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
-                                                            .font(.system(size: 17, weight: .medium))
-                                                            .foregroundStyle(.white.opacity(0.68))
-                                                    }
-                                                }
-                                                .padding(14)
-                                                .frame(width: 360, alignment: .leading)
-                                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                            }
-                                            .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05))
-                                            .focused($focusedHomeTarget, equals: .recommendation("newep-\(alert.seriesID)"))
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 22)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
-                        }
-                        .focusSection()
+                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.white.opacity(0.06)))
                     }
 
-                    if hasContinueWatching {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(t("Up Next"))
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                                Spacer()
-                                Text(tf(continueEntries.count == 1 ? "{1} title" : "{1} titles", continueEntries.count.formatted()))
-                                    .font(.system(size: 20, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.65))
-                            }
-
-                            ScrollViewReader { proxy in
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    LazyHStack(spacing: 24) {
-                                        ForEach(continueEntries.prefix(12)) { entry in
-                                            wideUpNextButton(entry)
-                                                .focused($focusedHomeTarget, equals: .continueWatching(entry.id))
-                                                .id(entry.id)
-                                        }
-                                    }
-                                    .padding(.vertical, 22)
-                                    .padding(.horizontal, 18)
-                                }
-                                .scrollClipDisabled()
-                                .onAppear {
-                                    if case let .continueWatching(entryID) = lastFocusedHomeTarget {
-                                        proxy.scrollTo(entryID, anchor: .center)
-                                    }
-                                }
-                            }
-                        }
-                        .focusSection()
+                    if !pickedRecs.isEmpty {
+                        let pickedTitle = userStore.activeProfile.id == UserProfile.defaultID
+                            ? t("Picked for You")
+                            : tf("Picked for {1}", userStore.activeProfile.name)
+                        recommendationShelf(title: pickedTitle, items: pickedRecs, keyPrefix: "picked")
                     }
 
-                    let homeLiveNow = store.liveOnNowShelves(
-                        hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                        kidsMode: userStore.activeProfile.isKids,
-                        tasteProfile: userStore.tasteProfile,
-                        limit: 14
-                    )
-                    if !homeLiveNow.sportsNow.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "sportscourt.fill").foregroundStyle(.green)
-                                Text("Live Sports Right Now")
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                                Spacer()
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 22) {
-                                    ForEach(homeLiveNow.sportsNow) { match in
-                                        Button {
-                                            select(match.channel, in: .live, queue: homeLiveNow.sportsNow.map(\.channel))
-                                        } label: {
-                                            TVLiveBroadcastMatchCard(match: match, hasAlert: false)
-                                        }
-                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 20, focusScale: 1.04, fillOnFocus: true))
-                                    }
-                                }
-                                .padding(.vertical, 18)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
-                        }
-                        .focusSection()
+                    if !becauseRecs.isEmpty, let anchorTitle = userStore.recommendations.becauseYouWatchedTitle {
+                        let shelfTitle = userStore.recommendations.becauseIsFavourite
+                            ? tf("Because You Liked {1}", anchorTitle)
+                            : tf("Because You Watched {1}", anchorTitle)
+                        recommendationShelf(title: shelfTitle, items: becauseRecs, keyPrefix: "because")
                     }
 
-                    if !homeLiveNow.moviesNow.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "film.stack.fill").foregroundStyle(activeTheme.accent)
-                                Text("Movies On TV Right Now")
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                                Spacer()
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 22) {
-                                    ForEach(homeLiveNow.moviesNow) { match in
-                                        Button {
-                                            select(match.channel, in: .live, queue: homeLiveNow.moviesNow.map(\.channel))
-                                        } label: {
-                                            TVLiveBroadcastMatchCard(match: match, hasAlert: false)
-                                        }
-                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 20, focusScale: 1.04, fillOnFocus: true))
-                                        .contextMenu {
-                                            Button {
-                                                select(match.channel, in: .live, queue: homeLiveNow.moviesNow.map(\.channel))
-                                            } label: {
-                                                Label("Watch Live Channel", systemImage: "play.fill")
-                                            }
-                                            if let vod = match.matchedVODMovie {
-                                                Button {
-                                                    select(vod, in: .movies, queue: [vod])
-                                                } label: {
-                                                    Label("Play On-Demand From Start", systemImage: "film.fill")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 18)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
-                        }
-                        .focusSection()
-                    }
-
-                    // OzOTV 3.0: Netflix / Max Sculpted "Top 10 in Your Library"
                     if !homeTopTen.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(t("Top 10 in Your Library"))
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                                Spacer()
-                            }
+                            Text(t("Top 10 in Your Library"))
+                                .font(.system(size: 30, weight: .bold, design: .rounded))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 26) {
                                     ForEach(homeTopTen) { entry in
                                         let focusKey = "top10-\(entry.section.id)-\(entry.item.id)"
                                         let sameSecQueue = homeTopTen.filter { $0.section == entry.section }.map(\.item)
                                         Button {
-                                            lastFocusedHomeTarget = .recommendation(focusKey)
                                             select(entry.item, in: entry.section, queue: sameSecQueue)
                                         } label: {
                                             TVTopTenCard(
@@ -2532,6 +3176,18 @@ struct ContentView: View {
                                         }
                                         .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05))
                                         .focused($focusedHomeTarget, equals: .recommendation(focusKey))
+                                        .contextMenu {
+                                            Button {
+                                                markAlreadyWatched(entry.item, in: entry.section)
+                                            } label: {
+                                                Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                            }
+                                            Button(role: .destructive) {
+                                                dismissRecommendation(entry.item, in: entry.section)
+                                            } label: {
+                                                Label(t("Not Interested"), systemImage: "eye.slash")
+                                            }
+                                        }
                                     }
                                 }
                                 .padding(.vertical, 22)
@@ -2542,14 +3198,10 @@ struct ContentView: View {
                         .focusSection()
                     }
 
-                    // Phase B: Disney+-Style Smart Visual Hubs
                     if !hubs.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(t("Browse by Hub"))
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                                Spacer()
-                            }
+                            Text(t("Browse by Hub"))
+                                .font(.system(size: 30, weight: .bold, design: .rounded))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 22) {
                                     ForEach(hubs) { match in
@@ -2570,21 +3222,6 @@ struct ContentView: View {
                         .focusSection()
                     }
 
-                    if !pickedRecs.isEmpty {
-                        let pickedTitle = userStore.activeProfile.id == UserProfile.defaultID
-                            ? t("Picked for You")
-                            : tf("Picked for {1}", userStore.activeProfile.name)
-                        recommendationShelf(title: pickedTitle, items: pickedRecs, keyPrefix: "picked")
-                    }
-
-                    if !becauseRecs.isEmpty, let anchorTitle = userStore.recommendations.becauseYouWatchedTitle {
-                        let shelfTitle = userStore.recommendations.becauseIsFavourite
-                            ? tf("Because You Liked {1}", anchorTitle)
-                            : tf("Because You Watched {1}", anchorTitle)
-                        recommendationShelf(title: shelfTitle, items: becauseRecs, keyPrefix: "because")
-                    }
-
-                    // OzOTV 3.0: Editorial Micro-Collections (Critically Acclaimed, 4K Cinema, Fresh Releases)
                     ForEach(editorialShelves.prefix(3)) { shelf in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -2604,7 +3241,6 @@ struct ContentView: View {
                                         let queue = shelf.items.filter { $0.section == pair.section }.map(\.item)
                                         let fav = userStore.isFavourite(pair.item, in: pair.section)
                                         Button {
-                                            lastFocusedHomeTarget = .recommendation(focusKey)
                                             select(pair.item, in: pair.section, queue: queue)
                                         } label: {
                                             StreamCard(
@@ -2620,6 +3256,18 @@ struct ContentView: View {
                                         }
                                         .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
                                         .focused($focusedHomeTarget, equals: .recommendation(focusKey))
+                                        .contextMenu {
+                                            Button {
+                                                markAlreadyWatched(pair.item, in: pair.section)
+                                            } label: {
+                                                Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                            }
+                                            Button(role: .destructive) {
+                                                dismissRecommendation(pair.item, in: pair.section)
+                                            } label: {
+                                                Label(t("Not Interested"), systemImage: "eye.slash")
+                                            }
+                                        }
                                     }
                                 }
                                 .padding(.vertical, 22)
@@ -2629,297 +3277,17 @@ struct ContentView: View {
                         }
                         .focusSection()
                     }
-
-                    if !recentMovies.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(t("Movies"))
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                                Spacer()
-                                Button(t("See All")) {
-                                    selectedSection = .movies
-                                }
-                                .font(.system(size: 20, weight: .semibold))
-                                .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 12, horizontalPadding: 16, verticalPadding: 8))
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 24) {
-                                    ForEach(recentMovies) { group in
-                                        let favourited = userStore.isFavourite(group.primary, in: .movies)
-                                        Button {
-                                            select(group.primary, in: .movies, queue: recentMovies.map(\.primary))
-                                        } label: {
-                                            StreamCard(
-                                                item: group.primary,
-                                                section: .movies,
-                                                isFavourite: favourited,
-                                                progress: userStore.historyEntry(for: group.primary.id, in: .movies)?.progress,
-                                                downloadProgress: downloadManager.activeJob(section: .movies, itemID: group.primary.id)?.progress,
-                                                isDownloaded: downloadManager.isDownloaded(section: .movies, itemID: group.primary.id),
-                                                posterHeight: 265
-                                            )
-                                            .frame(width: 200)
-                                        }
-                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-                                        .focused($focusedHomeTarget, equals: .recommendation("movie-\(group.primary.id)"))
-                                    }
-                                }
-                                .padding(.vertical, 22)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
-                        }
-                        .focusSection()
-                    }
-
-                    if showPersonalizeBanner {
-                        HStack(spacing: 24) {
-                            Image(systemName: "wand.and.stars")
-                                .font(.system(size: 34, weight: .bold))
-                                .foregroundStyle(activeTheme.accent)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(userStore.activeProfile.id == UserProfile.defaultID ? t("Personalize Your Feed") : tf("Personalize {1}'s Feed", userStore.activeProfile.name))
-                                    .font(.system(size: 26, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                Text(t("Set up languages, genres, moods, quality bar & studio picks for this profile"))
-                                    .font(.system(size: 19, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.72))
-                                    .lineLimit(2)
-                            }
-                            Spacer(minLength: 16)
-                            Button {
-                                showingTasteOnboarding = true
-                            } label: {
-                                Label(t("Personalize"), systemImage: "sparkles")
-                                    .font(.system(size: 22, weight: .bold))
-                            }
-                            .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 14, horizontalPadding: 24, verticalPadding: 12))
-
-                            Button(t("Maybe Later")) {
-                                userStore.dismissOnboardingBanner()
-                            }
-                            .font(.system(size: 21, weight: .semibold))
-                            .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
-                        }
-                        .padding(.horizontal, 28)
-                        .padding(.vertical, 20)
-                        .background(
-                            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                .fill(Color(red: 0.08, green: 0.12, blue: 0.20).opacity(0.92))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                        .stroke(activeTheme.accent.opacity(0.35), lineWidth: 1.4)
-                                )
-                        )
-                        .focusSection()
-                    }
-
-                if !watchLaterEntries.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Label(t("Watch Later"), systemImage: "bookmark.fill")
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
-                            Spacer()
-                            Text(tf(watchLaterEntries.count == 1 ? "{1} title" : "{1} titles", watchLaterEntries.count.formatted()))
-                                .font(.system(size: 22, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.68))
-                        }
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 24) {
-                                ForEach(watchLaterEntries) { entry in
-                                    let favourited = userStore.isFavourite(entry.item, in: entry.section)
-                                    let sectionQueue = watchLaterEntries.filter { $0.section == entry.section }.map(\.item)
-                                    Button {
-                                        lastFocusedHomeTarget = .watchLater(entry.id)
-                                        select(entry.item, in: entry.section, queue: sectionQueue)
-                                    } label: {
-                                        StreamCard(
-                                            item: entry.item,
-                                            section: entry.section,
-                                            isFavourite: favourited,
-                                            progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress,
-                                            downloadProgress: downloadManager.activeJob(section: entry.section, itemID: entry.item.id)?.progress,
-                                            isDownloaded: downloadManager.isDownloaded(section: entry.section, itemID: entry.item.id),
-                                            posterHeight: 285
-                                        )
-                                        .frame(width: 215)
-                                    }
-                                    .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-                                    .focused($focusedHomeTarget, equals: .watchLater(entry.id))
-                                    .contextMenu {
-                                        Button(role: .destructive) {
-                                            toggleWatchLater(entry.item, in: entry.section)
-                                        } label: {
-                                            Label(t("Remove from Watch Later"), systemImage: "bookmark.slash")
-                                        }
-                                        Button {
-                                            toggleFavourite(entry.item, in: entry.section)
-                                        } label: {
-                                            Label(
-                                                favourited ? t("Remove from Favourites") : t("Add to Favourites"),
-                                                systemImage: favourited ? "heart.slash" : "heart"
-                                            )
-                                        }
-                                        if entry.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: entry.item.id) {
-                                            Button {
-                                                startDownload(entry.item, in: .movies)
-                                            } label: {
-                                                Label(t("Download"), systemImage: "arrow.down.circle")
-                                            }
-                                        }
-                                        Button {
-                                            markAlreadyWatched(entry.item, in: entry.section)
-                                        } label: {
-                                            Label(t("Already Watched"), systemImage: "checkmark.circle")
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 22)
-                            .padding(.horizontal, 18)
-                        }
-                        .scrollClipDisabled()
-                    }
-                    .focusSection()
                 }
-
-                if downloadManager.hasAnyItems {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .center) {
-                            Label(t("Downloads"), systemImage: "arrow.down.circle.fill")
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
-                            if downloadManager.totalStorageBytes > 0 {
-                                Text(downloadManager.formattedTotalStorage)
-                                    .font(.system(size: 19, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(activeTheme.accent)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 5)
-                                    .background(activeTheme.accent.opacity(0.16), in: Capsule())
-                            }
-                            Spacer()
-                            Button(t("Downloads")) {
-                                showingDownloads = true
-                            }
-                            .font(.system(size: 20, weight: .semibold))
-                            .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 8))
-                        }
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 24) {
-                                ForEach(downloadManager.activeJobs) { job in
-                                    Button {
-                                        showingDownloads = true
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            StreamCard(
-                                                item: job.parentSeries ?? job.item,
-                                                section: job.section,
-                                                isFavourite: false,
-                                                progress: nil,
-                                                downloadProgress: job.progress,
-                                                posterHeight: 285
-                                            )
-                                            let statusLabel: String = switch job.state {
-                                            case .queued: t("Queued")
-                                            case .downloading: "\(t("Downloading")) \(Int(job.progress * 100))%"
-                                            case .paused: "\(t("Paused")) · \(Int(job.progress * 100))%"
-                                            case .failed: t("Download Failed")
-                                            }
-                                            Text(statusLabel)
-                                                .font(.system(size: 17, weight: .bold, design: .rounded))
-                                                .foregroundStyle(job.state == .paused ? .orange : activeTheme.accent)
-                                                .lineLimit(1)
-                                                .padding(.horizontal, 8)
-                                                .padding(.bottom, 6)
-                                        }
-                                        .frame(width: 215)
-                                    }
-                                    .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-                                    .focused($focusedHomeTarget, equals: .downloadItem("job-\(job.id)"))
-                                    .contextMenu {
-                                        if job.state == .paused {
-                                            Button {
-                                                downloadManager.resumeDownload(id: job.id)
-                                            } label: {
-                                                Label(t("Resume"), systemImage: "play.circle")
-                                            }
-                                        } else if job.state == .downloading || job.state == .queued {
-                                            Button {
-                                                downloadManager.pauseDownload(id: job.id)
-                                            } label: {
-                                                Label(t("Pause"), systemImage: "pause.circle")
-                                            }
-                                        }
-                                        Button(role: .destructive) {
-                                            downloadManager.cancelDownload(id: job.id)
-                                        } label: {
-                                            Label(t("Cancel Download"), systemImage: "xmark.circle")
-                                        }
-                                    }
-                                }
-
-                                ForEach(downloadManager.downloads) { entry in
-                                    Button {
-                                        lastFocusedHomeTarget = .downloadItem(entry.id)
-                                        playDownloadedItem(entry)
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            StreamCard(
-                                                item: entry.section == .series ? StreamItem(
-                                                    id: entry.item.id,
-                                                    name: entry.displayTitle,
-                                                    artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork
-                                                ) : StreamItem(
-                                                    id: entry.item.id,
-                                                    name: entry.item.name,
-                                                    artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork
-                                                ),
-                                                section: entry.section,
-                                                isFavourite: false,
-                                                progress: userStore.historyEntry(for: (entry.parentSeries ?? entry.item).id, in: entry.section)?.progress,
-                                                posterHeight: 285
-                                            )
-                                            Text("\(t("Offline")) · \(entry.formattedSize)")
-                                                .font(.system(size: 17, weight: .bold, design: .rounded))
-                                                .foregroundStyle(.green)
-                                                .lineLimit(1)
-                                                .padding(.horizontal, 8)
-                                                .padding(.bottom, 6)
-                                        }
-                                        .frame(width: 215)
-                                    }
-                                    .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-                                    .focused($focusedHomeTarget, equals: .downloadItem(entry.id))
-                                    .contextMenu {
-                                        Button(role: .destructive) {
-                                            downloadManager.deleteDownload(id: entry.id)
-                                        } label: {
-                                            Label(t("Delete Download"), systemImage: "trash")
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 22)
-                            .padding(.horizontal, 18)
-                        }
-                        .scrollClipDisabled()
-                    }
-                    .focusSection()
-                }
+                .padding(.horizontal, 44)
+                .padding(.top, 10)
+                .padding(.bottom, 48)
             }
-            .padding(.horizontal, 44)
-            .padding(.top, 10)
-            .padding(.bottom, 48)
-        }
-        .focusSection()
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .focusSection()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .focusSection()
         .onChange(of: focusedHomeTarget) { _, newValue in
             guard let newValue else { return }
-            lastFocusedHomeTarget = newValue
-            // Debounce stage updates during fast remote scrolling so focus transitions stay instant (60fps)
             stageFocusDebounceTask?.cancel()
             stageFocusDebounceTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(110))
@@ -2928,21 +3296,59 @@ struct ContentView: View {
             }
         }
         .onAppear {
-            let fallbackTarget: HomeFocusTarget? = {
-                if let firstCW = continueEntries.first { return .continueWatching(firstCW.id) }
-                if let firstPicked = pickedRecs.first { return .recommendation("picked-\(firstPicked.id)") }
-                if let firstHub = hubs.first { return .recommendation("hub-\(firstHub.hub.id)") }
-                if let firstMovie = recentMovies.first { return .recommendation("movie-\(firstMovie.primary.id)") }
-                return nil
-            }()
-            let target = lastFocusedHomeTarget ?? fallbackTarget
-            if let target {
-                updateFocusedStage(for: target)
-                DispatchQueue.main.async {
-                    focusedHomeTarget = target
-                }
+            if userStore.recommendations.pickedForYou.isEmpty {
+                userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings), force: true)
             }
         }
+    }
+
+    private func defaultActivityStageItem(
+        continueEntries: [WatchHistoryEntry],
+        favourites: [FavouriteEntry],
+        watchLater: [WatchLaterEntry],
+        recentLive: [StreamItem]
+    ) -> FocusedStageItem? {
+        if let first = continueEntries.first {
+            return FocusedStageItem(
+                section: first.section,
+                item: first.item,
+                subtitle: first.subtitle,
+                sourceCount: store.cachedVariantCount(for: first.item, in: first.section),
+                hasNewEpisode: userStore.newEpisodeAlert(for: first.item.id) != nil,
+                progress: first.progress
+            )
+        }
+        if let fav = favourites.first {
+            return FocusedStageItem(
+                section: fav.section,
+                item: fav.item,
+                subtitle: t("Favourites"),
+                sourceCount: store.cachedVariantCount(for: fav.item, in: fav.section),
+                hasNewEpisode: userStore.newEpisodeAlert(for: fav.item.id) != nil,
+                progress: userStore.historyEntry(for: fav.item.id, in: fav.section)?.progress
+            )
+        }
+        if let wl = watchLater.first {
+            return FocusedStageItem(
+                section: wl.section,
+                item: wl.item,
+                subtitle: t("Watch Later"),
+                sourceCount: store.cachedVariantCount(for: wl.item, in: wl.section),
+                hasNewEpisode: userStore.newEpisodeAlert(for: wl.item.id) != nil,
+                progress: userStore.historyEntry(for: wl.item.id, in: wl.section)?.progress
+            )
+        }
+        if let ch = recentLive.first {
+            return FocusedStageItem(
+                section: .live,
+                item: ch,
+                subtitle: t("Recently Played Live"),
+                sourceCount: 1,
+                hasNewEpisode: false,
+                progress: nil
+            )
+        }
+        return nil
     }
 
     private func defaultStageItem(
@@ -2994,6 +3400,28 @@ struct ContentView: View {
                     sourceCount: store.cachedVariantCount(for: entry.item, in: entry.section),
                     hasNewEpisode: userStore.newEpisodeAlert(for: entry.item.id) != nil,
                     progress: entry.progress
+                )
+            }
+        case .favourite(let entryID):
+            if let entry = userStore.favourites.first(where: { $0.id == entryID }) {
+                focusedStageItem = FocusedStageItem(
+                    section: entry.section,
+                    item: entry.item,
+                    subtitle: t("Favourites"),
+                    sourceCount: store.cachedVariantCount(for: entry.item, in: entry.section),
+                    hasNewEpisode: userStore.newEpisodeAlert(for: entry.item.id) != nil,
+                    progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress
+                )
+            }
+        case .recentLive(let chID):
+            if let ch = (store.items[.live] ?? []).first(where: { $0.id == chID }) {
+                focusedStageItem = FocusedStageItem(
+                    section: .live,
+                    item: ch,
+                    subtitle: t("Recently Played Live"),
+                    sourceCount: 1,
+                    hasNewEpisode: false,
+                    progress: nil
                 )
             }
         case .watchLater(let entryID):
@@ -3141,17 +3569,81 @@ struct ContentView: View {
                             .font(.system(size: 21, weight: .semibold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
+
+                    Button {
+                        showingMyStuff = false
+                        showingWatchHistory = true
+                    } label: {
+                        Label("\(t("Watch History")) (\(userStore.watchHistory.count))", systemImage: "clock.arrow.circlepath")
+                            .font(.system(size: 21, weight: .semibold))
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
                 }
                 .focusSection()
 
-                if userStore.favourites.isEmpty && userStore.watchLater.isEmpty && downloadManager.downloads.isEmpty {
+                if userStore.favourites.isEmpty && userStore.watchLater.isEmpty && downloadManager.downloads.isEmpty && userStore.watchHistory.isEmpty {
                     ContentUnavailableView(
                         t("Your library is empty"),
                         systemImage: "bookmark.fill",
-                        description: Text(t("Add Favourites, Watch Later titles, or Offline Downloads to see them all here."))
+                        description: Text(t("Add Favourites, Watch Later titles, Watch History, or Offline Downloads to see them all here."))
                     )
                     .frame(maxWidth: .infinity, minHeight: 420)
                 } else {
+                    if !userStore.watchHistory.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .center, spacing: 16) {
+                                Label(t("Watch History"), systemImage: "clock.arrow.circlepath")
+                                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                                Spacer()
+                                Button(t("See All")) {
+                                    showingMyStuff = false
+                                    showingWatchHistory = true
+                                }
+                                .font(.system(size: 20, weight: .semibold))
+                                .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 8))
+                            }
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 24) {
+                                    ForEach(userStore.watchHistory.prefix(16)) { entry in
+                                        Button {
+                                            resumeHistoryEntry(entry)
+                                        } label: {
+                                            StreamCard(
+                                                item: entry.item,
+                                                section: entry.section,
+                                                isFavourite: userStore.isFavourite(entry.item, in: entry.section),
+                                                progress: entry.progress,
+                                                posterHeight: 270
+                                            )
+                                            .frame(width: 205)
+                                        }
+                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                        .contextMenu {
+                                            Button {
+                                                resumeHistoryEntry(entry)
+                                            } label: {
+                                                Label(t("Resume"), systemImage: "play.fill")
+                                            }
+                                            Button {
+                                                resumeHistoryEntry(entry, startFromBeginning: true)
+                                            } label: {
+                                                Label(t("Play from Beginning"), systemImage: "arrow.counterclockwise")
+                                            }
+                                            Button(role: .destructive) {
+                                                userStore.removeFromHistory(entry, playbackURLProvider: resolvePlaybackURL)
+                                            } label: {
+                                                Label(t("Remove from History"), systemImage: "trash")
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 22)
+                                .padding(.horizontal, 18)
+                            }
+                            .scrollClipDisabled()
+                        }
+                        .focusSection()
+                    }
                     if !userStore.watchLater.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(t("Watch Later")).font(.system(size: 30, weight: .bold, design: .rounded))
@@ -3255,6 +3747,161 @@ struct ContentView: View {
             .padding(.horizontal, 44)
             .padding(.top, showsCollapsibleSidebar ? 94 : 32)
             .padding(.bottom, 32)
+        }
+    }
+
+    private var watchHistoryScreen: some View {
+        let relativeFormatter: RelativeDateTimeFormatter = {
+            let f = RelativeDateTimeFormatter()
+            f.locale = Locale(identifier: activeLanguage.localeIdentifier)
+            f.unitsStyle = .short
+            return f
+        }()
+        return ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 26) {
+                HStack(spacing: 18) {
+                    Button {
+                        showingWatchHistory = false
+                        showingMyStuff = true
+                    } label: {
+                        Label(t("My Stuff"), systemImage: "chevron.left")
+                            .font(.system(size: 22, weight: .semibold))
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 10))
+
+                    Label(t("Watch History"), systemImage: "clock.arrow.circlepath")
+                        .font(.system(size: 38, weight: .bold, design: .rounded))
+
+                    Text("\(userStore.watchHistory.count)")
+                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .foregroundStyle(activeTheme.accent)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(activeTheme.accent.opacity(0.16), in: Capsule())
+
+                    Spacer()
+
+                    if !userStore.watchHistory.isEmpty {
+                        Button {
+                            confirmClearHistoryAlert = true
+                        } label: {
+                            Label(t("Clear All"), systemImage: "trash")
+                                .font(.system(size: 21, weight: .semibold))
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+                    }
+                }
+                .focusSection()
+
+                if userStore.watchHistory.isEmpty {
+                    ContentUnavailableView(
+                        t("No Watch History"),
+                        systemImage: "clock.arrow.circlepath",
+                        description: Text(t("Movies and Series you watch will appear here so you can resume or clear them anytime."))
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 440)
+                } else {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 24), count: 2),
+                        spacing: 22
+                    ) {
+                        ForEach(userStore.watchHistory) { entry in
+                            HStack(spacing: 14) {
+                                Button {
+                                    resumeHistoryEntry(entry)
+                                } label: {
+                                    HStack(spacing: 18) {
+                                        OzResilientImage(
+                                            urls: [entry.item.artwork, entry.item.backdrop],
+                                            contentMode: .fill,
+                                            fallbackTitle: entry.item.name,
+                                            allowIMDbRescue: true
+                                        ) {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color.white.opacity(0.08))
+                                                .overlay(
+                                                    Image(systemName: entry.section.icon)
+                                                        .font(.system(size: 26))
+                                                        .foregroundStyle(activeTheme.accent)
+                                                )
+                                        }
+                                        .frame(width: 82, height: 118)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text(TopShelfEntry.cleanDisplayTitle(entry.item.name))
+                                                .font(.system(size: 23, weight: .bold, design: .rounded))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+
+                                            Text(entry.subtitle)
+                                                .font(.system(size: 18, weight: .semibold))
+                                                .foregroundStyle(entry.isCompleted ? .green : activeTheme.accent)
+                                                .lineLimit(1)
+
+                                            if let prog = entry.progress, prog > 0.02, !entry.isCompleted {
+                                                ProgressView(value: prog)
+                                                    .tint(activeTheme.accent)
+                                                    .frame(maxWidth: 280)
+                                            }
+
+                                            Text(relativeFormatter.localizedString(for: entry.watchedAt, relativeTo: .now))
+                                                .font(.system(size: 16, weight: .medium))
+                                                .foregroundStyle(.white.opacity(0.55))
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .padding(14)
+                                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                }
+                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
+                                .contextMenu {
+                                    Button {
+                                        resumeHistoryEntry(entry)
+                                    } label: {
+                                        Label(entry.isCompleted ? t("Watch Again") : t("Resume"), systemImage: "play.fill")
+                                    }
+                                    Button {
+                                        resumeHistoryEntry(entry, startFromBeginning: true)
+                                    } label: {
+                                        Label(t("Play from Beginning"), systemImage: "arrow.counterclockwise")
+                                    }
+                                    Button(role: .destructive) {
+                                        userStore.removeFromHistory(entry, playbackURLProvider: resolvePlaybackURL)
+                                    } label: {
+                                        Label(t("Remove from History"), systemImage: "trash")
+                                    }
+                                }
+
+                                Button {
+                                    userStore.removeFromHistory(entry, playbackURLProvider: resolvePlaybackURL)
+                                } label: {
+                                    Image(systemName: "trash.fill")
+                                        .font(.system(size: 20, weight: .bold))
+                                        .foregroundStyle(.red.opacity(0.9))
+                                        .frame(width: 58, height: 118)
+                                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                }
+                                .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.06, fillOnFocus: true))
+                                .accessibilityLabel(t("Remove from History"))
+                            }
+                        }
+                    }
+                    .focusSection()
+                }
+            }
+            .padding(.horizontal, 44)
+            .padding(.top, showsCollapsibleSidebar ? 94 : 32)
+            .padding(.bottom, 48)
+        }
+        .alert(t("Clear Watch History?"), isPresented: $confirmClearHistoryAlert) {
+            Button(t("Clear All"), role: .destructive) {
+                userStore.clearHistory(playbackURLProvider: resolvePlaybackURL)
+            }
+            Button(t("Cancel"), role: .cancel) {}
+        } message: {
+            Text(t("This removes all saved movies and series progress from your watch history."))
         }
     }
 
@@ -4556,7 +5203,7 @@ private struct SeriesDetailsView: View {
                                 .contextMenu {
                                     let epDownloaded = downloadManager.downloadedItem(section: .series, itemID: episode.id)
                                     let epJob = downloadManager.activeJob(section: .series, itemID: episode.id)
-                                    if isCurrentEpisode, (historyEntry?.resumeSeconds ?? 0) > 0 {
+                                    if (historyEntry?.resumeSeconds(forEpisodeID: episode.id) ?? 0) > 0 {
                                         Button {
                                             onEpisodeFocusChange(episode.id)
                                             onPlayEpisode(episode, activeSeason, allEpisodes, resolvedSeries, true, isRestricted)
@@ -5331,8 +5978,10 @@ private struct ProviderSettingsView: View {
     @State private var phoneServer = PhoneSetupServer()
     @State private var savedProviders: [SavedProviderProfile] = []
     @State private var didAutoImport = false
+    @State private var setupPairingCode: String = String(format: "%04d", Int.random(in: 1000...9999))
     let allowsCancel: Bool
     let isDemoMode: Bool
+    let hostSync: NearbyProviderSync?
     let onTryDemo: (() -> Void)?
     let onSave: (ProviderCredentials, Bool) -> Void
 
@@ -5341,6 +5990,7 @@ private struct ProviderSettingsView: View {
         initialSyncWithICloud: Bool,
         allowsCancel: Bool = true,
         isDemoMode: Bool = false,
+        hostSync: NearbyProviderSync? = nil,
         onTryDemo: (() -> Void)? = nil,
         onSave: @escaping (ProviderCredentials, Bool) -> Void
     ) {
@@ -5353,6 +6003,7 @@ private struct ProviderSettingsView: View {
         _syncWithICloud = State(initialValue: initialSyncWithICloud)
         self.allowsCancel = allowsCancel
         self.isDemoMode = isDemoMode
+        self.hostSync = hostSync
         self.onTryDemo = onTryDemo
         self.onSave = onSave
     }
@@ -5593,36 +6244,55 @@ private struct ProviderSettingsView: View {
             }
             .frame(width: 720, alignment: .leading)
 
-            VStack(spacing: 18) {
+            VStack(spacing: 16) {
                 Label(L10n.t("iPhone Quick Setup", language: lang), systemImage: "iphone.radiowaves.left.and.right")
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
-                    .foregroundStyle(.cyan)
+                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.accent)
+
+                VStack(spacing: 4) {
+                    Text(L10n.t("IPHONE APP SETUP CODE", language: lang))
+                        .font(.system(size: 13, weight: .heavy, design: .rounded))
+                        .tracking(1.2)
+                        .foregroundStyle(.white.opacity(0.58))
+                    Text(setupPairingCode)
+                        .font(.system(size: 38, weight: .black, design: .monospaced))
+                        .tracking(6)
+                        .foregroundStyle(theme.accent)
+                    Text(L10n.t("Open OzOTV on iPhone → Settings → Sync & Devices to transfer provider, profiles & tastes", language: lang))
+                        .font(.system(size: 15, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 300)
+                }
+                .padding(.vertical, 10)
+                .padding(.horizontal, 16)
+                .background(theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                 if let qrImage = phoneServer.qrImage {
                     Image(uiImage: qrImage)
                         .interpolation(.none)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 240, height: 240)
-                        .padding(18)
-                        .background(.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .frame(width: 210, height: 210)
+                        .padding(14)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 } else {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(.white.opacity(0.06))
-                        .frame(width: 276, height: 276)
-                        .overlay(ProgressView().tint(.cyan))
+                        .frame(width: 238, height: 238)
+                        .overlay(ProgressView().tint(theme.accent))
                 }
 
-                Text(L10n.t("Point your iPhone camera here to paste or AutoFill from iCloud Passwords.", language: lang))
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.76))
+                Text(L10n.t("Or scan with iPhone camera to type credentials.", language: lang))
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.68))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 290)
 
                 if let urlText = phoneServer.setupURL {
                     Text(urlText)
-                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.50))
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.46))
                 }
             }
             .padding(28)
@@ -5641,6 +6311,8 @@ private struct ProviderSettingsView: View {
         }
         .onAppear {
             savedProviders = SavedProvidersStore.load(includeICloud: syncWithICloud)
+            hostSync?.activeSetupPairingCode = setupPairingCode
+            hostSync?.startCompanionHost()
             nearbySync.startBrowsing()
             phoneServer.start(current: draft) { received in
                 server = received.server
@@ -5667,6 +6339,9 @@ private struct ProviderSettingsView: View {
             }
         }
         .onDisappear {
+            if hostSync?.activeSetupPairingCode == setupPairingCode {
+                hostSync?.activeSetupPairingCode = nil
+            }
             nearbySync.stopSharing()
             nearbySync.stopBrowsing()
             phoneServer.stop()
@@ -6649,6 +7324,8 @@ private struct SettingsView: View {
     let onConfigurePIN: () -> Void
     let onSignOutProvider: () -> Void
     let onRefreshLibrary: () async -> Void
+    var lanSync: NearbyProviderSync? = nil
+    var onSyncDevicesNow: () async -> Void = {}
     let onUnhideAllCategories: () -> Void
     let onClearWatchHistory: () -> Void
     var activeProfileName: String = "Main"
@@ -6750,6 +7427,15 @@ private struct SettingsView: View {
         case 168: return t("Weekly")
         case let h where h < 0: return t("Manual Only")
         default: return t("Every 24 Hours")
+        }
+    }
+
+    private func deviceSyncIntervalLabel(_ minutes: Int) -> String {
+        switch minutes {
+        case 0: return t("Every Launch")
+        case 60: return t("Hourly")
+        case let m where m < 0: return t("Manual Only")
+        default: return t("Every 15 Min")
         }
     }
 
@@ -6868,11 +7554,20 @@ private struct SettingsView: View {
                     // 2. Everyday Playback Essentials
                     settingsSection(t("PLAYBACK"), icon: "play.rectangle.fill") {
                         settingRow(
-                            title: t("Taste & Recommendations"),
-                            subtitle: "\(activeProfileName) · \(tasteSummary)",
-                            value: t(hasTasteProfile ? "Update Preferences" : "Set Up")
+                            title: t("Show Smart Recommendations"),
+                            subtitle: t("Adds the optional Discover tab & Tonight button (keeps Home fast and activity-only when Off)"),
+                            value: t(settings.showSmartRecommendations ? "On" : "Off")
                         ) {
-                            onConfigureTaste()
+                            settings.showSmartRecommendations.toggle()
+                        }
+                        if settings.showSmartRecommendations {
+                            settingRow(
+                                title: t("Taste & Recommendations"),
+                                subtitle: "\(activeProfileName) · \(tasteSummary)",
+                                value: t(hasTasteProfile ? "Update Preferences" : "Set Up")
+                            ) {
+                                onConfigureTaste()
+                            }
                         }
                         settingRow(
                             title: t("Preferred Audio Language"),
@@ -7210,6 +7905,47 @@ private struct SettingsView: View {
                                     onResetDismissedRecs()
                                     feedbackMessage = t("Reset Not Interested")
                                 }
+                            }
+                        }
+                    }
+
+                    // 5b. Sync & Devices (iPhone Middleman, Home Wi-Fi & iCloud)
+                    if let lanSync {
+                        settingsSection(t("SYNC & DEVICES"), icon: "arrow.triangle.2.circlepath.circle.fill") {
+                            let peerNames = lanSync.companionTVPeers.map(\.name)
+                            let syncSubtitle: String = {
+                                if let summary = lanSync.lastSyncSummary, !summary.isEmpty {
+                                    return summary
+                                }
+                                if let last = lanSync.lastSyncedAt {
+                                    let rel = RelativeDateTimeFormatter().localizedString(for: last, relativeTo: .now)
+                                    let who = lanSync.lastSyncedPeerName.map { " · \($0)" } ?? ""
+                                    return "Last synced \(rel)\(who)"
+                                }
+                                return peerNames.isEmpty
+                                    ? t("Syncs profiles, taste, watched history & settings via iPhone, Wi-Fi & iCloud")
+                                    : "Online on Wi-Fi: \(peerNames.joined(separator: ", "))"
+                            }()
+                            settingRow(
+                                title: t("Sync Profiles & Settings Now"),
+                                subtitle: syncSubtitle,
+                                value: lanSync.isSyncing
+                                    ? t("Syncing…")
+                                    : (peerNames.isEmpty ? t("Sync Now") : "\(peerNames.count) \(t("Nearby"))")
+                            ) {
+                                Task {
+                                    await onSyncDevicesNow()
+                                    if let summary = lanSync.lastSyncSummary {
+                                        feedbackMessage = summary
+                                    }
+                                }
+                            }
+                            settingRow(
+                                title: t("Device Sync Frequency"),
+                                subtitle: t("How often profiles, watched history & settings exchange across your devices"),
+                                value: deviceSyncIntervalLabel(settings.deviceSyncIntervalMinutes)
+                            ) {
+                                settings.deviceSyncIntervalMinutes = cycle(settings.deviceSyncIntervalMinutes, in: [15, 60, 0, -1])
                             }
                         }
                     }
@@ -7624,9 +8360,12 @@ private struct PlayerView: View {
     @State private var durationSeconds: Double = 0
     @State private var pendingResumeSeconds: Double = 0
     @State private var pendingSeekTarget: Double?
+    @State private var seekInFlightTarget: Double?
+    @State private var seekGraceUntil: ContinuousClock.Instant?
     @State private var lastSeekCommitTime: ContinuousClock.Instant?
     @State private var seekCommitTask: Task<Void, Never>?
     @State private var seekRecoveryTask: Task<Void, Never>?
+    @State private var siblingVariants: [StreamVariant] = []
     @State private var isPanScrubbing = false
     @State private var lastPanScrubTime: ContinuousClock.Instant?
     @State private var scrubOriginSeconds: Double?
@@ -7711,7 +8450,7 @@ private struct PlayerView: View {
     let onRecallLastChannel: (() -> Void)?
     let onProgressUpdate: (Double, Double, Bool) -> Void
     let onBack: () -> Void
-    var siblingVariants: [StreamVariant] = []
+    var loadSiblingVariants: (() async -> [StreamVariant])? = nil
     var resolveVariantURL: ((StreamItem) -> URL?)? = nil
     var lanSync: NearbyProviderSync? = nil
     var onRemoteQueueNext: (() -> Bool)? = nil
@@ -7848,7 +8587,7 @@ private struct PlayerView: View {
         return url
     }
 
-    private func makeConfiguredMedia(forceFreshLive: Bool = false) -> VLCMedia? {
+    private func makeConfiguredMedia(forceFreshLive: Bool = false, startSeconds: Double = 0) -> VLCMedia? {
         let activeURL = effectivePlaybackURL
         guard let media = VLCMedia(url: activeURL) else { return nil }
         var effectiveSettings = appSettings
@@ -7861,9 +8600,13 @@ private struct PlayerView: View {
             isLive: !allowsSeeking,
             useLowData: isUsingLowData
         )
-        if allowsSeeking && activeURL.pathExtension.lowercased() != "m3u8" {
-            // VLC 4.0's native MKV demuxer opens extra HTTP Range connections without loading Cues and stalls on Xtream tokens
+        if allowsSeeking && activeURL.pathExtension.lowercased() == "mkv" {
+            // VLC 4.0's native MKV demuxer opens extra HTTP Range connections without loading Cues and stalls on Xtream tokens;
+            // keep native VLC demuxing for MP4/MOV/TS so HTTP Range seeking stays fast and reliable.
             media.addOption(":demux=avformat")
+        }
+        if allowsSeeking && startSeconds >= 3 {
+            media.addOption(":start-time=\(Int(startSeconds))")
         }
         if !allowsSeeking {
             let baseCaching = forceFreshLive ? 600 : appSettings.liveCachingMs
@@ -7942,6 +8685,8 @@ private struct PlayerView: View {
             reconnectFailed = false
         }
         pendingSeekTarget = nil
+        seekInFlightTarget = nil
+        seekGraceUntil = nil
         scrubOriginSeconds = nil
         isPanScrubbing = false
         scrubStreak = 0
@@ -7977,7 +8722,7 @@ private struct PlayerView: View {
             player.drawable = view
         }
         player.audio?.isMuted = isApplyingResume
-        player.media = makeConfiguredMedia(forceFreshLive: forceFreshLive)
+        player.media = makeConfiguredMedia(forceFreshLive: forceFreshLive, startSeconds: pendingResumeSeconds)
 
         startupTask = Task {
             // Wait up to ~120ms if SwiftUI hasn't laid out the full-screen drawable bounds yet so VLCKit's vout never initializes at 0x0
@@ -8036,17 +8781,6 @@ private struct PlayerView: View {
                         didSyncVideoGeometry = true
                         lastObservedVideoSize = player.videoSize
                     }
-                    // Schedule a post-vout settle pass for adaptive HLS / MPEG-TS streams whose video track arrives slightly after audio
-                    Task { @MainActor in
-                        for delayMs in [250, 750] {
-                            try? await Task.sleep(for: .milliseconds(delayMs))
-                            if player.hasVideoOut {
-                                syncVideoGeometry()
-                                didSyncVideoGeometry = true
-                                lastObservedVideoSize = player.videoSize
-                            }
-                        }
-                    }
                     if !allowsSeeking {
                         playbackMessage = nil
                         liveEdgeTracker.recordSample(
@@ -8058,8 +8792,10 @@ private struct PlayerView: View {
                         return
                     }
                     await applyPendingResumeIfNeeded()
-                    if player.hasVideoOut {
+                    if player.hasVideoOut && (!didSyncVideoGeometry || player.videoSize != lastObservedVideoSize) {
                         syncVideoGeometry()
+                        didSyncVideoGeometry = true
+                        lastObservedVideoSize = player.videoSize
                     }
                     if !Task.isCancelled {
                         playbackMessage = nil
@@ -8070,7 +8806,7 @@ private struct PlayerView: View {
                     retriedStopped = true
                     try? await Task.sleep(for: .milliseconds(350))
                     guard !Task.isCancelled, !isPaused else { return }
-                    player.media = makeConfiguredMedia(forceFreshLive: forceFreshLive)
+                    player.media = makeConfiguredMedia(forceFreshLive: forceFreshLive, startSeconds: pendingResumeSeconds)
                     player.play()
                 } else if player.state == .error {
                     player.audio?.isMuted = false
@@ -8105,8 +8841,9 @@ private struct PlayerView: View {
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled, !isPaused else { return }
                 reconnectTask = nil
+                let resumeAnchor = seekInFlightTarget ?? pendingSeekTarget ?? currentSeconds
                 startPlayback(
-                    startSeconds: allowsSeeking ? currentSeconds : 0,
+                    startSeconds: allowsSeeking ? resumeAnchor : 0,
                     forceFreshLive: !allowsSeeking,
                     silentReconnect: true
                 )
@@ -8123,8 +8860,9 @@ private struct PlayerView: View {
                 reconnectAttempt = 0
                 reconnectFailed = false
                 playbackMessage = L10n.format("Switching to {1} backup…", nextVariant.qualityLabel, language: lang)
+                let resumeAnchor = seekInFlightTarget ?? pendingSeekTarget ?? currentSeconds
                 startPlayback(
-                    startSeconds: allowsSeeking ? currentSeconds : 0,
+                    startSeconds: allowsSeeking ? resumeAnchor : 0,
                     forceFreshLive: !allowsSeeking,
                     silentReconnect: false
                 )
@@ -8182,10 +8920,16 @@ private struct PlayerView: View {
                 player.time = VLCTime(int: Int32(clamped * 1000))
             }
         case .zapNext:
+            if allowsSeeking {
+                samplePlaybackMetrics(forceReport: true)
+            }
             if onRemoteQueueNext?() != true {
                 onNext?()
             }
         case .zapPrevious:
+            if allowsSeeking {
+                samplePlaybackMetrics(forceReport: true)
+            }
             onPrevious?()
         case .toggleMute:
             player.audio?.isMuted.toggle()
@@ -8320,7 +9064,19 @@ private struct PlayerView: View {
         }
         let effectiveTarget = durationSeconds > 4 ? min(targetSeconds, durationSeconds - 3) : targetSeconds
         currentSeconds = effectiveTarget
+
+        // If VLC's `:start-time` option already positioned playback at/near the resume point, unmute immediately without an extra HTTP Range seek.
+        let initialLiveSec = Double(player.time.value?.intValue ?? -1) / 1000.0
+        if player.isPlaying && initialLiveSec + 8 >= effectiveTarget {
+            currentSeconds = initialLiveSec
+            player.audio?.isMuted = false
+            isApplyingResume = false
+            return
+        }
+
         lastSeekCommitTime = .now
+        seekInFlightTarget = effectiveTarget
+        seekGraceUntil = .now + .seconds(7)
         if player.isSeekable {
             player.time = VLCTime(int: Int32(effectiveTarget * 1000))
         } else if durationSeconds > 0 {
@@ -8328,7 +9084,7 @@ private struct PlayerView: View {
         }
 
         var landedMs: Int?
-        for _ in 0..<16 {
+        for _ in 0..<24 {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, !isPaused else {
                 player.audio?.isMuted = false
@@ -8343,6 +9099,8 @@ private struct PlayerView: View {
                 if let firstLanded = landedMs {
                     if liveMs > firstLanded {
                         currentSeconds = liveSec
+                        seekInFlightTarget = nil
+                        seekGraceUntil = nil
                         break
                     }
                 } else {
@@ -8369,9 +9127,23 @@ private struct PlayerView: View {
 
         guard !isApplyingResume else { return }
 
-        let seekRecentlyCommitted = lastSeekCommitTime.map { ContinuousClock.now - $0 < .seconds(2) } ?? false
-        if pendingSeekTarget == nil && !seekRecentlyCommitted && elapsedMs > 0 {
-            currentSeconds = Double(elapsedMs) / 1000.0
+        let now = ContinuousClock.now
+        let inSeekGrace = seekGraceUntil.map { now < $0 } ?? false
+        if pendingSeekTarget == nil {
+            if inSeekGrace, let target = seekInFlightTarget {
+                let liveSec = Double(elapsedMs) / 1000.0
+                if player.isPlaying && elapsedMs > 0 && abs(liveSec - target) <= 15 {
+                    currentSeconds = liveSec
+                    seekInFlightTarget = nil
+                    seekGraceUntil = nil
+                } else {
+                    currentSeconds = target
+                }
+            } else if elapsedMs > 0 {
+                seekInFlightTarget = nil
+                seekGraceUntil = nil
+                currentSeconds = Double(elapsedMs) / 1000.0
+            }
         }
 
         let mediaLengthMs = player.media?.length.value?.intValue ?? 0
@@ -8456,8 +9228,10 @@ private struct PlayerView: View {
             scrubStreakDirection = direction
         }
         lastDiscreteScrubTime = now
-        let magnitude = ScrubCalculator.discreteStep(durationSeconds: durationSeconds, streak: scrubStreak)
-        scrubPreview(by: Double(direction) * magnitude, commitDelayMs: 320)
+        let magnitude = scrubStreak == 1
+            ? Double(max(appSettings.skipStepSeconds, 10))
+            : ScrubCalculator.discreteStep(durationSeconds: durationSeconds, streak: scrubStreak)
+        scrubPreview(by: Double(direction) * magnitude, commitDelayMs: 360)
     }
 
     private func scrubPreview(by seconds: Double, commitDelayMs: Int?) {
@@ -8470,9 +9244,9 @@ private struct PlayerView: View {
             playbackMessage = nil
         }
         if scrubOriginSeconds == nil {
-            scrubOriginSeconds = pendingSeekTarget ?? currentSeconds
+            scrubOriginSeconds = pendingSeekTarget ?? seekInFlightTarget ?? currentSeconds
         }
-        let base = pendingSeekTarget ?? currentSeconds
+        let base = pendingSeekTarget ?? seekInFlightTarget ?? currentSeconds
         var target = max(0, base + seconds)
         if durationSeconds > 4 {
             target = min(target, durationSeconds - 3)
@@ -8503,6 +9277,8 @@ private struct PlayerView: View {
         scrubStreak = 0
         scrubStreakDirection = 0
         lastSeekCommitTime = .now
+        seekInFlightTarget = target
+        seekGraceUntil = .now + .seconds(7)
         let shouldKeepPlaying = !isPaused
 
         if player.state == .stopped || player.state == .error {
@@ -8525,35 +9301,43 @@ private struct PlayerView: View {
         guard shouldKeepPlaying else { return }
         seekRecoveryTask?.cancel()
         seekRecoveryTask = Task {
-            var postSeekBaselineMs: Int?
-            for attempt in 0..<8 {
-                try? await Task.sleep(for: .milliseconds(450))
+            var stuckPlayingTicks = 0
+            var lastObservedMs: Int?
+            // Give IPTV HTTP Range seek up to ~7.5s to buffer; never tear down playback while actively buffering or opening.
+            for _ in 0..<15 {
+                try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, !isPaused, pendingSeekTarget == nil else { return }
 
                 switch player.state {
                 case .paused:
                     player.play()
+                case .opening:
+                    stuckPlayingTicks = 0
+                    lastObservedMs = nil
                 case .stopped, .error, .nothingSpecial:
                     startPlayback(startSeconds: target, silentReconnect: true)
                     return
                 case .playing:
                     let nowMs = player.time.value?.intValue ?? 0
-                    if let baseline = postSeekBaselineMs {
-                        if nowMs != baseline {
-                            return
-                        }
-                        if attempt >= 7 {
-                            startPlayback(startSeconds: target, silentReconnect: true)
-                            return
-                        }
-                    } else if attempt >= 2 {
-                        postSeekBaselineMs = nowMs
+                    let liveSec = Double(nowMs) / 1000.0
+                    if let prev = lastObservedMs, nowMs > prev, abs(liveSec - target) <= 20 {
+                        seekInFlightTarget = nil
+                        seekGraceUntil = nil
+                        return
                     }
-                default:
-                    if attempt >= 7 {
+                    if lastObservedMs == nowMs {
+                        stuckPlayingTicks += 1
+                    } else {
+                        stuckPlayingTicks = 0
+                        lastObservedMs = nowMs
+                    }
+                    if stuckPlayingTicks >= 8 {
                         startPlayback(startSeconds: target, silentReconnect: true)
                         return
                     }
+                default:
+                    stuckPlayingTicks = 0
+                    lastObservedMs = nil
                 }
             }
         }
@@ -8895,7 +9679,7 @@ private struct PlayerView: View {
                 onPlayPause: { togglePlayPause() },
                 onQuickLeft: {
                     if allowsSeeking {
-                        step(by: -15)
+                        step(by: -Double(appSettings.skipStepSeconds))
                     } else if let onPrevious {
                         onPrevious()
                     } else {
@@ -8904,7 +9688,7 @@ private struct PlayerView: View {
                 },
                 onQuickRight: {
                     if allowsSeeking {
-                        step(by: 15)
+                        step(by: Double(appSettings.skipStepSeconds))
                     } else if let onNext {
                         onNext()
                     } else {
@@ -9270,6 +10054,7 @@ private struct PlayerView: View {
                                             disabled: onPrevious == nil,
                                             accessibilityLabel: "Previous"
                                         ) {
+                                            samplePlaybackMetrics(forceReport: true)
                                             onPrevious?()
                                         }
 
@@ -9335,6 +10120,7 @@ private struct PlayerView: View {
                                             disabled: onNext == nil,
                                             accessibilityLabel: "Next"
                                         ) {
+                                            samplePlaybackMetrics(forceReport: true)
                                             onNext?()
                                         }
                                     }
@@ -9386,9 +10172,14 @@ private struct PlayerView: View {
 
                         // Episodes / Channels carousel slides in below controls only when toggled on
                         if isBottomShelfOpen, let onSelectDrawerItem {
-                            bottomQueueShelf(onSelect: onSelectDrawerItem)
-                                .focusSection()
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                            bottomQueueShelf { chosen in
+                                if allowsSeeking {
+                                    samplePlaybackMetrics(forceReport: true)
+                                }
+                                onSelectDrawerItem(chosen)
+                            }
+                            .focusSection()
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
                     .animation(.easeInOut(duration: 0.22), value: isBottomShelfOpen)
@@ -9628,6 +10419,13 @@ private struct PlayerView: View {
             mediaInfo = await loadMediaInfo()
             isLoadingMediaInfo = false
         }
+        .task(id: "\(streamIdentity)-variants") {
+            guard let loadSiblingVariants else { return }
+            let resolved = await loadSiblingVariants()
+            if !Task.isCancelled {
+                siblingVariants = resolved
+            }
+        }
         // Include nextEpisodeTitle so async queue loads (e.g. Continue Watching) refresh captured nextEpisodeTitle/onNext closures
         .task(id: "\(streamIdentity)-telemetry-\(nextEpisodeTitle ?? "")") {
             var tick = 0
@@ -9635,14 +10433,15 @@ private struct PlayerView: View {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled else { return }
                 tick += 1
-                samplePlaybackMetrics(persistProgress: tick % 10 == 0)
+                samplePlaybackMetrics(persistProgress: tick % 30 == 0)
+                let inSeekGrace = seekGraceUntil.map { ContinuousClock.now < $0 } ?? false
                 if player.isPlaying {
                     if reconnectAttempt > 0 || reconnectFailed {
                         reconnectAttempt = 0
                         reconnectFailed = false
                         playbackMessage = nil
                     }
-                } else if !isPaused, !isApplyingResume, pendingSeekTarget == nil, !reconnectFailed {
+                } else if !isPaused, !isApplyingResume, pendingSeekTarget == nil, !inSeekGrace, !reconnectFailed {
                     let isNaturalVODEnd = allowsSeeking && durationSeconds > 0 && currentSeconds + 20 >= durationSeconds
                     if player.state == .error || (player.state == .stopped && !isNaturalVODEnd && tick > 3) {
                         scheduleAutoReconnect()

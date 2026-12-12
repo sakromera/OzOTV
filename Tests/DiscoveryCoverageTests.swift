@@ -9,6 +9,7 @@ enum DiscoveryCoverageTests {
         testInSightAndSearch()
         testPlaybackEstimates()
         testOzRecV2EraAndLanguageBalance()
+        testMultiDeviceSyncArchitecture()
     }
 
     private static func testHiddenCategoriesAcrossDiscovery() {
@@ -809,5 +810,202 @@ enum DiscoveryCoverageTests {
         )
         precondition(!moreAfterWatch.contains(where: { $0.id == "en-m1" || $0.id == "en-m1-fhd" }),
                      "More Like This must hide watched title and its duplicate stream")
+    }
+
+    private static func testMultiDeviceSyncArchitecture() {
+        let t0 = Date(timeIntervalSince1970: 1_767_225_600)
+        let t1 = t0.addingTimeInterval(120)
+        let t2 = t0.addingTimeInterval(300)
+
+        let credsA = ProviderCredentials(server: "https://iptv.example.com:8080", username: "sakr", password: "secret")
+        let credsB = ProviderCredentials(server: "https://other.example.com", username: "other", password: "pw")
+        let keyA = OzSyncAccountKey.make(from: credsA)
+        let keyB = OzSyncAccountKey.make(from: credsB)
+        precondition(!keyA.isEmpty && keyA != keyB, "Account keys must be deterministic and distinct per provider account")
+
+        // 1. Field-level TasteProfile merge: iPhone marks watched while Apple TV edits explicit genres/countries -> BOTH survive!
+        var tvTaste = TasteProfile.default
+        tvTaste.contentLanguages = ["en", "ar"]
+        tvTaste.preferredCountries = ["eg", "us"]
+        tvTaste.preferredEra = "recent"
+        tvTaste.lovedItemIDs = ["Movies-m1"]
+        tvTaste.watchedItemIDs = ["Movies-tv-watched"]
+        tvTaste.updatedAt = t1
+        tvTaste.preferencesUpdatedAt = t2 // newer explicit preferences on TV
+
+        var phoneTaste = TasteProfile.default
+        phoneTaste.contentLanguages = ["en"]
+        phoneTaste.preferredEra = "all"
+        phoneTaste.watchedItemIDs = ["Movies-phone-watched"]
+        phoneTaste.lovedItemIDs = ["Movies-m2"]
+        phoneTaste.likedDirectors = ["Denis Villeneuve"]
+        phoneTaste.updatedAt = t2 // newer behavioral signal on iPhone
+        phoneTaste.preferencesUpdatedAt = t0 // older explicit preferences on iPhone
+
+        let mergedTaste = OzSyncMerger.mergeTasteProfile(local: tvTaste, remote: phoneTaste)
+        precondition(mergedTaste.contentLanguages == ["en", "ar"] && mergedTaste.preferredCountries == ["eg", "us"] && mergedTaste.preferredEra == "recent",
+                     "Newer explicit preferences (TV) must survive even when another device has newer watch/love activity")
+        precondition(Set(mergedTaste.watchedItemIDs) == ["Movies-tv-watched", "Movies-phone-watched"],
+                     "Watched IDs from both devices must union without loss")
+        precondition(Set(mergedTaste.lovedItemIDs) == ["Movies-m1", "Movies-m2"] && mergedTaste.likedDirectors == ["Denis Villeneuve"],
+                     "Loved items and liked directors must union across devices")
+
+        // 2. Full bundle merge: multi-profile sync + deletion tombstone + per-collection independence + device-local settings preservation
+        let kidsProfile = UserProfile.kidsTemplate
+        let guestProfile = UserProfile(id: "guest", name: "Guest", avatarSymbol: "person.fill", accentTheme: "purple", isKids: false, maxRating: "all")
+
+        let favItem = StreamItem(id: "fav-1", name: "Dune (2024)", streamID: "fav-1")
+        let listA = CustomChannelList(id: "l-match", name: "Match Day", channelIDs: ["ch-1"])
+
+        var localSettings = AppSettings.default
+        localSettings.accentTheme = "cyan"
+        localSettings.lowDataMode = "on"          // device-local!
+        localSettings.hardwareDecoding = false    // device-local!
+        localSettings.audioBoostPercent = 150     // device-local!
+
+        var remoteSettings = AppSettings.default
+        remoteSettings.accentTheme = "amber"      // shared!
+        remoteSettings.parentalPIN = "4321"       // shared!
+        remoteSettings.lowDataMode = "off"        // should NOT overwrite local
+        remoteSettings.hardwareDecoding = true    // should NOT overwrite local
+        remoteSettings.audioBoostPercent = 100    // should NOT overwrite local
+
+        let localBundle = OzSyncBundle(
+            accountKey: keyA,
+            deviceID: "dev-tv",
+            deviceName: "Living Room",
+            generatedAt: t1,
+            profiles: [.mainDefault, kidsProfile, guestProfile],
+            profilesUpdatedAt: t1,
+            deletedProfileIDs: [:],
+            profileData: [
+                UserProfile.defaultID: ProfileSyncSnapshot(
+                    taste: tvTaste,
+                    watchHistory: [WatchHistoryEntry(section: .movies, item: favItem, episode: nil, seasonNumber: nil, positionSeconds: 1200, durationSeconds: 6000, watchedAt: t1)],
+                    favourites: SyncedCollectionEnvelope(updatedAt: t0, value: []),
+                    customChannelLists: SyncedCollectionEnvelope(updatedAt: t2, value: [listA])
+                ),
+                kidsProfile.id: ProfileSyncSnapshot()
+            ],
+            sharedSettings: SyncedSharedSettings.from(localSettings, updatedAt: t0),
+            epgConfig: SyncedEPGConfig(updatedAt: t0, manualOverrides: ["10": "old.epg"], channelOffsets: [:], selectedPackIDs: [])
+        )
+
+        let remoteBundle = OzSyncBundle(
+            accountKey: keyA,
+            deviceID: "dev-iphone",
+            deviceName: "Sakr iPhone",
+            generatedAt: t2,
+            profiles: [.mainDefault, kidsProfile],
+            profilesUpdatedAt: t2,
+            deletedProfileIDs: ["guest": t2],
+            profileData: [
+                UserProfile.defaultID: ProfileSyncSnapshot(
+                    taste: phoneTaste,
+                    watchHistory: [WatchHistoryEntry(section: .movies, item: favItem, episode: nil, seasonNumber: nil, positionSeconds: 3000, durationSeconds: 6000, watchedAt: t2)],
+                    favourites: SyncedCollectionEnvelope(updatedAt: t2, value: [FavouriteEntry(section: .movies, item: favItem, addedAt: t2)]),
+                    customChannelLists: SyncedCollectionEnvelope(updatedAt: t0, value: [])
+                ),
+                kidsProfile.id: ProfileSyncSnapshot()
+            ],
+            sharedSettings: SyncedSharedSettings.from(remoteSettings, updatedAt: t2),
+            epgConfig: SyncedEPGConfig(updatedAt: t2, manualOverrides: ["10": "bein1.qa"], channelOffsets: ["10": 60], selectedPackIDs: ["mena"])
+        )
+
+        let outcome = OzSyncMerger.merge(local: localBundle, remote: remoteBundle)
+        precondition(outcome.didChangeLocal, "Expected merge to report local changes")
+        precondition(outcome.merged.profiles.map(\.id) == [UserProfile.defaultID, kidsProfile.id],
+                     "Deleted Guest profile tombstone must remove Guest and never resurrect it")
+        let mainSnap = outcome.merged.profileData[UserProfile.defaultID]!
+        precondition(mainSnap.watchHistory.first?.positionSeconds == 3000, "Newer playback position must win")
+        precondition(mainSnap.favourites.value.count == 1 && mainSnap.customChannelLists.value.map(\.id) == ["l-match"],
+                     "Favourites from iPhone and Custom Lists from TV must both survive independently")
+        precondition(outcome.merged.epgConfig.manualOverrides["10"] == "bein1.qa" && outcome.merged.epgConfig.channelOffsets["10"] == 60,
+                     "Newer EPG overrides and offsets must merge cleanly")
+
+        let appliedSettings = outcome.merged.sharedSettings.applying(to: localSettings)
+        precondition(appliedSettings.accentTheme == "amber" && appliedSettings.parentalPIN == "4321",
+                     "Newer shared settings must apply")
+        precondition(appliedSettings.lowDataMode == "on" && appliedSettings.hardwareDecoding == false && appliedSettings.audioBoostPercent == 150,
+                     "Device-local playback/hardware settings must never be overwritten by another device")
+
+        // 3. Cross-account safety guard
+        var foreignBundle = remoteBundle
+        foreignBundle.accountKey = keyB
+        let rejected = OzSyncMerger.merge(local: localBundle, remote: foreignBundle)
+        precondition(!rejected.didChangeLocal && rejected.merged == localBundle,
+                     "Must reject sync merge across different provider accounts")
+
+        // 4. Framed zlib wire codec + NearbySyncEnvelope round-trip for syncExchange & deviceSetup
+        let rawSync = NearbySyncEnvelope.encode(.syncExchange(outcome.merged))!
+        let framedSync = OzSyncFrameCodec.encode(rawSync)!
+        precondition(OzSyncFrameCodec.hasMagicHeader(framedSync) && OzSyncFrameCodec.expectedTotalLength(fromHeader: framedSync) == framedSync.count)
+        if case let .syncExchange(decodedBundle)? = NearbySyncEnvelope.decode(from: framedSync) {
+            precondition(decodedBundle == outcome.merged, "Framed zlib syncExchange must round-trip identically")
+        } else {
+            preconditionFailure("Failed to decode framed .syncExchange envelope")
+        }
+
+        let setupPayload = OzDeviceSetupPayload(pairingCode: "4829", credentials: credsA, bundle: outcome.merged)
+        let framedSetup = OzSyncFrameCodec.encode(NearbySyncEnvelope.encode(.deviceSetup(setupPayload))!)!
+        if case let .deviceSetup(decodedSetup)? = NearbySyncEnvelope.decode(from: framedSetup) {
+            precondition(decodedSetup.pairingCode == "4829" && decodedSetup.credentials == credsA.normalized && decodedSetup.bundle == outcome.merged)
+        } else {
+            preconditionFailure("Failed to decode framed .deviceSetup envelope")
+        }
+
+        // 5. showSmartRecommendations defaults off, syncs via SyncedSharedSettings, and decodes backwards-compatibly
+        precondition(AppSettings.default.showSmartRecommendations == false,
+                     "Smart Recommendations must default to Off for fast activity-only Home")
+        var recsOnSettings = AppSettings.default
+        recsOnSettings.showSmartRecommendations = true
+        let syncedRecsOn = SyncedSharedSettings.from(recsOnSettings, updatedAt: t2)
+        precondition(syncedRecsOn.applying(to: AppSettings.default).showSmartRecommendations == true,
+                     "showSmartRecommendations must propagate across synced devices")
+        let legacyJSON = #"{"updatedAt":0,"appLanguage":"system","accentTheme":"cyan","topShelfStyle":"carousel","topShelfContent":"auto","showContinueWatchingOnHome":true,"showMovieDetailsScreen":true,"defaultSortAlphabetically":false,"preferredAudioLanguage":"system","preferredSubtitleLanguage":"off","rememberTrackLanguages":true,"subtitleSize":"medium","subtitleColor":"white","subtitleBackgroundOpacity":128,"defaultPlaybackSpeed":1.0,"autoPlayNextEpisode":true,"skipStepSeconds":15,"parentalPIN":"","maxMovieRating":"all"}"#
+        let decodedLegacy = try! JSONDecoder().decode(SyncedSharedSettings.self, from: Data(legacyJSON.utf8))
+        precondition(decodedLegacy.showSmartRecommendations == false,
+                     "Legacy SyncedSharedSettings JSON missing showSmartRecommendations must decode cleanly as false")
+
+        // 6. Pre-compiled TitleDeduplicator bracket/pipe canonical key check
+        precondition(TitleDeduplicator.canonicalKey(for: "EN | Dune (2021) [4K] (HDR)") == TitleDeduplicator.canonicalKey(for: "Dune (2021) FHD"),
+                     "Pre-compiled bracketPipeRegex must normalize quality/language tags identically")
+
+        // 7. Per-episode resume memory, single-item history removal, and cross-device episodePositions merge
+        let show = StreamItem(id: "ser-100", name: "Andor", streamID: "ser-100")
+        let ep1 = StreamItem(id: "ep-1", name: "Episode 1", streamID: "ep-1", episodeNumber: 1)
+        let ep2 = StreamItem(id: "ep-2", name: "Episode 2", streamID: "ep-2", episodeNumber: 2)
+        var hist = WatchHistory.recordingStart(in: [], section: .series, item: show, episode: ep1, seasonNumber: "1", now: t0)
+        hist = WatchHistory.updatingProgress(in: hist, section: .series, itemID: show.id, episodeID: ep1.id, positionSeconds: 1440, durationSeconds: 3000, now: t1)
+        // Jump to Next Episode (Ep 2) — Ep 2 starts at 0, while Ep 1's 1440s is preserved
+        hist = WatchHistory.recordingStart(in: hist, section: .series, item: show, episode: ep2, seasonNumber: "1", now: t1.addingTimeInterval(5))
+        precondition(hist.first?.positionSeconds == 0 && hist.first?.resumeSeconds(forEpisodeID: ep1.id) == 1440,
+                     "Switching to Ep 2 must start Ep 2 at 0 while remembering Ep 1 at 1440s")
+        // Jump back to Previous Episode (Ep 1) — restores 1440s!
+        hist = WatchHistory.recordingStart(in: hist, section: .series, item: show, episode: ep1, seasonNumber: "1", now: t2)
+        precondition(hist.first?.positionSeconds == 1440 && hist.first?.resumeSeconds == 1440,
+                     "Switching back to Ep 1 must resume at 1440s")
+        // Completing Ep 1 clears its saved resume position so rewatching starts at 0
+        hist = WatchHistory.updatingProgress(in: hist, section: .series, itemID: show.id, episodeID: ep1.id, positionSeconds: 2900, durationSeconds: 3000, nextEpisode: ep2, nextSeasonNumber: "1", now: t2.addingTimeInterval(10))
+        precondition(hist.first?.resumeSeconds(forEpisodeID: ep1.id) == 0,
+                     "Completed episode must clear its saved resume timestamp")
+        // Single-item WatchHistory removal leaves other entries intact
+        let movieEntry = WatchHistory.recordingStart(in: hist, section: .movies, item: favItem, now: t2.addingTimeInterval(20))
+        let afterSingleDelete = WatchHistory.removing(in: movieEntry, id: "Series-ser-100")
+        precondition(afterSingleDelete.count == 1 && afterSingleDelete.first?.item.id == favItem.id,
+                     "Removing one Watch History entry must preserve remaining entries")
+        // Cross-device merge unions episodePositions across devices
+        var tvEpHist = WatchHistory.recordingStart(in: [], section: .series, item: show, episode: ep1, seasonNumber: "1", now: t1)
+        tvEpHist = WatchHistory.updatingProgress(in: tvEpHist, section: .series, itemID: show.id, episodeID: ep1.id, positionSeconds: 900, durationSeconds: 3000, now: t1)
+        var phoneEpHist = WatchHistory.recordingStart(in: [], section: .series, item: show, episode: ep2, seasonNumber: "1", now: t2)
+        phoneEpHist = WatchHistory.updatingProgress(in: phoneEpHist, section: .series, itemID: show.id, episodeID: ep2.id, positionSeconds: 600, durationSeconds: 3000, now: t2)
+        let mergedEp = UserLibrarySyncMerger.mergeHistory(
+            local: tvEpHist,
+            localClearedAt: nil,
+            remote: SyncedHistoryPayload(updatedAt: t2, clearedAt: nil, entries: phoneEpHist)
+        )
+        precondition(mergedEp.entries.first?.resumeSeconds(forEpisodeID: ep1.id) == 900
+                     && mergedEp.entries.first?.resumeSeconds(forEpisodeID: ep2.id) == 600,
+                     "Merged watch history must retain per-episode positions from both devices")
     }
 }

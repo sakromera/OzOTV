@@ -825,7 +825,7 @@ struct IOSSeriesDetailView: View {
                                                 Text(msg)
                                                     .font(.caption2.weight(.semibold))
                                                     .foregroundStyle(epJob.state == .paused ? .orange : theme.accent)
-                                            } else if isCurrentSaved, let secs = savedEntry?.resumeSeconds, secs >= 10, !isCompleted {
+                                            } else if let secs = savedEntry?.resumeSeconds(forEpisodeID: ep.id), secs >= 10, !isCompleted {
                                                 Text("\(t("Resume")) · \(PlaybackClock.format(secs))")
                                                     .font(.caption2.weight(.semibold))
                                                     .foregroundStyle(theme.accent)
@@ -1380,12 +1380,20 @@ struct IOSSettingsView: View {
     let onConfigurePIN: () -> Void
     let onRefreshLibrary: () async -> Void
     let onUnhideAllCategories: () -> Void
+    var onOpenWatchHistory: (() -> Void)? = nil
     let onClearWatchHistory: () -> Void
     var activeProfileName: String = "Main"
+    var lanSync: NearbyProviderSync? = nil
+    var onSyncDevicesNow: () async -> Void = {}
+    var onSetupAppleTV: (NearbyProviderSync.Peer, String) async -> Bool = { _, _ in false }
 
     @State private var showAdvanced = false
     @State private var showTraktSheet = false
     @State private var showEPGPacksSheet = false
+    @State private var setupTargetPeer: NearbyProviderSync.Peer? = nil
+    @State private var setupCodeInput: String = ""
+    @State private var isSendingSetup: Bool = false
+    @State private var setupFeedbackMessage: String? = nil
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
@@ -1474,21 +1482,24 @@ struct IOSSettingsView: View {
 
             // 2. Everyday Playback Essentials
             Section {
-                Button(action: onConfigureTaste) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(t("Taste & Recommendations"))
-                            Text(tasteSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                Toggle(t("Show Smart Recommendations"), isOn: $settings.showSmartRecommendations)
+                if settings.showSmartRecommendations {
+                    Button(action: onConfigureTaste) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(t("Taste & Recommendations"))
+                                Text(tasteSummary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            Text(t(hasTasteProfile ? "Update Preferences" : "Set Up"))
+                                .foregroundStyle(theme.accent)
                         }
-                        Spacer()
-                        Text(t(hasTasteProfile ? "Update Preferences" : "Set Up"))
-                            .foregroundStyle(theme.accent)
                     }
+                    .foregroundStyle(.primary)
                 }
-                .foregroundStyle(.primary)
 
                 Picker(t("Preferred Audio Language"), selection: $settings.preferredAudioLanguage) {
                     Text(t("System Default")).tag("system")
@@ -1679,11 +1690,25 @@ struct IOSSettingsView: View {
                     }
                     .disabled(hiddenCategoriesCount == 0)
 
+                    if let onOpenWatchHistory {
+                        Button {
+                            onOpenWatchHistory()
+                        } label: {
+                            HStack {
+                                Label(t("Watch History"), systemImage: "clock.arrow.circlepath")
+                                Spacer()
+                                Text(watchHistoryCount > 0 ? "\(watchHistoryCount)" : t("Empty"))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                    }
+
                     Button(role: .destructive) {
                         onClearWatchHistory()
                     } label: {
                         HStack {
-                            Text(t("Watch History & Continue Watching"))
+                            Text(t("Clear Watch History"))
                             Spacer()
                             Text(watchHistoryCount > 0 ? "\(watchHistoryCount)" : t("Empty"))
                                 .foregroundStyle(.secondary)
@@ -1715,6 +1740,94 @@ struct IOSSettingsView: View {
                 Text(t("ADVANCED"))
             }
 
+            // 5b. Sync & Devices (iPhone Middleman, Wi-Fi & iCloud)
+            if let lanSync {
+                Section {
+                    Button {
+                        Task { await onSyncDevicesNow() }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(t("Sync Profiles & Settings Now"))
+                                    .foregroundStyle(.primary)
+                                if let summary = lanSync.lastSyncSummary, !summary.isEmpty {
+                                    Text(summary)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else if let last = lanSync.lastSyncedAt {
+                                    let rel = RelativeDateTimeFormatter().localizedString(for: last, relativeTo: .now)
+                                    let who = lanSync.lastSyncedPeerName.map { " · \($0)" } ?? ""
+                                    Text("Last synced \(rel)\(who)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text(t("Syncs profiles, taste, watched history & settings with nearby Apple TVs & iCloud"))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if lanSync.isSyncing {
+                                ProgressView()
+                            } else {
+                                Text(t("Sync Now")).foregroundStyle(theme.accent)
+                            }
+                        }
+                    }
+                    .disabled(lanSync.isSyncing || !credentials.isComplete)
+
+                    Picker(t("Device Sync Frequency"), selection: $settings.deviceSyncIntervalMinutes) {
+                        Text(t("Every 15 Min")).tag(15)
+                        Text(t("Hourly")).tag(60)
+                        Text(t("Every Launch")).tag(0)
+                        Text(t("Manual Only")).tag(-1)
+                    }
+
+                    if !lanSync.companionTVPeers.isEmpty && credentials.isComplete {
+                        ForEach(lanSync.companionTVPeers) { peer in
+                            let status = lanSync.remotePeerStatus[peer.name]
+                            let needsSetup = status?.needsInitialSetup == true
+                            Button {
+                                setupCodeInput = ""
+                                setupFeedbackMessage = nil
+                                setupTargetPeer = peer
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "appletv.fill")
+                                        .foregroundStyle(needsSetup ? theme.accent : .secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(peer.name)
+                                            .foregroundStyle(.primary)
+                                        Text(needsSetup
+                                             ? "Ready for initial setup · Tap to send account & profiles"
+                                             : "Online on Wi-Fi · Tap to push account & profiles with code")
+                                            .font(.caption)
+                                            .foregroundStyle(needsSetup ? theme.accent : .secondary)
+                                    }
+                                    Spacer()
+                                    Text(needsSetup ? "Set Up" : "Push")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(needsSetup ? .black : theme.accent)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(needsSetup ? theme.accent : theme.accent.opacity(0.14), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    if let setupFeedbackMessage {
+                        Text(setupFeedbackMessage)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(theme.accent)
+                    }
+                } header: {
+                    Text(t("SYNC & DEVICES"))
+                } footer: {
+                    Text("Your iPhone carries changes across Apple TVs automatically on home Wi-Fi (and via iCloud when signed in).")
+                }
+            }
+
             // 6. About & Legal
             Section(t("ABOUT & LEGAL")) {
                 let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -1744,6 +1857,36 @@ struct IOSSettingsView: View {
             )
             .environment(\.appLanguage, lang)
             .environment(\.ozTheme, theme)
+        }
+        .alert(
+            "Set Up \(setupTargetPeer?.name ?? "Apple TV")",
+            isPresented: Binding(
+                get: { setupTargetPeer != nil },
+                set: { if !$0 { setupTargetPeer = nil; setupCodeInput = "" } }
+            )
+        ) {
+            TextField("4-digit code shown on TV", text: $setupCodeInput)
+                .keyboardType(.numberPad)
+            Button("Send Account & Profiles") {
+                guard let peer = setupTargetPeer else { return }
+                let code = setupCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                setupTargetPeer = nil
+                isSendingSetup = true
+                Task {
+                    let ok = await onSetupAppleTV(peer, code)
+                    isSendingSetup = false
+                    setupFeedbackMessage = ok
+                        ? "Sent provider, profiles & settings to \(peer.name)."
+                        : "Could not set up \(peer.name). Check the 4-digit code shown on the TV."
+                }
+            }
+            .disabled(setupCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).count < 4 || isSendingSetup)
+            Button(t("Cancel"), role: .cancel) {
+                setupTargetPeer = nil
+                setupCodeInput = ""
+            }
+        } message: {
+            Text("Enter the 4-digit setup code displayed on \(setupTargetPeer?.name ?? "your Apple TV")'s Provider Setup screen to transfer your provider account, profiles, tastes, watch history, and settings.")
         }
     }
 }

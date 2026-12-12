@@ -17,27 +17,6 @@ private struct IOSAirPlayRoutePicker: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
-private final class IOSVolumeController {
-    let volumeView: MPVolumeView = {
-        let view = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
-        view.alpha = 0.001
-        return view
-    }()
-
-    func setVolume(_ value: Float) {
-        let clamped = min(max(value, 0), 1)
-        guard let slider = volumeView.subviews.first(where: { $0 is UISlider }) as? UISlider else { return }
-        slider.value = clamped
-        slider.sendActions(for: .touchUpInside)
-    }
-}
-
-private struct IOSVolumeSliderHost: UIViewRepresentable {
-    let controller: IOSVolumeController
-    func makeUIView(context: Context) -> MPVolumeView { controller.volumeView }
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
-}
-
 private final class IOSVLCPiPMediaController: NSObject, VLCPictureInPictureMediaControlling {
     weak var player: VLCMediaPlayer?
 
@@ -185,6 +164,10 @@ struct IOSPlayerView: View {
     @State private var durationSeconds: Double = 0
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
+    @State private var pendingSeekTarget: Double?
+    @State private var seekCommitTask: Task<Void, Never>?
+    @State private var seekInFlightTarget: Double?
+    @State private var seekGraceUntil: ContinuousClock.Instant?
     @State private var skipRippleSide = 0 // -1 left, +1 right
     @State private var skipRippleSeconds = 0
     @State private var skipFeedbackTask: Task<Void, Never>?
@@ -207,11 +190,8 @@ struct IOSPlayerView: View {
     @State private var reconnectTask: Task<Void, Never>?
     @State private var reconnectFailed = false
     @State private var reconnectMessage: String?
-    @State private var gestureMeterKind: String?
-    @State private var gestureMeterValue: Double = 0
-    @State private var gestureStartValue: Double?
-    @State private var gestureMeterHideTask: Task<Void, Never>?
-    @State private var volumeController = IOSVolumeController()
+    @State private var verticalSwipeOffset: CGFloat = 0
+    @State private var verticalSwipeHint: (icon: String, text: String, ready: Bool)?
 
     @State private var audioTrackNames: [String] = []
     @State private var selectedAudioIndex: Int?
@@ -336,14 +316,10 @@ struct IOSPlayerView: View {
                         }
                     }
                 }
+                .offset(y: verticalSwipeOffset)
                 .ignoresSafeArea()
 
-                // Hidden MPVolumeView host for system volume drag gesture
-                IOSVolumeSliderHost(controller: volumeController)
-                    .frame(width: 1, height: 1)
-                    .allowsHitTesting(false)
-
-                // YouTube touch zones: single-tap HUD toggle, double-tap seek, press-hold 2x, left/right vertical swipe for brightness/volume
+                // YouTube touch zones: single-tap HUD toggle, double-tap seek, press-hold 2x, swipe up for PiP/drawer, swipe down to exit fullscreen / minimize
                 if isScreenLocked {
                     Color.clear
                         .contentShape(Rectangle())
@@ -363,16 +339,6 @@ struct IOSPlayerView: View {
                             .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
                                 handleHold2x(pressing: pressing)
                             }, perform: {})
-                            .highPriorityGesture(
-                                DragGesture(minimumDistance: 16)
-                                    .onChanged { value in
-                                        guard !isScrubbing, !isHolding2x, !isShelfExpanded else { return }
-                                        guard abs(value.translation.height) > abs(value.translation.width) * 1.25 else { return }
-                                        guard value.startLocation.y < rootGeo.size.height - 110 else { return }
-                                        handleBrightnessDrag(translationY: value.translation.height, viewHeight: rootGeo.size.height)
-                                    }
-                                    .onEnded { _ in endGestureMeter() }
-                            )
 
                         Color.clear
                             .contentShape(Rectangle())
@@ -384,45 +350,46 @@ struct IOSPlayerView: View {
                             .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
                                 handleHold2x(pressing: pressing)
                             }, perform: {})
-                            .highPriorityGesture(
-                                DragGesture(minimumDistance: 16)
-                                    .onChanged { value in
-                                        guard !isScrubbing, !isHolding2x, !isShelfExpanded else { return }
-                                        guard abs(value.translation.height) > abs(value.translation.width) * 1.25 else { return }
-                                        guard value.startLocation.y < rootGeo.size.height - 110 else { return }
-                                        handleVolumeDrag(translationY: value.translation.height, viewHeight: rootGeo.size.height)
-                                    }
-                                    .onEnded { _ in endGestureMeter() }
-                            )
                     }
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 24)
+                            .onChanged { value in
+                                guard !isScrubbing, !isHolding2x else { return }
+                                guard value.startLocation.y > 44 && value.startLocation.y < rootGeo.size.height - 44 else { return }
+                                guard abs(value.translation.height) > abs(value.translation.width) * 1.25 else { return }
+                                handleVerticalSwipeChanged(translationY: value.translation.height, isLandscape: isLandscape)
+                            }
+                            .onEnded { value in
+                                guard !isScrubbing, !isHolding2x else {
+                                    resetVerticalSwipeVisual()
+                                    return
+                                }
+                                guard value.startLocation.y > 44 && value.startLocation.y < rootGeo.size.height - 44 else {
+                                    resetVerticalSwipeVisual()
+                                    return
+                                }
+                                handleVerticalSwipeEnded(translationY: value.translation.height, isLandscape: isLandscape)
+                            }
+                    )
                     .environment(\.layoutDirection, .leftToRight)
                     .ignoresSafeArea()
                 }
 
-                // Floating Brightness / Volume vertical swipe meter
-                if let meterKind = gestureMeterKind, !isScreenLocked {
-                    let isBrightness = meterKind == "brightness"
-                    let icon = isBrightness
-                        ? "sun.max.fill"
-                        : (gestureMeterValue < 0.02 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    VStack(spacing: 8) {
-                        HStack(spacing: 8) {
-                            Image(systemName: icon)
-                                .font(.subheadline.weight(.bold))
-                            Text(t(isBrightness ? "Brightness" : "Volume"))
-                                .font(.caption.weight(.bold))
-                            Text("\(Int(round(gestureMeterValue * 100)))%")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.white.opacity(0.75))
-                        }
-                        ProgressView(value: gestureMeterValue)
-                            .tint(.white)
-                            .frame(width: 132)
+                // Floating YouTube-style swipe action pill (PiP / Episodes / Exit Fullscreen / Minimize)
+                if let hint = verticalSwipeHint, !isScreenLocked {
+                    HStack(spacing: 8) {
+                        Image(systemName: hint.icon)
+                            .font(.subheadline.weight(.bold))
+                        Text(hint.text)
+                            .font(.caption.weight(.bold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(hint.ready ? .black : .white)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.vertical, 10)
+                    .background(
+                        Capsule().fill(hint.ready ? theme.accent : Color.black.opacity(0.78))
+                    )
+                    .overlay(Capsule().strokeBorder(.white.opacity(hint.ready ? 0 : 0.2), lineWidth: 1))
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 }
@@ -531,7 +498,6 @@ struct IOSPlayerView: View {
             hold2xTask?.cancel()
             unlockHideTask?.cancel()
             reconnectTask?.cancel()
-            gestureMeterHideTask?.cancel()
             if isHolding2x {
                 isHolding2x = false
                 player.rate = Float(playbackSpeed)
@@ -539,6 +505,7 @@ struct IOSPlayerView: View {
             saveProgress(force: true)
             scrobbleTrakt(action: .stop)
             pollTask?.cancel()
+            seekCommitTask?.cancel()
             hudHideTask?.cancel()
             skipFeedbackTask?.cancel()
             clearRemoteCommands()
@@ -1796,8 +1763,25 @@ struct IOSPlayerView: View {
             isLive: isLive,
             useLowData: isUsingLowData
         )
-        if !isLive && url.pathExtension.lowercased() != "m3u8" {
+        if !isLive && url.pathExtension.lowercased() == "mkv" {
             media.addOption(":demux=avformat")
+        }
+        let resolvedStartSeconds: Double = {
+            guard !isLive else { return 0 }
+            if let initialStartOverride {
+                return max(0, initialStartOverride)
+            }
+            if let saved = userStore.historyEntry(for: primaryEntity.id, in: session.section) {
+                let remembered = saved.resumeSeconds(forEpisodeID: item.id)
+                if remembered >= 3 {
+                    return remembered
+                }
+            }
+            return 0
+        }()
+        if !isLive && resolvedStartSeconds >= 3 {
+            media.addOption(":start-time=\(Int(resolvedStartSeconds))")
+            currentSeconds = resolvedStartSeconds
         }
         let baseCaching = isLive ? appSettings.liveCachingMs : 1500
         let caching = isUsingLowData ? min(baseCaching, isLive ? 1000 : 800) : baseCaching
@@ -1807,6 +1791,11 @@ struct IOSPlayerView: View {
             media.addOption(":file-caching=600")
         }
 
+        seekCommitTask?.cancel()
+        pendingSeekTarget = nil
+        seekInFlightTarget = resolvedStartSeconds >= 3 ? resolvedStartSeconds : nil
+        seekGraceUntil = resolvedStartSeconds >= 3 ? (.now + .seconds(5)) : nil
+        appliedResumeSeek = resolvedStartSeconds < 3
         didSyncIOSVideoGeometry = false
         lastObservedIOSVideoSize = .zero
         player.media = media
@@ -1817,20 +1806,6 @@ struct IOSPlayerView: View {
         }
         player.play()
         OzVLCPlayerConfig.applyRuntimeSettings(to: player, settings: effectiveSettings, isLive: isLive)
-        Task { @MainActor in
-            for delayMs in [250, 750] {
-                try? await Task.sleep(for: .milliseconds(delayMs))
-                if player.hasVideoOut {
-                    OzVLCPlayerConfig.syncVideoOutputGeometry(
-                        player: player,
-                        aspectRatio: aspectMode,
-                        drawableView: iosDrawableView
-                    )
-                    didSyncIOSVideoGeometry = true
-                    lastObservedIOSVideoSize = player.videoSize
-                }
-            }
-        }
         if isLive {
             userStore.recordLiveChannelTune(item.id)
         } else {
@@ -1848,17 +1823,6 @@ struct IOSPlayerView: View {
             }
         )
 
-        if let initialStartOverride {
-            if initialStartOverride > 3 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                    seekAbsolute(to: initialStartOverride)
-                    appliedResumeSeek = true
-                }
-            } else {
-                appliedResumeSeek = true
-            }
-        }
-
         if isLive {
             Task {
                 liveEPG = await store.fetchFullEPG(for: item, credentials: credentials)
@@ -1870,13 +1834,14 @@ struct IOSPlayerView: View {
     private func switchItem(_ next: StreamItem) {
         saveProgress(force: true)
         catchUpStartOverURL = nil
-        loadAndPlay(next, initialStartOverride: 0)
+        loadAndPlay(next, initialStartOverride: nil)
         scheduleHUDHide()
     }
 
     private func togglePlayPause() {
         if player.isPlaying {
             player.pause()
+            saveProgress(force: true)
         } else {
             player.play()
         }
@@ -1887,8 +1852,25 @@ struct IOSPlayerView: View {
 
     private func seek(by deltaSeconds: Double) {
         triggerHaptic(.light)
-        let target = max(0, currentSeconds + deltaSeconds)
-        seekAbsolute(to: target)
+        let base = pendingSeekTarget ?? seekInFlightTarget ?? currentSeconds
+        var target = max(0, base + deltaSeconds)
+        if durationSeconds > 4 {
+            target = min(target, durationSeconds - 3)
+        }
+        pendingSeekTarget = target
+        currentSeconds = target
+
+        // Coalesce rapid skip taps over 400ms into a single HTTP Range seek so Xtream VOD streams never stall or reset to 0:00
+        seekCommitTask?.cancel()
+        seekCommitTask = Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            if let committed = pendingSeekTarget {
+                pendingSeekTarget = nil
+                seekAbsolute(to: committed)
+            }
+        }
+
         let side = deltaSeconds >= 0 ? 1 : -1
         let step = Int(abs(deltaSeconds))
         withAnimation(.easeOut(duration: 0.15)) {
@@ -1947,8 +1929,14 @@ struct IOSPlayerView: View {
     }
 
     private func seekAbsolute(to seconds: Double) {
-        let clamped = max(0, durationSeconds > 0 ? min(seconds, durationSeconds) : seconds)
-        player.time = VLCTime(int: Int32(clamping: Int64(clamped * 1000)))
+        let clamped = max(0, durationSeconds > 4 ? min(seconds, durationSeconds - 3) : seconds)
+        seekInFlightTarget = clamped
+        seekGraceUntil = .now + .seconds(5)
+        if player.isSeekable {
+            player.time = VLCTime(int: Int32(clamping: Int64(clamped * 1000)))
+        } else if durationSeconds > 0 {
+            player.position = min(max(clamped / durationSeconds, 0), 0.995)
+        }
         currentSeconds = clamped
         pipController?.invalidatePlaybackState()
         updateNowPlayingInfo()
@@ -1973,47 +1961,71 @@ struct IOSPlayerView: View {
         UIImpactFeedbackGenerator(style: style).impactOccurred()
     }
 
-    private var activeScreen: UIScreen? {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first(where: { $0.activationState == .foregroundActive })?.screen
-            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen
-    }
-
-    private func handleBrightnessDrag(translationY: CGFloat, viewHeight: CGFloat) {
-        guard let screen = activeScreen else { return }
-        if gestureStartValue == nil || gestureMeterKind != "brightness" {
-            gestureStartValue = Double(screen.brightness)
-            gestureMeterKind = "brightness"
-            gestureMeterHideTask?.cancel()
-        }
-        let sensitivity = max(viewHeight * 0.55, 180)
-        let next = min(max((gestureStartValue ?? Double(screen.brightness)) - Double(translationY / sensitivity), 0.02), 1.0)
-        screen.brightness = CGFloat(next)
-        gestureMeterValue = next
-    }
-
-    private func handleVolumeDrag(translationY: CGFloat, viewHeight: CGFloat) {
-        if gestureStartValue == nil || gestureMeterKind != "volume" {
-            gestureStartValue = Double(AVAudioSession.sharedInstance().outputVolume)
-            gestureMeterKind = "volume"
-            gestureMeterHideTask?.cancel()
-        }
-        let sensitivity = max(viewHeight * 0.55, 180)
-        let next = min(max((gestureStartValue ?? 0.5) - Double(translationY / sensitivity), 0), 1.0)
-        volumeController.setVolume(Float(next))
-        gestureMeterValue = next
-    }
-
-    private func endGestureMeter() {
-        gestureStartValue = nil
-        gestureMeterHideTask?.cancel()
-        gestureMeterHideTask = Task {
-            try? await Task.sleep(for: .milliseconds(650))
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                gestureMeterKind = nil
+    private func handleVerticalSwipeChanged(translationY: CGFloat, isLandscape: Bool) {
+        let upThreshold: CGFloat = 65
+        let downThreshold: CGFloat = 75
+        if translationY < -18 {
+            let ready = -translationY >= upThreshold
+            verticalSwipeOffset = max(-36, translationY * 0.22)
+            if pipController != nil && !isPiPActive {
+                verticalSwipeHint = ("pip.enter", t("Picture in Picture"), ready)
+            } else if session.queue.count > 1 && !isShelfExpanded {
+                verticalSwipeHint = ("list.bullet", isLive ? t("Channels") : t("Episodes"), ready)
+            } else {
+                verticalSwipeHint = ("chevron.down.circle", t("Minimize"), ready)
             }
+        } else if translationY > 18 {
+            let ready = translationY >= downThreshold
+            verticalSwipeOffset = min(72, translationY * 0.35)
+            if isShelfExpanded {
+                verticalSwipeHint = ("chevron.down", t("Close"), ready)
+            } else if isLandscape {
+                verticalSwipeHint = ("arrow.down.right.and.arrow.up.left", t("Exit Fullscreen"), ready)
+            } else {
+                verticalSwipeHint = ("chevron.down.circle", t("Minimize"), ready)
+            }
+        } else {
+            resetVerticalSwipeVisual()
+        }
+    }
+
+    private func handleVerticalSwipeEnded(translationY: CGFloat, isLandscape: Bool) {
+        let upThreshold: CGFloat = 65
+        let downThreshold: CGFloat = 75
+        resetVerticalSwipeVisual()
+
+        if translationY <= -upThreshold {
+            triggerHaptic(.medium)
+            if let pipController, !isPiPActive {
+                pipController.startPictureInPicture()
+            } else if session.queue.count > 1 && !isShelfExpanded {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    showHUD = true
+                    isShelfExpanded = true
+                }
+            } else {
+                saveProgress(force: true)
+                dismiss()
+            }
+        } else if translationY >= downThreshold {
+            triggerHaptic(.light)
+            if isShelfExpanded {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    isShelfExpanded = false
+                }
+            } else if isLandscape {
+                toggleOrientation(currentlyLandscape: true)
+            } else {
+                saveProgress(force: true)
+                dismiss()
+            }
+        }
+    }
+
+    private func resetVerticalSwipeVisual() {
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+            verticalSwipeOffset = 0
+            verticalSwipeHint = nil
         }
     }
 
@@ -2030,24 +2042,28 @@ struct IOSPlayerView: View {
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled else { return }
                 reconnectTask = nil
-                loadAndPlay(currentItem, initialStartOverride: isLive ? nil : currentSeconds, silentReconnect: true)
+                let resumeAnchor = seekInFlightTarget ?? pendingSeekTarget ?? currentSeconds
+                loadAndPlay(currentItem, initialStartOverride: isLive ? nil : resumeAnchor, silentReconnect: true)
             }
         } else {
             // Phase B: Automatic Sibling-Feed Failover before surfacing stream error
             let activeID = activeVariantItem?.id ?? currentItem.id
             failedVariantIDs.insert(activeID)
-            let variants = store.stackedVariants(for: currentItem, in: session.section)
-            if let backup = variants.first(where: { !failedVariantIDs.contains($0.item.id) }) {
-                activeVariantItem = backup.item
-                reconnectAttempt = 0
-                reconnectFailed = false
-                reconnectMessage = L10n.format("Switching to {1} backup…", backup.qualityLabel, language: lang)
-                loadAndPlay(currentItem, initialStartOverride: isLive ? nil : currentSeconds, silentReconnect: true)
-                return
+            let resumeAnchor = seekInFlightTarget ?? pendingSeekTarget ?? currentSeconds
+            Task { @MainActor in
+                let variants = await store.resolveStackedVariants(for: currentItem, in: session.section)
+                if let backup = variants.first(where: { !failedVariantIDs.contains($0.item.id) }) {
+                    activeVariantItem = backup.item
+                    reconnectAttempt = 0
+                    reconnectFailed = false
+                    reconnectMessage = L10n.format("Switching to {1} backup…", backup.qualityLabel, language: lang)
+                    loadAndPlay(currentItem, initialStartOverride: isLive ? nil : resumeAnchor, silentReconnect: true)
+                    return
+                }
+                reconnectTask = nil
+                reconnectFailed = true
+                reconnectMessage = t("Stream interrupted")
             }
-            reconnectTask = nil
-            reconnectFailed = true
-            reconnectMessage = t("Stream interrupted")
         }
     }
 
@@ -2141,6 +2157,7 @@ struct IOSPlayerView: View {
                     pipController?.invalidatePlaybackState()
                     updateNowPlayingInfo()
                 }
+                let inSeekGrace = seekGraceUntil.map { ContinuousClock.now < $0 } ?? false
                 if playing {
                     isLoadingStream = false
                     if player.hasVideoOut && (!didSyncIOSVideoGeometry || player.videoSize != lastObservedIOSVideoSize) {
@@ -2157,7 +2174,7 @@ struct IOSPlayerView: View {
                         reconnectFailed = false
                         reconnectMessage = nil
                     }
-                } else if !isScrubbing && !hasEndedCurrent && !reconnectFailed && player.state != .paused {
+                } else if !isScrubbing && pendingSeekTarget == nil && !inSeekGrace && !hasEndedCurrent && !reconnectFailed && player.state != .paused {
                     let isNaturalVODEnd = !isLive && durationSeconds > 0 && currentSeconds + 15 >= durationSeconds
                     if player.state == .error || (player.state == .stopped && !isNaturalVODEnd && !isLoadingStream) {
                         scheduleAutoReconnect()
@@ -2168,8 +2185,20 @@ struct IOSPlayerView: View {
                 if rawDuration > 0 { durationSeconds = rawDuration }
 
                 let rawTime = Double(player.time.intValue) / 1000.0
-                if !isScrubbing && rawTime >= 0 {
-                    currentSeconds = rawTime
+                if !isScrubbing && pendingSeekTarget == nil {
+                    if inSeekGrace, let target = seekInFlightTarget {
+                        if playing && rawTime > 0 && abs(rawTime - target) <= 15 {
+                            currentSeconds = rawTime
+                            seekInFlightTarget = nil
+                            seekGraceUntil = nil
+                        } else {
+                            currentSeconds = target
+                        }
+                    } else if rawTime >= 0 {
+                        seekInFlightTarget = nil
+                        seekGraceUntil = nil
+                        currentSeconds = rawTime
+                    }
                 }
                 if isLive {
                     liveEdge.recordSample(
@@ -2180,14 +2209,11 @@ struct IOSPlayerView: View {
                     )
                 }
 
-                // Auto-resume saved progress once VOD duration is known
-                if !appliedResumeSeek && !isLive && durationSeconds > 60 {
+                // Fallback resume if VLC didn't honor `:start-time` on this container/server
+                if !appliedResumeSeek && !isLive && playing && durationSeconds > 60 {
                     appliedResumeSeek = true
-                    if let saved = userStore.historyEntry(for: primaryEntity.id, in: session.section),
-                       saved.playableItem.id == currentItem.id,
-                       saved.resumeSeconds > 10,
-                       !saved.isCompleted {
-                        seekAbsolute(to: saved.resumeSeconds)
+                    if let target = seekInFlightTarget, target > 10, rawTime + 10 < target {
+                        seekAbsolute(to: target)
                     }
                 }
 
@@ -2221,7 +2247,7 @@ struct IOSPlayerView: View {
                 }
 
                 // Periodic progress persistence
-                if !isLive && playing && Date().timeIntervalSince(lastProgressSaveAt) >= 10 {
+                if !isLive && playing && Date().timeIntervalSince(lastProgressSaveAt) >= 30 {
                     saveProgress(force: false)
                 }
 
@@ -2276,6 +2302,7 @@ struct IOSPlayerView: View {
             nextEpisode: neighbors.next,
             nextSeasonNumber: session.seasonNumber,
             playbackURL: urlProvider(currentItem),
+            shouldSyncTopShelf: force,
             playbackURLProvider: { target, sec in
                 store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
             }

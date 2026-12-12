@@ -32,6 +32,9 @@ nonisolated enum TitleDeduplicator {
     private static let trailingDecorRegex = try? NSRegularExpression(
         pattern: #"[\|\-–—:•·]+$"#
     )
+    private static let bracketPipeRegex = try? NSRegularExpression(
+        pattern: #"[\[\]\(\)\|]+"#
+    )
     private static let multiSpaceRegex = try? NSRegularExpression(
         pattern: #"\s{2,}"#
     )
@@ -44,7 +47,9 @@ nonisolated enum TitleDeduplicator {
         if let r = qualityTokenRegex {
             text = r.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
         }
-        text = text.replacingOccurrences(of: #"[\[\]\(\)\|]+"#, with: " ", options: .regularExpression)
+        if let r = bracketPipeRegex {
+            text = r.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        }
         if let r = multiSpaceRegex {
             text = r.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
         }
@@ -613,6 +618,9 @@ nonisolated struct CompanionNowPlayingState: Codable, Equatable, Sendable {
     var ageRating: String? = nil
     var endsAtText: String? = nil
     var sourceLabel: String? = nil
+    // Multi-device Sync & Initial Setup metadata
+    var needsInitialSetup: Bool? = nil
+    var syncAccountKey: String? = nil
 
     var artworkURL: URL? { artworkURLString.flatMap(URL.init(string:)) }
 }

@@ -1327,6 +1327,46 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
     var durationSeconds: Double
     var hiddenFromContinueWatching: Bool = false
     var watchedAt: Date
+    var episodePositions: [String: Double] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions
+    }
+
+    init(
+        section: LibrarySection,
+        item: StreamItem,
+        episode: StreamItem?,
+        seasonNumber: String?,
+        positionSeconds: Double,
+        durationSeconds: Double,
+        hiddenFromContinueWatching: Bool = false,
+        watchedAt: Date,
+        episodePositions: [String: Double] = [:]
+    ) {
+        self.section = section
+        self.item = item
+        self.episode = episode
+        self.seasonNumber = seasonNumber
+        self.positionSeconds = positionSeconds
+        self.durationSeconds = durationSeconds
+        self.hiddenFromContinueWatching = hiddenFromContinueWatching
+        self.watchedAt = watchedAt
+        self.episodePositions = episodePositions
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        section = try c.decode(LibrarySection.self, forKey: .section)
+        item = try c.decode(StreamItem.self, forKey: .item)
+        episode = try c.decodeIfPresent(StreamItem.self, forKey: .episode)
+        seasonNumber = try c.decodeIfPresent(String.self, forKey: .seasonNumber)
+        positionSeconds = try c.decode(Double.self, forKey: .positionSeconds)
+        durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        hiddenFromContinueWatching = try c.decodeIfPresent(Bool.self, forKey: .hiddenFromContinueWatching) ?? false
+        watchedAt = try c.decode(Date.self, forKey: .watchedAt)
+        episodePositions = try c.decodeIfPresent([String: Double].self, forKey: .episodePositions) ?? [:]
+    }
 
     var id: String { "\(section.id)-\(item.id)" }
     var playableItem: StreamItem { episode ?? item }
@@ -1348,6 +1388,17 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
     var resumeSeconds: Double {
         guard !isCompleted, positionSeconds >= 3 else { return 0 }
         return positionSeconds
+    }
+
+    /// Returns unfinished resume position for a specific episode (or the movie itself), or `0` if unstarted/completed.
+    func resumeSeconds(forEpisodeID episodeID: String) -> Double {
+        if playableItem.id == episodeID {
+            return resumeSeconds
+        }
+        guard section == .series, let saved = episodePositions[episodeID], saved >= 3 else {
+            return 0
+        }
+        return saved
     }
 
     var subtitle: String {
@@ -1394,6 +1445,17 @@ nonisolated enum PlaybackClock {
 
 nonisolated enum WatchHistory {
     static let maxEntries = 40
+    static let maxSavedEpisodePositions = 20
+
+    private static func trimmedEpisodePositions(_ map: [String: Double], keeping priorityID: String?) -> [String: Double] {
+        guard map.count > maxSavedEpisodePositions else { return map }
+        var copy = map
+        for key in copy.keys where key != priorityID {
+            if copy.count <= maxSavedEpisodePositions { break }
+            copy.removeValue(forKey: key)
+        }
+        return copy
+    }
 
     static func recordingStart(
         in entries: [WatchHistoryEntry],
@@ -1409,6 +1471,30 @@ nonisolated enum WatchHistory {
         let existing = entries.first { $0.id == entryID }
         let keepProgress = existing?.playableItem.id == targetPlayableID && !(existing?.isCompleted ?? false)
 
+        var episodeMap = existing?.episodePositions ?? [:]
+        if section == .series, let existing {
+            let prevID = existing.playableItem.id
+            if existing.isCompleted {
+                episodeMap.removeValue(forKey: prevID)
+            } else if existing.positionSeconds >= 3 {
+                episodeMap[prevID] = existing.positionSeconds
+            }
+            episodeMap = trimmedEpisodePositions(episodeMap, keeping: targetPlayableID)
+        }
+
+        let restoredPosition: Double
+        let restoredDuration: Double
+        if keepProgress {
+            restoredPosition = existing?.positionSeconds ?? 0
+            restoredDuration = existing?.durationSeconds ?? 0
+        } else if section == .series, let savedPos = episodeMap[targetPlayableID], savedPos >= 3 {
+            restoredPosition = savedPos
+            restoredDuration = 0
+        } else {
+            restoredPosition = 0
+            restoredDuration = 0
+        }
+
         let mergedItem: StreamItem
         if var updated = Optional(item), updated.artwork == nil, let existingArtwork = existing?.item.artwork {
             updated.artwork = existingArtwork
@@ -1422,10 +1508,11 @@ nonisolated enum WatchHistory {
             item: mergedItem,
             episode: section == .series ? episode : nil,
             seasonNumber: section == .series ? (seasonNumber ?? (keepProgress ? existing?.seasonNumber : nil)) : nil,
-            positionSeconds: keepProgress ? (existing?.positionSeconds ?? 0) : 0,
-            durationSeconds: keepProgress ? (existing?.durationSeconds ?? 0) : 0,
+            positionSeconds: restoredPosition,
+            durationSeconds: restoredDuration,
             hiddenFromContinueWatching: false,
-            watchedAt: now
+            watchedAt: now,
+            episodePositions: episodeMap
         )
         let remaining = entries.filter { $0.id != entryID }
         return Array(([updatedEntry] + remaining).prefix(maxEntries))
@@ -1451,24 +1538,38 @@ nonisolated enum WatchHistory {
 
         var updated = entries
         var entry = updated[index]
+        let activeEpisodeID = entry.playableItem.id
         entry.positionSeconds = max(0, positionSeconds)
         if durationSeconds > 0 {
             entry.durationSeconds = durationSeconds
         }
         entry.watchedAt = now
 
+        if section == .series {
+            if entry.isCompleted {
+                entry.episodePositions.removeValue(forKey: activeEpisodeID)
+            } else if entry.positionSeconds >= 3 {
+                entry.episodePositions[activeEpisodeID] = entry.positionSeconds
+                entry.episodePositions = trimmedEpisodePositions(entry.episodePositions, keeping: activeEpisodeID)
+            }
+        }
+
         if section == .series, entry.isCompleted, let nextEpisode {
             entry.episode = nextEpisode
             if let nextSeasonNumber {
                 entry.seasonNumber = nextSeasonNumber
             }
-            entry.positionSeconds = 0
+            entry.positionSeconds = entry.episodePositions[nextEpisode.id].flatMap { $0 >= 3 ? $0 : nil } ?? 0
             entry.durationSeconds = 0
             entry.hiddenFromContinueWatching = false
         }
 
         updated[index] = entry
         return updated
+    }
+
+    static func removing(in entries: [WatchHistoryEntry], id: String) -> [WatchHistoryEntry] {
+        entries.filter { $0.id != id }
     }
 
     static func hidingFromContinueWatching(in entries: [WatchHistoryEntry], id: String) -> [WatchHistoryEntry] {
@@ -3938,6 +4039,8 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
     var audioBoostPercent: Int = 100
     var showStreamStats: Bool = false
     var showProfilePickerOnLaunch: Bool = true
+    var deviceSyncIntervalMinutes: Int = 15 // 15 | 60 | 0 (every launch) | -1 (manual)
+    var showSmartRecommendations: Bool = false // opt-in Discover page; Home stays purely activity-driven by default
 
     static let `default` = AppSettings()
 
@@ -3974,6 +4077,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         case topShelfStyle, topShelfContent, libraryRefreshHours, lowDataMode, downloadOverCellular
         case subtitleColor, subtitleBackgroundOpacity, rememberTrackLanguages
         case deinterlaceMode, audioNormalization, audioBoostPercent, showStreamStats, showProfilePickerOnLaunch
+        case deviceSyncIntervalMinutes, showSmartRecommendations
     }
 
     init() {}
@@ -4015,6 +4119,8 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         audioBoostPercent = (try? c.decode(Int.self, forKey: .audioBoostPercent)) ?? 100
         showStreamStats = (try? c.decode(Bool.self, forKey: .showStreamStats)) ?? false
         showProfilePickerOnLaunch = (try? c.decode(Bool.self, forKey: .showProfilePickerOnLaunch)) ?? true
+        deviceSyncIntervalMinutes = (try? c.decode(Int.self, forKey: .deviceSyncIntervalMinutes)) ?? 15
+        showSmartRecommendations = (try? c.decode(Bool.self, forKey: .showSmartRecommendations)) ?? false
     }
 }
 
@@ -4042,6 +4148,7 @@ nonisolated enum ParentalRatingGuard {
 
 nonisolated enum AppSettingsStore {
     private static let key = "ozotv.appSettings.v1"
+    private static let sharedUpdatedAtKey = "ozotv.appSettings.sharedUpdatedAt.v1"
 
     static func load(defaults: UserDefaults = .standard) -> AppSettings {
         guard let data = defaults.data(forKey: key),
@@ -4051,9 +4158,20 @@ nonisolated enum AppSettingsStore {
         return decoded
     }
 
-    static func save(_ settings: AppSettings, defaults: UserDefaults = .standard) {
+    static func sharedUpdatedAt(defaults: UserDefaults = .standard) -> Date {
+        (defaults.object(forKey: sharedUpdatedAtKey) as? Date) ?? .distantPast
+    }
+
+    static func setSharedUpdatedAt(_ date: Date, defaults: UserDefaults = .standard) {
+        defaults.set(date, forKey: sharedUpdatedAtKey)
+    }
+
+    static func save(_ settings: AppSettings, markSharedModified: Bool = true, defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(settings) else { return }
         defaults.set(data, forKey: key)
+        if markSharedModified {
+            defaults.set(Date.now, forKey: sharedUpdatedAtKey)
+        }
     }
 }
 
@@ -4106,6 +4224,8 @@ nonisolated struct SyncedCollectionEnvelope<Value: Codable & Sendable>: Codable,
     var value: Value
 }
 
+nonisolated extension SyncedCollectionEnvelope: Equatable where Value: Equatable {}
+
 nonisolated struct SyncedHistoryPayload: Codable, Sendable {
     var updatedAt: Date
     var clearedAt: Date?
@@ -4134,11 +4254,19 @@ nonisolated enum UserLibrarySyncMerger {
                 continue
             }
             if let existing = byID[entry.id] {
-                if entry.watchedAt > existing.watchedAt {
-                    byID[entry.id] = entry
-                } else if entry.watchedAt == existing.watchedAt && entry.positionSeconds > existing.positionSeconds {
-                    byID[entry.id] = entry
+                let entryWins = entry.watchedAt > existing.watchedAt
+                    || (entry.watchedAt == existing.watchedAt && entry.positionSeconds > existing.positionSeconds)
+                var winner = entryWins ? entry : existing
+                let loser = entryWins ? existing : entry
+                // Union per-episode resume positions so unfinished episodes watched on either device survive merge
+                if !loser.episodePositions.isEmpty {
+                    var mergedPositions = loser.episodePositions
+                    for (epID, pos) in winner.episodePositions {
+                        mergedPositions[epID] = pos
+                    }
+                    winner.episodePositions = mergedPositions
                 }
+                byID[entry.id] = winner
             } else {
                 byID[entry.id] = entry
             }
@@ -4605,6 +4733,7 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
     var watchedItemIDs: [String] = []
     var watchedCategoryKeys: [String: Int] = [:]
     var updatedAt: Date = .distantPast
+    var preferencesUpdatedAt: Date = .distantPast
 
     static let `default` = TasteProfile()
 
@@ -4672,7 +4801,7 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
         case seedCategoryKeys, seedItemIDs, boostedCategoryKeys, excludedCategoryKeys
         case lovedItemIDs, dislikedItemIDs, likedDirectors, likedActors
         case kidsAgeBand, kidsWorlds
-        case dismissedItemIDs, downvotedCategoryKeys, watchedItemIDs, watchedCategoryKeys, updatedAt
+        case dismissedItemIDs, downvotedCategoryKeys, watchedItemIDs, watchedCategoryKeys, updatedAt, preferencesUpdatedAt
     }
 
     init() {}
@@ -4707,6 +4836,28 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
         watchedItemIDs = (try? c.decode([String].self, forKey: .watchedItemIDs)) ?? []
         watchedCategoryKeys = (try? c.decode([String: Int].self, forKey: .watchedCategoryKeys)) ?? [:]
         updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? .distantPast
+        preferencesUpdatedAt = (try? c.decode(Date.self, forKey: .preferencesUpdatedAt)) ?? updatedAt
+    }
+
+    /// True if any explicit preference field (languages, countries, genres, era, rating, moods, studios, sports, kids) differs.
+    func hasSameExplicitPreferences(as other: TasteProfile) -> Bool {
+        hasCompletedOnboarding == other.hasCompletedOnboarding
+            && dismissedOnboardingBanner == other.dismissedOnboardingBanner
+            && contentLanguages == other.contentLanguages
+            && preferredCountries == other.preferredCountries
+            && genres == other.genres
+            && excludedGenres == other.excludedGenres
+            && contentMix == other.contentMix
+            && sports == other.sports
+            && recency == other.recency
+            && preferredEra == other.preferredEra
+            && minRating == other.minRating
+            && moods == other.moods
+            && dubSubPreference == other.dubSubPreference
+            && boostedCategoryKeys == other.boostedCategoryKeys
+            && excludedCategoryKeys == other.excludedCategoryKeys
+            && kidsAgeBand == other.kidsAgeBand
+            && kidsWorlds == other.kidsWorlds
     }
 }
 
