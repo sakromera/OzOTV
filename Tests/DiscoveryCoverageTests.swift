@@ -1007,5 +1007,18 @@ enum DiscoveryCoverageTests {
         precondition(mergedEp.entries.first?.resumeSeconds(forEpisodeID: ep1.id) == 900
                      && mergedEp.entries.first?.resumeSeconds(forEpisodeID: ep2.id) == 600,
                      "Merged watch history must retain per-episode positions from both devices")
+
+        // 8. Manually marked "Already Watched" appends to the END of watch history (both locally and after sync merge)
+        let manualMovie = StreamItem(id: "manual-1", name: "Already Seen (2022)", streamID: "manual-1")
+        let afterManual = WatchHistory.appendingAlreadyWatched(in: movieEntry, section: .movies, item: manualMovie, clearedAt: t0, now: t2.addingTimeInterval(60))
+        precondition(afterManual.first?.item.id == favItem.id && afterManual.last?.item.id == manualMovie.id,
+                     "Already Watched item must be appended at the end, keeping real watch history on top")
+        let syncedAfterManual = UserLibrarySyncMerger.mergeHistory(
+            local: afterManual,
+            localClearedAt: t0,
+            remote: SyncedHistoryPayload(updatedAt: t2, clearedAt: t0, entries: [])
+        )
+        precondition(syncedAfterManual.entries.first?.item.id == favItem.id && syncedAfterManual.entries.last?.item.id == manualMovie.id,
+                     "Already Watched item must stay at the end after cross-device history sync merge")
     }
 }

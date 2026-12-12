@@ -2835,24 +2835,15 @@ final class UserLibraryStore {
         pruneRecommendationsImmediately(for: item, in: section)
         (store ?? cachedStore)?.pruneHiddenItem(item, in: section)
 
-        // For Movies & Series, also mark as completed in watch history so it leaves Continue Watching
-        // and anchors "Because You Watched <Title>" recommendations.
+        // For Movies & Series, also mark as completed at the END of watch history so it leaves Continue Watching
+        // without polluting the top of real watch history.
         if section == .movies || section == .series {
-            watchHistory.removeAll { $0.id == entryID }
-            let completed = WatchHistoryEntry(
+            watchHistory = WatchHistory.appendingAlreadyWatched(
+                in: watchHistory,
                 section: section,
                 item: item,
-                episode: nil,
-                seasonNumber: nil,
-                positionSeconds: 3600,
-                durationSeconds: 3600,
-                hiddenFromContinueWatching: true,
-                watchedAt: .now
+                clearedAt: historyClearedAt
             )
-            watchHistory.insert(completed, at: 0)
-            if watchHistory.count > 50 {
-                watchHistory = Array(watchHistory.prefix(50))
-            }
             saveHistory(syncCloud: true)
             if isWatchLater(item, in: section) {
                 watchLater = WatchLaterList.removing(in: watchLater, section: section, itemID: item.id)

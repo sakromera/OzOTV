@@ -1572,6 +1572,41 @@ nonisolated enum WatchHistory {
         entries.filter { $0.id != id }
     }
 
+    /// Appends a manually marked "Already Watched" title to the end of watch history with a timestamp older than
+    /// real watched entries (yet newer than `clearedAt`) so it never pollutes the top of real watch history locally or after sync.
+    static func appendingAlreadyWatched(
+        in entries: [WatchHistoryEntry],
+        section: LibrarySection,
+        item: StreamItem,
+        clearedAt: Date? = nil,
+        now: Date = Date(),
+        limit: Int = 50
+    ) -> [WatchHistoryEntry] {
+        guard section == .movies || section == .series else { return entries }
+        let entryID = "\(section.id)-\(item.id)"
+        var remaining = entries.filter { $0.id != entryID }
+        let floorDate = (clearedAt ?? Date(timeIntervalSince1970: 0)).addingTimeInterval(1)
+        let oldestExisting = remaining.map(\.watchedAt).min()
+        let backdated: Date
+        if let oldestExisting {
+            backdated = max(floorDate, oldestExisting.addingTimeInterval(-60))
+        } else {
+            backdated = max(floorDate, now.addingTimeInterval(-86_400))
+        }
+        let completed = WatchHistoryEntry(
+            section: section,
+            item: item,
+            episode: nil,
+            seasonNumber: nil,
+            positionSeconds: 3600,
+            durationSeconds: 3600,
+            hiddenFromContinueWatching: true,
+            watchedAt: backdated
+        )
+        remaining.append(completed)
+        return Array(remaining.prefix(limit))
+    }
+
     static func hidingFromContinueWatching(in entries: [WatchHistoryEntry], id: String) -> [WatchHistoryEntry] {
         entries.map { entry in
             guard entry.id == id else { return entry }
