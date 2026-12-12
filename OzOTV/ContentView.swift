@@ -92,6 +92,8 @@ struct ContentView: View {
 
     @State private var searchText = ""
     @State private var searchSectionFilter: LibrarySection? = nil
+    @State private var asyncSearchResults: [LibrarySearchResult] = []
+    @State private var isSearchInFlight = false
     @State private var activeKickoffReminder: ProgramReminder?
     @State private var alertedReminderIDs: Set<String> = []
     @State private var favouritesSectionFilter: LibrarySection? = nil
@@ -180,15 +182,6 @@ struct ContentView: View {
 
     private var searchPrompt: String {
         selectedSection.map { tf("Search {1}", $0.localizedName(in: activeLanguage)) } ?? t("Search all titles")
-    }
-
-    private var matchingTitles: [LibrarySearchResult] {
-        searchScope.results(
-            matching: searchText,
-            items: store.items,
-            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-            mediaInfoCache: store.mediaInfoCache
-        )
     }
 
     private var pageIdentity: String {
@@ -2161,7 +2154,7 @@ struct ContentView: View {
 
     private var searchResults: some View {
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let titles = trimmedQuery.isEmpty ? [] : matchingTitles
+        let titles = trimmedQuery.isEmpty ? [] : asyncSearchResults
         let scopeBadge = selectedSection?.localizedName(in: activeLanguage) ?? t("All Titles")
 
         return VStack(alignment: .leading, spacing: 24) {
@@ -2169,6 +2162,7 @@ struct ContentView: View {
                 Button {
                     showingSearchOverlay = false
                     searchText = ""
+                    asyncSearchResults = []
                 } label: {
                     Label(t("Back"), systemImage: "chevron.left")
                         .font(.system(size: 25, weight: .semibold))
@@ -2176,7 +2170,7 @@ struct ContentView: View {
                 .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
 
                 LibrarySearchField(text: $searchText, prompt: searchPrompt, isFocused: $focusedSearchField) {
-                    focusedSearchResultID = matchingTitles.first?.id
+                    focusedSearchResultID = asyncSearchResults.first?.id
                 }
                 .frame(maxWidth: 780)
 
@@ -2191,9 +2185,13 @@ struct ContentView: View {
                         .background(activeTheme.accent.opacity(0.16), in: Capsule())
 
                     if !trimmedQuery.isEmpty {
-                        Text(tf("{1} titles", titles.count.formatted()))
-                            .font(.system(size: 22, weight: .medium))
-                            .foregroundStyle(.secondary)
+                        if isSearchInFlight && titles.isEmpty {
+                            ProgressView().tint(activeTheme.accent)
+                        } else {
+                            Text(tf("{1} titles", titles.count.formatted()))
+                                .font(.system(size: 22, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -2204,12 +2202,14 @@ struct ContentView: View {
                     tasteProfile: userStore.tasteProfile,
                     kidsMode: userStore.activeProfile.isKids
                 )
-                let discoveryTop = store.topTen(
-                    sections: selectedSection.map { [$0] } ?? [.movies, .series],
-                    hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                    kidsMode: userStore.activeProfile.isKids,
-                    tasteProfile: userStore.tasteProfile
-                )
+                let discoveryTop: [TopTenEntry] = appSettings.showSmartRecommendations
+                    ? store.topTen(
+                        sections: selectedSection.map { [$0] } ?? [.movies, .series],
+                        hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                        kidsMode: userStore.activeProfile.isKids,
+                        tasteProfile: userStore.tasteProfile
+                    )
+                    : []
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 28) {
                         VStack(alignment: .leading, spacing: 14) {
@@ -2282,8 +2282,8 @@ struct ContentView: View {
                         limit: 18
                     )
                     : []
-                if titles.isEmpty && liveProgramHits.isEmpty && store.isLoading {
-                    ProgressView(t("Loading titles…"))
+                if titles.isEmpty && liveProgramHits.isEmpty && (store.isLoading || isSearchInFlight) {
+                    ProgressView(isSearchInFlight ? t("Searching…") : t("Loading titles…"))
                         .font(.system(size: 25, weight: .medium))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if store.items.values.allSatisfy(\.isEmpty) {
@@ -2482,6 +2482,31 @@ struct ContentView: View {
                     focusedSearchField = true
                 }
             }
+        }
+        .task(id: "\(trimmedQuery)|\(selectedSection?.id ?? "all")|\(store.lastLibrarySyncDate?.timeIntervalSince1970 ?? 0)") {
+            guard !trimmedQuery.isEmpty else {
+                asyncSearchResults = []
+                isSearchInFlight = false
+                return
+            }
+            isSearchInFlight = true
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let scope = searchScope
+            let itemsSnapshot = store.items
+            let hiddenSnapshot = userStore.hiddenCategoryKeys
+            let mediaSnapshot = store.mediaInfoCache
+            let computed = await Task.detached(priority: .userInitiated) {
+                scope.results(
+                    matching: trimmedQuery,
+                    items: itemsSnapshot,
+                    hiddenCategoryKeys: hiddenSnapshot,
+                    mediaInfoCache: mediaSnapshot
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            asyncSearchResults = computed
+            isSearchInFlight = false
         }
     }
 
@@ -3547,13 +3572,21 @@ struct ContentView: View {
                                         Button {
                                             resumeHistoryEntry(entry)
                                         } label: {
-                                            StreamCard(
-                                                item: entry.item,
-                                                section: entry.section,
-                                                isFavourite: userStore.isFavourite(entry.item, in: entry.section),
-                                                progress: entry.progress,
-                                                posterHeight: 270
-                                            )
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                StreamCard(
+                                                    item: entry.item,
+                                                    section: entry.section,
+                                                    isFavourite: userStore.isFavourite(entry.item, in: entry.section),
+                                                    progress: entry.progress,
+                                                    posterHeight: 270
+                                                )
+                                                Text(entry.subtitle)
+                                                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                                                    .foregroundStyle(entry.isCompleted ? .green : activeTheme.accent)
+                                                    .lineLimit(1)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.bottom, 6)
+                                            }
                                             .frame(width: 205)
                                         }
                                         .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
@@ -4752,7 +4785,8 @@ private struct SeriesDetailsView: View {
             GeometryReader { geo in
                 OzResilientImage(
                     urls: [details?.info?.backdropURL, mediaInfo?.backdropURL, series.backdrop, series.artwork, details?.info?.cover],
-                    contentMode: .fill
+                    contentMode: .fill,
+                    maxPixelSize: 1280
                 ) {
                     Color.clear
                 }
@@ -5439,7 +5473,8 @@ private struct MovieDetailsView: View {
             GeometryReader { geo in
                 OzResilientImage(
                     urls: [info?.backdropURL, movie.backdrop, movie.artwork, info?.artwork],
-                    contentMode: .fill
+                    contentMode: .fill,
+                    maxPixelSize: 1280
                 ) {
                     Color.clear
                 }

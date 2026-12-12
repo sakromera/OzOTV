@@ -25,11 +25,17 @@ final class AmbientColorCache {
         inFlight.insert(key)
         defer { inFlight.remove(key) }
 
-        var req = URLRequest(url: url, timeoutInterval: 6)
-        req.cachePolicy = .returnCacheDataElseLoad
-        guard let (data, _) = try? await URLSession.shared.data(for: req) else { return nil }
+        // Reuse the already-decoded bitmap from OzArtworkCache instead of triggering a duplicate network download
+        let resolvedImage: UIImage?
+        if let hit = OzArtworkCache.shared.cachedImageForAnyTier(url: url) {
+            resolvedImage = hit
+        } else {
+            let loaded = await OzArtworkCache.shared.loadImage(urls: [url], maxPixelSize: 520)
+            resolvedImage = loaded.image
+        }
+        guard let cgImage = resolvedImage?.cgImage else { return nil }
         let extracted: (r: Double, g: Double, b: Double)? = await Task.detached(priority: .utility) {
-            Self.extractDominantRGB(from: data)
+            Self.extractDominantRGB(from: cgImage)
         }.value
         guard let rgb = extracted else { return nil }
         let color = Color(red: rgb.r, green: rgb.g, blue: rgb.b)
@@ -38,8 +44,7 @@ final class AmbientColorCache {
         return color
     }
 
-    private nonisolated static func extractDominantRGB(from data: Data) -> (r: Double, g: Double, b: Double)? {
-        guard let uiImage = UIImage(data: data), let cgImage = uiImage.cgImage else { return nil }
+    private nonisolated static func extractDominantRGB(from cgImage: CGImage) -> (r: Double, g: Double, b: Double)? {
         let size = 8
         var pixels = [UInt8](repeating: 0, count: size * size * 4)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -1041,7 +1046,8 @@ struct TVLivingFocusStage: View {
                 GeometryReader { geo in
                     OzResilientImage(
                         urls: [details?.backdropURL, focused.item.backdrop, focused.item.artwork, details?.artwork],
-                        contentMode: .fill
+                        contentMode: .fill,
+                        maxPixelSize: 1280
                     ) {
                         LinearGradient(
                             colors: [ambientColor.opacity(0.60), Color(red: 0.04, green: 0.05, blue: 0.09)],
@@ -1118,10 +1124,10 @@ struct TVLivingFocusStage: View {
                                         .foregroundStyle(.white.opacity(0.65))
                                 )
                         }
-                        .frame(width: 146, height: 214)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .frame(width: 130, height: 192)
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            RoundedRectangle(cornerRadius: 15, style: .continuous)
                                 .strokeBorder(.white.opacity(0.18), lineWidth: 1)
                         )
                         .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
@@ -1300,7 +1306,7 @@ struct TVLivingFocusStage: View {
                 .padding(.bottom, 22)
             }
         }
-        .frame(height: richDetailsMode ? 355 : (compact ? 255 : 335))
+        .frame(height: richDetailsMode ? 315 : (compact ? 255 : 335))
         .clipped()
         .animation(.easeInOut(duration: 0.22), value: compact)
         .onChange(of: focused?.item.id) { _, _ in
@@ -2044,7 +2050,7 @@ struct TVMediaStorefrontView: View {
                                     .foregroundStyle(.white.opacity(0.7))
                             )
                     }
-                    .frame(height: 272)
+                    .frame(height: 245)
                     .frame(maxWidth: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
@@ -4099,10 +4105,10 @@ struct IOSSwipeToCouchSheet: View {
 
     private func saveCurrentToWatchLater(_ card: (section: LibrarySection, item: StreamItem, reason: String)) {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        if !userStore.isWatchLater(card.item, in: card.section) {
-            userStore.toggleWatchLater(card.item, in: card.section, playbackURLProvider: resolvePlaybackURL)
+        if !userStore.isFavourite(card.item, in: card.section) {
+            userStore.toggleFavourite(card.item, in: card.section, playbackURLProvider: resolvePlaybackURL)
         }
-        savedBannerText = "Saved \"\(TopShelfEntry.cleanDisplayTitle(card.item.name))\" to Watch Later"
+        savedBannerText = "Saved \"\(TopShelfEntry.cleanDisplayTitle(card.item.name))\" to My List"
         withAnimation(.easeOut(duration: 0.18)) {
             dragOffset = CGSize(width: 420, height: 0)
         }

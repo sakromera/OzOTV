@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 import VLCKit
@@ -4012,7 +4013,7 @@ final class OzArtworkCache {
 
     private init() {
         imageCache.countLimit = 450
-        imageCache.totalCostLimit = 96 * 1024 * 1024
+        imageCache.totalCostLimit = 72 * 1024 * 1024
 
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 9
@@ -4040,20 +4041,70 @@ final class OzArtworkCache {
         return ("\(clean.lowercased())|\(year ?? "")", clean, year)
     }
 
-    func cachedImage(urls: [URL], fallbackTitle: String? = nil, allowIMDbRescue: Bool = false) -> UIImage? {
-        for url in urls {
-            if let upgraded = TopShelfEntry.headBoardSafeImageURL(url),
-               let img = imageCache.object(forKey: upgraded.absoluteString as NSString) {
+    private static func tierKey(for urlString: String, maxPixelSize: Int) -> NSString {
+        let tier = maxPixelSize > 720 ? "lg" : "sm"
+        return "\(tier)::\(urlString)" as NSString
+    }
+
+    private nonisolated static func bitmapByteCost(of image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(4096, cg.bytesPerRow * cg.height)
+        }
+        return max(4096, Int(image.size.width * image.size.height * 4))
+    }
+
+    /// Downsamples & force-decodes image bytes off the main thread via ImageIO so Core Animation never stalls on 2K/4K JPEGs.
+    private nonisolated static func decodeDownsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(128, maxPixelSize)
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary),
+               cg.width >= 8, cg.height >= 8 {
+                let img = UIImage(cgImage: cg)
+                return img.preparingForDisplay() ?? img
+            }
+        }
+        guard let fallback = UIImage(data: data), fallback.size.width >= 8, fallback.size.height >= 8 else { return nil }
+        return fallback.preparingForDisplay() ?? fallback
+    }
+
+    func cachedImageForAnyTier(url: URL) -> UIImage? {
+        let candidates = [TopShelfEntry.headBoardSafeImageURL(url), url].compactMap { $0 }
+        for candidate in candidates {
+            if let img = imageCache.object(forKey: Self.tierKey(for: candidate.absoluteString, maxPixelSize: 520)) {
                 return img
             }
-            if let img = imageCache.object(forKey: url.absoluteString as NSString) {
+            if let img = imageCache.object(forKey: Self.tierKey(for: candidate.absoluteString, maxPixelSize: 1280)) {
+                return img
+            }
+        }
+        return nil
+    }
+
+    func cachedImage(
+        urls: [URL],
+        fallbackTitle: String? = nil,
+        allowIMDbRescue: Bool = false,
+        maxPixelSize: Int = 520
+    ) -> UIImage? {
+        for url in urls {
+            if let upgraded = TopShelfEntry.headBoardSafeImageURL(url),
+               let img = imageCache.object(forKey: Self.tierKey(for: upgraded.absoluteString, maxPixelSize: maxPixelSize)) {
+                return img
+            }
+            if let img = imageCache.object(forKey: Self.tierKey(for: url.absoluteString, maxPixelSize: maxPixelSize)) {
                 return img
             }
         }
         if allowIMDbRescue,
            let info = normalizedLookupKey(for: fallbackTitle),
            let rescuedURL = resolvedIMDbPosterByKey[info.key],
-           let img = imageCache.object(forKey: rescuedURL as NSString) {
+           let img = imageCache.object(forKey: Self.tierKey(for: rescuedURL, maxPixelSize: maxPixelSize)) {
             return img
         }
         return nil
@@ -4062,9 +4113,10 @@ final class OzArtworkCache {
     func loadImage(
         urls: [URL],
         fallbackTitle: String? = nil,
-        allowIMDbRescue: Bool = false
+        allowIMDbRescue: Bool = false,
+        maxPixelSize: Int = 520
     ) async -> (image: UIImage?, wasCancelled: Bool) {
-        if let hit = cachedImage(urls: urls, fallbackTitle: fallbackTitle, allowIMDbRescue: allowIMDbRescue) {
+        if let hit = cachedImage(urls: urls, fallbackTitle: fallbackTitle, allowIMDbRescue: allowIMDbRescue, maxPixelSize: maxPixelSize) {
             return (hit, false)
         }
 
@@ -4082,7 +4134,7 @@ final class OzArtworkCache {
 
         for candidate in expanded {
             if Task.isCancelled { return (nil, true) }
-            let result = await downloadSingleImage(from: candidate)
+            let result = await downloadSingleImage(from: candidate, maxPixelSize: maxPixelSize)
             if result.wasCancelled { return (nil, true) }
             if let img = result.image { return (img, false) }
         }
@@ -4095,7 +4147,7 @@ final class OzArtworkCache {
         }
 
         if let cachedURLStr = resolvedIMDbPosterByKey[lookup.key], let cachedURL = URL(string: cachedURLStr) {
-            let result = await downloadSingleImage(from: cachedURL)
+            let result = await downloadSingleImage(from: cachedURL, maxPixelSize: maxPixelSize)
             return result
         }
 
@@ -4103,7 +4155,7 @@ final class OzArtworkCache {
             if Task.isCancelled { return (nil, true) }
             resolvedIMDbPosterByKey[lookup.key] = rescuedURL.absoluteString
             persistPosterMap()
-            return await downloadSingleImage(from: rescuedURL)
+            return await downloadSingleImage(from: rescuedURL, maxPixelSize: maxPixelSize)
         } else {
             if !Task.isCancelled {
                 negativeIMDbTitleKeys.insert(lookup.key)
@@ -4112,16 +4164,20 @@ final class OzArtworkCache {
         }
     }
 
-    private func downloadSingleImage(from url: URL) async -> (image: UIImage?, wasCancelled: Bool) {
+    private func downloadSingleImage(from url: URL, maxPixelSize: Int) async -> (image: UIImage?, wasCancelled: Bool) {
         let key = url.absoluteString
-        if let existing = imageCache.object(forKey: key as NSString) {
+        let cacheKey = Self.tierKey(for: key, maxPixelSize: maxPixelSize)
+        if let existing = imageCache.object(forKey: cacheKey) {
             return (existing, false)
         }
         if url.isFileURL {
             let path = url.path
-            let loaded = await Task.detached(priority: .utility) { UIImage(contentsOfFile: path) }.value
+            let loaded: UIImage? = await Task.detached(priority: .utility) {
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+                return Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize)
+            }.value
             if let loaded {
-                imageCache.setObject(loaded, forKey: key as NSString)
+                imageCache.setObject(loaded, forKey: cacheKey, cost: Self.bitmapByteCost(of: loaded))
                 return (loaded, false)
             }
             return (nil, false)
@@ -4149,11 +4205,10 @@ final class OzArtworkCache {
                 return (nil, false)
             }
             let decoded: UIImage? = await Task.detached(priority: .utility) {
-                guard let img = UIImage(data: data), img.size.width >= 8, img.size.height >= 8 else { return nil }
-                return img
+                Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize)
             }.value
             if let decoded {
-                imageCache.setObject(decoded, forKey: key as NSString, cost: data.count)
+                imageCache.setObject(decoded, forKey: cacheKey, cost: Self.bitmapByteCost(of: decoded))
                 return (decoded, false)
             }
             failedURLs.insert(key)
@@ -4203,6 +4258,7 @@ struct OzResilientImage<Placeholder: View>: View {
     var contentMode: ContentMode = .fill
     var fallbackTitle: String? = nil
     var allowIMDbRescue: Bool = false
+    var maxPixelSize: Int = 520
     @ViewBuilder let placeholder: () -> Placeholder
 
     @State private var loadedImage: UIImage?
@@ -4212,6 +4268,7 @@ struct OzResilientImage<Placeholder: View>: View {
         contentMode: ContentMode = .fill,
         fallbackTitle: String? = nil,
         allowIMDbRescue: Bool = false,
+        maxPixelSize: Int = 520,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
         var seen = Set<String>()
@@ -4228,18 +4285,20 @@ struct OzResilientImage<Placeholder: View>: View {
         self.contentMode = contentMode
         self.fallbackTitle = fallbackTitle
         self.allowIMDbRescue = allowIMDbRescue
+        self.maxPixelSize = maxPixelSize
         self.placeholder = placeholder
     }
 
     private var taskKey: String {
-        "\(urls.map(\.absoluteString).joined(separator: "|"))::\(allowIMDbRescue ? (fallbackTitle ?? "") : "")"
+        "\(urls.map(\.absoluteString).joined(separator: "|"))::\(allowIMDbRescue ? (fallbackTitle ?? "") : "")::\(maxPixelSize > 720 ? "lg" : "sm")"
     }
 
     var body: some View {
         let displayImage = loadedImage ?? OzArtworkCache.shared.cachedImage(
             urls: urls,
             fallbackTitle: fallbackTitle,
-            allowIMDbRescue: allowIMDbRescue
+            allowIMDbRescue: allowIMDbRescue,
+            maxPixelSize: maxPixelSize
         )
         ZStack {
             if let displayImage {
@@ -4251,7 +4310,12 @@ struct OzResilientImage<Placeholder: View>: View {
             }
         }
         .task(id: taskKey) {
-            if let hit = OzArtworkCache.shared.cachedImage(urls: urls, fallbackTitle: fallbackTitle, allowIMDbRescue: allowIMDbRescue) {
+            if let hit = OzArtworkCache.shared.cachedImage(
+                urls: urls,
+                fallbackTitle: fallbackTitle,
+                allowIMDbRescue: allowIMDbRescue,
+                maxPixelSize: maxPixelSize
+            ) {
                 loadedImage = hit
                 return
             }
@@ -4259,7 +4323,8 @@ struct OzResilientImage<Placeholder: View>: View {
             let result = await OzArtworkCache.shared.loadImage(
                 urls: urls,
                 fallbackTitle: fallbackTitle,
-                allowIMDbRescue: allowIMDbRescue
+                allowIMDbRescue: allowIMDbRescue,
+                maxPixelSize: maxPixelSize
             )
             if !result.wasCancelled {
                 loadedImage = result.image

@@ -58,6 +58,58 @@ private struct IOSCategoryRoute: Hashable {
     let category: ProviderCategory
 }
 
+/// Debounced off-main-thread search host so typing on iPhone never blocks `@MainActor` across 50k+ catalog items.
+private struct IOSAsyncSearchResultsContainer<Content: View>: View {
+    let query: String
+    let scope: LibrarySearchScope
+    let store: IPTVStore
+    let hiddenCategoryKeys: Set<String>
+    @ViewBuilder let content: ([LibrarySearchResult]) -> Content
+
+    @State private var results: [LibrarySearchResult] = []
+    @State private var isSearching = false
+
+    private var taskKey: String {
+        let scopeKey: String = switch scope {
+        case .library: "all"
+        case .section(let sec): sec.id
+        }
+        return "\(scopeKey)|\(query)|\(store.lastLibrarySyncDate?.timeIntervalSince1970 ?? 0)"
+    }
+
+    var body: some View {
+        Group {
+            if isSearching && results.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                content(results)
+            }
+        }
+        .task(id: taskKey) {
+            isSearching = true
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let itemsSnapshot = store.items
+            let hidden = hiddenCategoryKeys
+            let mediaSnapshot = store.mediaInfoCache
+            let currentScope = scope
+            let q = query
+            let computed = await Task.detached(priority: .userInitiated) {
+                currentScope.results(
+                    matching: q,
+                    items: itemsSnapshot,
+                    hiddenCategoryKeys: hidden,
+                    mediaInfoCache: mediaSnapshot
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            results = computed
+            isSearching = false
+        }
+    }
+}
+
 struct IOSMovieRoute: Hashable {
     let movie: StreamItem
     let queue: [StreamItem]
@@ -871,13 +923,19 @@ private struct IOSRootView: View {
 
     private var homeView: some View {
         let query = homeSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let searchResults = query.isEmpty ? [] : LibrarySearchScope.library.results(matching: query, items: store.items)
 
         return Group {
             if !credentials.isComplete && !store.isDemoMode {
                 emptyProviderPrompt
             } else if !query.isEmpty {
-                searchResultsList(searchResults, query: query, includeLivePrograms: true)
+                IOSAsyncSearchResultsContainer(
+                    query: query,
+                    scope: .library,
+                    store: store,
+                    hiddenCategoryKeys: userStore.hiddenCategoryKeys
+                ) { hits in
+                    searchResultsList(hits, query: query, includeLivePrograms: true)
+                }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
@@ -1387,7 +1445,7 @@ private struct IOSRootView: View {
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
+                LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(newAlerts) { alert in
                         if let seriesItem = store.item(withID: alert.seriesID, in: .series)
                             ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
@@ -1494,7 +1552,7 @@ private struct IOSRootView: View {
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
+                LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(channels) { channel in
                         let fav = userStore.isFavourite(channel, in: .live)
                         Button {
@@ -1565,7 +1623,7 @@ private struct IOSRootView: View {
             .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
+                LazyHStack(alignment: .top, spacing: 12) {
                     let slice = Array(entries.prefix(20))
                     ForEach(slice) { entry in
                         let sectionQueue = slice.filter { $0.section == entry.section }.map(\.item)
@@ -1614,7 +1672,7 @@ private struct IOSRootView: View {
             .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
+                LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(downloadManager.activeJobs) { job in
                         Button {
                             showingDownloadsSheet = true
@@ -2083,8 +2141,14 @@ private struct IOSRootView: View {
             if !credentials.isComplete && !store.isDemoMode {
                 emptyProviderPrompt
             } else if !query.isEmpty {
-                let hits = LibrarySearchScope.section(section).results(matching: query, items: store.items)
-                searchResultsList(hits, query: query, includeLivePrograms: section == .live)
+                IOSAsyncSearchResultsContainer(
+                    query: query,
+                    scope: .section(section),
+                    store: store,
+                    hiddenCategoryKeys: userStore.hiddenCategoryKeys
+                ) { hits in
+                    searchResultsList(hits, query: query, includeLivePrograms: section == .live)
+                }
             } else if visibleCategories.isEmpty && store.isLoading {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 12)], spacing: 12) {

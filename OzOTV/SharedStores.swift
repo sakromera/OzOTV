@@ -917,24 +917,30 @@ final class IPTVStore {
             uniqueKeysWithValues: (categories[.live] ?? []).map { ($0.id, $0.name) }
         )
         Task { [weak self] in
-            let (enriched, previews) = await Task.detached(priority: .utility) {
+            let result: (enriched: [StreamItem], previews: [String: CategoryPreviewSummary], didChange: Bool) = await Task.detached(priority: .utility) {
+                var didChange = false
                 let enriched: [StreamItem] = liveItems.map { item in
                     var updated = item
-                    if let matched = ChannelLogoCatalog.lookup(name: item.name, in: index) {
+                    if let matched = ChannelLogoCatalog.lookup(name: item.name, in: index),
+                       updated.artwork != matched {
                         updated.artwork = matched
+                        didChange = true
                     }
                     return updated
                 }
+                guard didChange else { return (enriched, [:], false) }
                 let previews = CategoryPreviewBuilder.build(
                     from: enriched,
                     categoryNames: categoryNameMap,
                     logoIndex: index
                 )
-                return (enriched, previews)
+                return (enriched, previews, true)
             }.value
-            guard let self else { return }
-            self.items[.live] = enriched
-            self.categoryPreviews[.live] = previews
+            guard let self, result.didChange else { return }
+            self.itemsByIDCache.removeValue(forKey: .live)
+            self.itemsByCategoryCache.removeValue(forKey: .live)
+            self.items[.live] = result.enriched
+            self.categoryPreviews[.live] = result.previews
         }
     }
 

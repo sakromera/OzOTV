@@ -11,6 +11,7 @@ struct IOSArtworkImage: View {
     var contentMode: ContentMode = .fill
     var allowIMDbRescue: Bool? = nil
     var showsTitleInFallback: Bool = false
+    var maxPixelSize: Int = 520
 
     @State private var loadedImage: UIImage?
     @State private var didFinishLoading = false
@@ -22,7 +23,8 @@ struct IOSArtworkImage: View {
         aspectRatio: CGFloat? = 2 / 3,
         contentMode: ContentMode = .fill,
         allowIMDbRescue: Bool? = nil,
-        showsTitleInFallback: Bool = false
+        showsTitleInFallback: Bool = false,
+        maxPixelSize: Int = 520
     ) {
         var seen = Set<String>()
         var valid: [URL] = []
@@ -40,6 +42,7 @@ struct IOSArtworkImage: View {
         self.contentMode = contentMode
         self.allowIMDbRescue = allowIMDbRescue
         self.showsTitleInFallback = showsTitleInFallback
+        self.maxPixelSize = maxPixelSize
     }
 
     private var effectiveAllowRescue: Bool {
@@ -49,7 +52,7 @@ struct IOSArtworkImage: View {
     }
 
     private var taskKey: String {
-        "\(urls.map(\.absoluteString).joined(separator: "|"))::\(effectiveAllowRescue ? title : "")"
+        "\(urls.map(\.absoluteString).joined(separator: "|"))::\(effectiveAllowRescue ? title : "")::\(maxPixelSize > 720 ? "lg" : "sm")"
     }
 
     @ViewBuilder
@@ -70,7 +73,8 @@ struct IOSArtworkImage: View {
         let displayImage = loadedImage ?? OzArtworkCache.shared.cachedImage(
             urls: urls,
             fallbackTitle: title,
-            allowIMDbRescue: effectiveAllowRescue
+            allowIMDbRescue: effectiveAllowRescue,
+            maxPixelSize: maxPixelSize
         )
         // Keep the image in an overlay so .fill images wider/taller than aspectRatio cannot expand parent stacks.
         backdropBase
@@ -91,7 +95,8 @@ struct IOSArtworkImage: View {
                 if let hit = OzArtworkCache.shared.cachedImage(
                     urls: urls,
                     fallbackTitle: title,
-                    allowIMDbRescue: effectiveAllowRescue
+                    allowIMDbRescue: effectiveAllowRescue,
+                    maxPixelSize: maxPixelSize
                 ) {
                     loadedImage = hit
                     didFinishLoading = true
@@ -101,7 +106,8 @@ struct IOSArtworkImage: View {
                 let result = await OzArtworkCache.shared.loadImage(
                     urls: urls,
                     fallbackTitle: title,
-                    allowIMDbRescue: effectiveAllowRescue
+                    allowIMDbRescue: effectiveAllowRescue,
+                    maxPixelSize: maxPixelSize
                 )
                 if !result.wasCancelled {
                     loadedImage = result.image
