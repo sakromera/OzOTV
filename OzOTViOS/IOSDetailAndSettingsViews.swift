@@ -319,22 +319,11 @@ struct IOSMovieDetailView: View {
                                 store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
                             })
                         } label: {
-                            Label(isFavourite ? t("Favourited") : t("Favourite"), systemImage: isFavourite ? "heart.fill" : "heart")
+                            Label(isFavourite ? t("In My List") : t("Add to My List"), systemImage: isFavourite ? "bookmark.fill" : "bookmark")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
-                        .tint(isFavourite ? .pink : .secondary)
-
-                        Button {
-                            userStore.toggleWatchLater(movie, in: .movies, playbackURLProvider: { item, sec in
-                                store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                            })
-                        } label: {
-                            Label(isWatchLater ? t("In Watch Later") : t("Watch Later"), systemImage: isWatchLater ? "bookmark.fill" : "bookmark")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(isWatchLater ? theme.accent : .secondary)
+                        .tint(isFavourite ? theme.accent : .secondary)
                     }
 
                     let downloadedMovie = downloadManager.downloadedItem(section: .movies, itemID: movie.id)
@@ -658,25 +647,13 @@ struct IOSSeriesDetailView: View {
                             store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
                         })
                     } label: {
-                        Image(systemName: isFavourite ? "heart.fill" : "heart")
+                        Image(systemName: isFavourite ? "bookmark.fill" : "bookmark")
                             .padding(.vertical, 10)
                             .padding(.horizontal, 6)
                     }
                     .buttonStyle(.bordered)
-                    .tint(isFavourite ? .pink : .secondary)
-
-                    Button {
-                        userStore.toggleWatchLater(series, in: .series, playbackURLProvider: { item, sec in
-                            store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                        })
-                    } label: {
-                        Image(systemName: isWatchLater ? "bookmark.fill" : "bookmark")
-                            .padding(.vertical, 10)
-                            .padding(.horizontal, 6)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(isWatchLater ? theme.accent : .secondary)
-                    .accessibilityLabel(t(isWatchLater ? "Remove from Watch Later" : "Watch Later"))
+                    .tint(isFavourite ? theme.accent : .secondary)
+                    .accessibilityLabel(t(isFavourite ? "Remove from My List" : "Add to My List"))
                 }
                 .padding(.horizontal)
 

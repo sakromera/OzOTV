@@ -983,53 +983,6 @@ private struct IOSRootView: View {
                             }
                         }
 
-                        if !userStore.newEpisodeAlerts.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Label(t("New Episodes"), systemImage: "sparkles.tv.fill")
-                                    .font(.title3.bold())
-                                    .foregroundStyle(.green)
-                                    .padding(.horizontal)
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 10) {
-                                        ForEach(userStore.newEpisodeAlerts) { alert in
-                                            if let seriesItem = (store.items[.series] ?? []).first(where: { $0.id == alert.seriesID })
-                                                ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
-                                                NavigationLink(value: IOSSeriesRoute(series: seriesItem)) {
-                                                    HStack(spacing: 10) {
-                                                        let artURLs = store.bestArtworkURLs(for: seriesItem, in: .series)
-                                                        IOSArtworkImage(
-                                                            url: artURLs.first,
-                                                            fallbackURLs: Array(artURLs.dropFirst()),
-                                                            title: alert.seriesName,
-                                                            aspectRatio: 2 / 3
-                                                        )
-                                                            .frame(width: 44)
-                                                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                                                        VStack(alignment: .leading, spacing: 3) {
-                                                            Text("+\(alert.newCount) \(t("NEW"))")
-                                                                .font(.caption2.weight(.heavy))
-                                                                .foregroundStyle(.green)
-                                                            Text(alert.seriesName)
-                                                                .font(.caption.weight(.bold))
-                                                                .foregroundStyle(.white)
-                                                                .lineLimit(1)
-                                                            Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
-                                                                .font(.caption2)
-                                                                .foregroundStyle(.secondary)
-                                                        }
-                                                    }
-                                                    .padding(10)
-                                                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                                                }
-                                                .buttonStyle(.plain)
-                                            }
-                                        }
-                                    }
-                                    .padding(.horizontal)
-                                }
-                            }
-                        }
-
                         if store.hasError {
                             HStack(spacing: 8) {
                                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -1043,20 +996,31 @@ private struct IOSRootView: View {
                             .padding(.horizontal)
                         }
 
-                        if appSettings.showContinueWatchingOnHome, !userStore.continueWatching.isEmpty {
-                            continueWatchingShelf
+                        let newAlerts = userStore.newEpisodeAlerts
+                        let newAlertSeriesIDs = Set(newAlerts.map(\.seriesID))
+                        let rawContinue = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
+                        let dedupedContinue = rawContinue.filter { entry in
+                            !(entry.section == .series && newAlertSeriesIDs.contains(entry.item.id))
+                        }
+                        let upNextIDs = Set(newAlerts.map { "\(LibrarySection.series.id)-\($0.seriesID)" })
+                            .union(rawContinue.map(\.id))
+                        let liveNow = userStore.liveNowChannels(in: store, limit: 14)
+                        let myListEntries = userStore.myListVOD(excluding: upNextIDs)
+
+                        if !newAlerts.isEmpty || !dedupedContinue.isEmpty {
+                            upNextShelf(newAlerts: newAlerts, continueEntries: dedupedContinue)
                         }
 
-                        if !userStore.watchLater.isEmpty {
-                            watchLaterShelf
+                        if !liveNow.isEmpty {
+                            liveNowShelf(channels: liveNow)
+                        }
+
+                        if !myListEntries.isEmpty {
+                            myListShelf(entries: myListEntries)
                         }
 
                         if downloadManager.hasAnyItems {
                             downloadsShelf
-                        }
-
-                        if !userStore.favourites.isEmpty {
-                            favouritesShelf
                         }
 
                         if appSettings.showSmartRecommendations {
@@ -1144,16 +1108,16 @@ private struct IOSRootView: View {
                                     )
                                 }
                             }
-                        } else if userStore.newEpisodeAlerts.isEmpty
-                                    && userStore.continueWatching.isEmpty
-                                    && userStore.favourites.isEmpty
-                                    && userStore.watchLater.isEmpty
+                        } else if newAlerts.isEmpty
+                                    && dedupedContinue.isEmpty
+                                    && liveNow.isEmpty
+                                    && myListEntries.isEmpty
                                     && !downloadManager.hasAnyItems {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text(t("Your Home is Ready"))
                                     .font(.title3.bold())
                                     .foregroundStyle(.white)
-                                Text(t("Watch Live TV, Movies, or Series — your watch history, favourites, Watch Later, and downloads will appear right here."))
+                                Text(t("Watch Live TV, Movies, or Series — your Up Next, Live Now, My List, and downloads will appear right here."))
                                     .font(.subheadline)
                                     .foregroundStyle(.white.opacity(0.72))
                             }
@@ -1416,15 +1380,54 @@ private struct IOSRootView: View {
         }
     }
 
-    private var continueWatchingShelf: some View {
+    private func upNextShelf(newAlerts: [NewEpisodeAlert], continueEntries: [WatchHistoryEntry]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(t("Continue Watching"))
+            Text(t("Up Next"))
                 .font(.title3.bold())
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
-                    ForEach(userStore.continueWatching.prefix(12)) { entry in
+                    ForEach(newAlerts) { alert in
+                        if let seriesItem = store.item(withID: alert.seriesID, in: .series)
+                            ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
+                            NavigationLink(value: IOSSeriesRoute(series: seriesItem)) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ZStack(alignment: .topLeading) {
+                                        let artURLs = store.bestArtworkURLs(for: seriesItem, in: .series, preferBackdrop: true)
+                                        IOSArtworkImage(
+                                            url: artURLs.first,
+                                            fallbackURLs: Array(artURLs.dropFirst()),
+                                            title: alert.seriesName,
+                                            aspectRatio: 16 / 9
+                                        )
+                                        .frame(width: 210)
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                        Text("+\(alert.newCount) \(t("NEW"))")
+                                            .font(.caption2.weight(.heavy))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.green, in: Capsule())
+                                            .padding(8)
+                                    }
+                                    Text(TopShelfEntry.cleanDisplayTitle(alert.seriesName))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.green)
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 210, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    ForEach(continueEntries.prefix(12)) { entry in
                         Button {
                             playHistoryEntry(entry, startFromBeginning: false)
                         } label: {
@@ -1484,10 +1487,75 @@ private struct IOSRootView: View {
         }
     }
 
-    private var favouritesShelf: some View {
+    private func liveNowShelf(channels: [StreamItem]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(t("Live Now"), systemImage: "dot.radiowaves.left.and.right")
+                .font(.title3.bold())
+                .padding(.horizontal)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(channels) { channel in
+                        let fav = userStore.isFavourite(channel, in: .live)
+                        Button {
+                            launchPlayback(section: .live, item: channel, queue: channels, startOverride: nil)
+                        } label: {
+                            HStack(spacing: 10) {
+                                IOSArtworkImage(
+                                    url: channel.artwork,
+                                    title: channel.name,
+                                    aspectRatio: 16 / 10,
+                                    contentMode: .fit
+                                )
+                                .frame(width: 54, height: 38)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(channel.name)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    if let nowProg = store.xmltvPrograms(for: channel).flatMap({ EPGNowNext.resolve(from: $0, at: .now).current }) {
+                                        Text(nowProg.title)
+                                            .font(.caption2)
+                                            .foregroundStyle(activeTheme.accent)
+                                            .lineLimit(1)
+                                    } else {
+                                        Text(t("Live TV"))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                if fav {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(activeTheme.accent)
+                                }
+                            }
+                            .padding(10)
+                            .frame(width: 210, alignment: .leading)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                userStore.toggleFavourite(channel, in: .live, playbackURLProvider: resolvePlaybackURL)
+                            } label: {
+                                Label(fav ? t("Remove from My List") : t("Add to My List"), systemImage: fav ? "bookmark.slash" : "bookmark")
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private func myListShelf(entries: [FavouriteEntry]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(t("Favourites"))
+                Label(t("My List"), systemImage: "bookmark.fill")
                     .font(.title3.bold())
                 Spacer()
                 Button(t("See All")) { showingFavouritesSheet = true }
@@ -1498,48 +1566,16 @@ private struct IOSRootView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
-                    let topFavs = Array(userStore.favourites.prefix(15))
-                    ForEach(topFavs) { fav in
-                        let sectionQueue = topFavs.filter { $0.section == fav.section }.map(\.item)
-                        posterNavItem(fav.item, section: fav.section, queue: sectionQueue)
+                    let slice = Array(entries.prefix(20))
+                    ForEach(slice) { entry in
+                        let sectionQueue = slice.filter { $0.section == entry.section }.map(\.item)
+                        posterNavItem(entry.item, section: entry.section, queue: sectionQueue)
                             .frame(width: 112)
-                    }
-                }
-                .padding(.horizontal)
-            }
-        }
-    }
-
-    private var watchLaterShelf: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label(t("Watch Later"), systemImage: "bookmark.fill")
-                    .font(.title3.bold())
-                Spacer()
-                Text("\(userStore.watchLater.count)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
-                    ForEach(userStore.watchLater) { entry in
-                        let queue = userStore.watchLater.filter { $0.section == entry.section }.map(\.item)
-                        let isFav = userStore.isFavourite(entry.item, in: entry.section)
-                        posterNavItem(entry.item, section: entry.section, queue: queue)
-                            .frame(width: 116)
                             .contextMenu {
                                 Button(role: .destructive) {
-                                    userStore.toggleWatchLater(entry.item, in: entry.section, playbackURLProvider: resolvePlaybackURL)
-                                    userStore.refreshRecommendations(store: store, settings: appSettings)
-                                } label: {
-                                    Label(t("Remove from Watch Later"), systemImage: "bookmark.slash")
-                                }
-                                Button {
                                     userStore.toggleFavourite(entry.item, in: entry.section, playbackURLProvider: resolvePlaybackURL)
                                 } label: {
-                                    Label(isFav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: isFav ? "heart.slash" : "heart")
+                                    Label(t("Remove from My List"), systemImage: "bookmark.slash")
                                 }
                                 if entry.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: entry.item.id) {
                                     Button {
@@ -1681,14 +1717,7 @@ private struct IOSRootView: View {
                                     store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
                                 })
                             } label: {
-                                Label(isFav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: isFav ? "heart.slash" : "heart")
-                            }
-                            let isWL = userStore.isWatchLater(rec.item, in: rec.section)
-                            Button {
-                                userStore.toggleWatchLater(rec.item, in: rec.section, playbackURLProvider: resolvePlaybackURL)
-                                userStore.refreshRecommendations(store: store, settings: appSettings)
-                            } label: {
-                                Label(isWL ? t("Remove from Watch Later") : t("Watch Later"), systemImage: isWL ? "bookmark.slash" : "bookmark")
+                                Label(isFav ? t("Remove from My List") : t("Add to My List"), systemImage: isFav ? "bookmark.slash" : "bookmark")
                             }
                             if rec.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: rec.item.id) {
                                 Button {
@@ -2480,7 +2509,7 @@ private struct IOSRootView: View {
                     }
                 }
             }
-            .navigationTitle(t("Favourites"))
+            .navigationTitle(t("My List"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -3026,17 +3055,7 @@ private struct IOSCategoryItemsView: View {
                                                 store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
                                             })
                                         } label: {
-                                            Label(isFav ? t("Unfavourite") : t("Favourite"), systemImage: isFav ? "heart.slash" : "heart")
-                                        }
-                                        if section == .movies || section == .series {
-                                            let isWL = userStore.isWatchLater(item, in: section)
-                                            Button {
-                                                userStore.toggleWatchLater(item, in: section, playbackURLProvider: { target, sec in
-                                                    store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                                                })
-                                            } label: {
-                                                Label(isWL ? t("Remove from Watch Later") : t("Watch Later"), systemImage: isWL ? "bookmark.slash" : "bookmark")
-                                            }
+                                            Label(isFav ? t("Remove from My List") : t("Add to My List"), systemImage: isFav ? "bookmark.slash" : "bookmark")
                                         }
                                         Button {
                                             userStore.markAlreadyWatched(item, in: section, store: store, playbackURLProvider: { target, sec in

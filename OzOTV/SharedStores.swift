@@ -2246,6 +2246,33 @@ final class UserLibraryStore {
         return WatchHistory.continueWatching(from: watchHistory).filter { !watched.contains($0.id) }
     }
 
+    /// Unified Live Now list (Recently Played Live first, then Favourite Live, strictly deduplicated).
+    func liveNowChannels(in store: IPTVStore, limit: Int = 14) -> [StreamItem] {
+        var ordered: [StreamItem] = []
+        var seen: Set<String> = []
+        if let cur = lastChannelRecall.currentChannelID,
+           let ch = store.item(withID: cur, in: .live),
+           seen.insert(cur).inserted {
+            ordered.append(ch)
+        }
+        for id in lastChannelRecall.recentChannelIDs where ordered.count < limit {
+            if let ch = store.item(withID: id, in: .live), seen.insert(id).inserted {
+                ordered.append(ch)
+            }
+        }
+        for fav in favourites where fav.section == .live && ordered.count < limit {
+            if seen.insert(fav.item.id).inserted {
+                ordered.append(fav.item)
+            }
+        }
+        return ordered
+    }
+
+    /// Unified My List for Movies & Series (excluding live channels and any IDs already shown in Up Next).
+    func myListVOD(excluding excludedIDs: Set<String> = []) -> [FavouriteEntry] {
+        favourites.filter { $0.section != .live && !excludedIDs.contains($0.id) }
+    }
+
     private func scopedKey(_ base: String) -> String {
         activeProfile.storagePrefix + base
     }
@@ -2277,7 +2304,30 @@ final class UserLibraryStore {
         knownSeriesEpisodeCounts = NewEpisodeRadarStore.loadKnownCounts(profilePrefix: p, defaults: defaults)
         newEpisodeAlerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
         syncFromICloud()
+        migrateWatchLaterIntoFavourites(syncCloud: false)
         syncCompletedHistoryIntoWatchedIDs()
+    }
+
+    /// One-time / sync-safe migration that merges legacy `watchLater` entries into unified `favourites` ("My List")
+    /// with zero data loss so titles never live in two overlapping bookmark lists.
+    private func migrateWatchLaterIntoFavourites(syncCloud: Bool) {
+        guard !watchLater.isEmpty else { return }
+        var merged = favourites
+        var existingIDs = Set(merged.map(\.id))
+        var added = false
+        for saved in watchLater where existingIDs.insert(saved.id).inserted {
+            merged.append(FavouriteEntry(section: saved.section, item: saved.item, addedAt: saved.addedAt))
+            added = true
+        }
+        if added {
+            merged.sort { $0.addedAt > $1.addedAt }
+            favourites = merged
+            favouritesUpdatedAt = .now
+            saveFavourites(syncCloud: syncCloud)
+        }
+        watchLater = []
+        watchLaterUpdatedAt = .now
+        saveWatchLater(syncCloud: syncCloud)
     }
 
     /// Ensures any Movie already completed in `watchHistory` is also recorded in `tasteProfile.watchedItemIDs`
@@ -2408,6 +2458,7 @@ final class UserLibraryStore {
         knownSeriesEpisodeCounts = NewEpisodeRadarStore.loadKnownCounts(profilePrefix: p, defaults: defaults)
         newEpisodeAlerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
         syncFromICloud()
+        migrateWatchLaterIntoFavourites(syncCloud: false)
         syncCompletedHistoryIntoWatchedIDs()
     }
 
@@ -2606,7 +2657,7 @@ final class UserLibraryStore {
     #endif
 
     func isWatchLater(_ item: StreamItem, in section: LibrarySection) -> Bool {
-        WatchLaterList.contains(watchLater, section: section, itemID: item.id)
+        isFavourite(item, in: section)
     }
 
     func toggleWatchLater(
@@ -2615,10 +2666,7 @@ final class UserLibraryStore {
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
         guard section == .movies || section == .series else { return }
-        watchLater = WatchLaterList.toggling(in: watchLater, section: section, item: item)
-        watchLaterUpdatedAt = .now
-        saveWatchLater(syncCloud: true)
-        syncTopShelf(playbackURLProvider: playbackURLProvider)
+        toggleFavourite(item, in: section, playbackURLProvider: playbackURLProvider)
     }
 
     enum TasteReaction: String, Sendable {
@@ -2811,6 +2859,14 @@ final class UserLibraryStore {
         updateTasteProfile(updated)
         pruneRecommendationsImmediately(for: item, in: section)
         (store ?? cachedStore)?.pruneHiddenItem(item, in: section)
+        if watchHistory.contains(where: { $0.id == entryID && !$0.hiddenFromContinueWatching }) {
+            watchHistory = WatchHistory.hidingFromContinueWatching(in: watchHistory, id: entryID)
+            saveHistory(syncCloud: true)
+        }
+        if lastPlayed?.id == entryID {
+            lastPlayed = nil
+            UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
+        }
     }
 
     func markAlreadyWatched(
@@ -2984,8 +3040,16 @@ final class UserLibraryStore {
         playbackURL: URL?,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
+        let entryID = "\(section.id)-\(item.id)"
         if section == .movies || section == .series {
-            RecommendationFatigueStore.clear(entryID: "\(section.id)-\(item.id)", profilePrefix: activeProfile.storagePrefix)
+            RecommendationFatigueStore.clear(entryID: entryID, profilePrefix: activeProfile.storagePrefix)
+            // If user intentionally watches or rewatches a previously watched/dismissed title, restore it to active Up Next tracking
+            if tasteProfile.watchedItemIDs.contains(entryID) || tasteProfile.dismissedItemIDs.contains(entryID) {
+                var updatedTaste = tasteProfile
+                updatedTaste.watchedItemIDs.removeAll { $0 == entryID }
+                updatedTaste.dismissedItemIDs.removeAll { $0 == entryID }
+                updateTasteProfile(updatedTaste)
+            }
             watchHistory = WatchHistory.recordingStart(
                 in: watchHistory,
                 section: section,
@@ -2996,7 +3060,6 @@ final class UserLibraryStore {
             saveHistory()
         }
 
-        let entryID = "\(section.id)-\(item.id)"
         let existingSnapshot = lastPlayed?.id == entryID ? lastPlayed?.snapshotJPEG : nil
         let savedEntry = historyEntry(for: item.id, in: section)
         let playPayload = TopShelfPlayPayload(
@@ -3121,30 +3184,35 @@ final class UserLibraryStore {
             }
         }
 
-        if var currentLastPlayed = lastPlayed, currentLastPlayed.id == "\(section.id)-\(item.id)",
+        if var currentLastPlayed = lastPlayed, currentLastPlayed.id == entryID,
            let updatedEntry = historyEntry(for: item.id, in: section) {
-            let playPayload = TopShelfPlayPayload(
-                action: .play,
-                section: section,
-                item: updatedEntry.item,
-                episode: updatedEntry.episode,
-                seasonNumber: updatedEntry.seasonNumber,
-                resumeSeconds: updatedEntry.resumeSeconds
-            )
-            if let playURL = playPayload.makeURL() {
-                currentLastPlayed.playURL = playURL
-                currentLastPlayed.contextTitle = "CONTINUE WATCHING · \(updatedEntry.subtitle.uppercased())"
-                currentLastPlayed.statusText = updatedEntry.subtitle
-                if updatedEntry.durationSeconds > 60 {
-                    currentLastPlayed.durationSeconds = updatedEntry.durationSeconds
+            if updatedEntry.isCompleted && (section == .movies || nextEpisode == nil) {
+                lastPlayed = nil
+                UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
+            } else {
+                let playPayload = TopShelfPlayPayload(
+                    action: .play,
+                    section: section,
+                    item: updatedEntry.item,
+                    episode: updatedEntry.episode,
+                    seasonNumber: updatedEntry.seasonNumber,
+                    resumeSeconds: updatedEntry.resumeSeconds
+                )
+                if let playURL = playPayload.makeURL() {
+                    currentLastPlayed.playURL = playURL
+                    currentLastPlayed.contextTitle = "CONTINUE WATCHING · \(updatedEntry.subtitle.uppercased())"
+                    currentLastPlayed.statusText = updatedEntry.subtitle
+                    if updatedEntry.durationSeconds > 60 {
+                        currentLastPlayed.durationSeconds = updatedEntry.durationSeconds
+                    }
+                    if currentLastPlayed.summary == nil || currentLastPlayed.summary == updatedEntry.section.rawValue {
+                        currentLastPlayed.summary = updatedEntry.subtitle
+                    }
+                    let updatedStreamURL = playbackURLProvider(updatedEntry.playableItem, section) ?? playbackURL
+                    currentLastPlayed.previewVideoURL = TopShelfEntry.previewVideoURL(for: updatedStreamURL, section: section)
+                    lastPlayed = currentLastPlayed
+                    saveLastPlayed()
                 }
-                if currentLastPlayed.summary == nil || currentLastPlayed.summary == updatedEntry.section.rawValue {
-                    currentLastPlayed.summary = updatedEntry.subtitle
-                }
-                let updatedStreamURL = playbackURLProvider(updatedEntry.playableItem, section) ?? playbackURL
-                currentLastPlayed.previewVideoURL = TopShelfEntry.previewVideoURL(for: updatedStreamURL, section: section)
-                lastPlayed = currentLastPlayed
-                saveLastPlayed()
             }
         }
 
@@ -3168,6 +3236,11 @@ final class UserLibraryStore {
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
         watchHistory = WatchHistory.removing(in: watchHistory, id: entry.id)
+        if tasteProfile.watchedItemIDs.contains(entry.id) {
+            var updatedTaste = tasteProfile
+            updatedTaste.watchedItemIDs.removeAll { $0 == entry.id }
+            updateTasteProfile(updatedTaste)
+        }
         if lastPlayed?.id == entry.id {
             lastPlayed = nil
             UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
@@ -3274,6 +3347,7 @@ final class UserLibraryStore {
             pinnedCategoriesUpdatedAt = .now
             savePinnedCategories(syncCloud: false)
         }
+        migrateWatchLaterIntoFavourites(syncCloud: false)
     }
 
     // MARK: Multi-Device Canonical Sync Bundle Export & Apply
@@ -3433,6 +3507,7 @@ final class UserLibraryStore {
             }
         }
 
+        migrateWatchLaterIntoFavourites(syncCloud: false)
         return true
     }
 

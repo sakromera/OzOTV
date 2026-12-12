@@ -2020,7 +2020,6 @@ struct TVMediaStorefrontView: View {
     @ViewBuilder
     private func storefrontPosterButton(item: StreamItem, queue: [StreamItem], focusKey: String) -> some View {
         let fav = userStore.isFavourite(item, in: section)
-        let saved = userStore.isWatchLater(item, in: section)
         let ratingText = TopShelfEntry.formatRating(item.rating)
         let quality = TopShelfEntry.inferQualityTags(from: item.name).first
         let prog = userStore.historyEntry(for: item.id, in: section)?.progress
@@ -2108,12 +2107,7 @@ struct TVMediaStorefrontView: View {
             Button {
                 onToggleFavourite(item, section)
             } label: {
-                Label(fav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: fav ? "heart.slash" : "heart")
-            }
-            Button {
-                onToggleWatchLater(item, section)
-            } label: {
-                Label(saved ? t("Remove from Watch Later") : t("Watch Later"), systemImage: saved ? "bookmark.slash" : "bookmark")
+                Label(fav ? t("Remove from My List") : t("Add to My List"), systemImage: fav ? "bookmark.slash" : "bookmark")
             }
             if let onMarkAlreadyWatched {
                 Button {

@@ -1329,9 +1329,10 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
     var watchedAt: Date
     var episodePositions: [String: Double] = [:]
     var manuallyMarkedWatched: Bool = false
+    var isQueuedNextEpisode: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions, manuallyMarkedWatched
+        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions, manuallyMarkedWatched, isQueuedNextEpisode
     }
 
     init(
@@ -1344,7 +1345,8 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         hiddenFromContinueWatching: Bool = false,
         watchedAt: Date,
         episodePositions: [String: Double] = [:],
-        manuallyMarkedWatched: Bool = false
+        manuallyMarkedWatched: Bool = false,
+        isQueuedNextEpisode: Bool = false
     ) {
         self.section = section
         self.item = item
@@ -1356,6 +1358,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         self.watchedAt = watchedAt
         self.episodePositions = episodePositions
         self.manuallyMarkedWatched = manuallyMarkedWatched
+        self.isQueuedNextEpisode = isQueuedNextEpisode
     }
 
     init(from decoder: Decoder) throws {
@@ -1370,6 +1373,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         watchedAt = try c.decode(Date.self, forKey: .watchedAt)
         episodePositions = try c.decodeIfPresent([String: Double].self, forKey: .episodePositions) ?? [:]
         manuallyMarkedWatched = try c.decodeIfPresent(Bool.self, forKey: .manuallyMarkedWatched) ?? false
+        isQueuedNextEpisode = try c.decodeIfPresent(Bool.self, forKey: .isQueuedNextEpisode) ?? false
     }
 
     var id: String { "\(section.id)-\(item.id)" }
@@ -1386,7 +1390,9 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
     }
 
     var isContinueWatchingCandidate: Bool {
-        !isCompleted && !hiddenFromContinueWatching
+        guard !isCompleted && !hiddenFromContinueWatching else { return false }
+        if positionSeconds >= 10 { return true }
+        return section == .series && episode != nil && isQueuedNextEpisode
     }
 
     var resumeSeconds: Double {
@@ -1548,11 +1554,12 @@ nonisolated enum WatchHistory {
             entry.durationSeconds = durationSeconds
         }
         entry.watchedAt = now
+        entry.isQueuedNextEpisode = false
 
         if section == .series {
             if entry.isCompleted {
                 entry.episodePositions.removeValue(forKey: activeEpisodeID)
-            } else if entry.positionSeconds >= 3 {
+            } else if entry.positionSeconds >= 10 {
                 entry.episodePositions[activeEpisodeID] = entry.positionSeconds
                 entry.episodePositions = trimmedEpisodePositions(entry.episodePositions, keeping: activeEpisodeID)
             }
@@ -1563,9 +1570,10 @@ nonisolated enum WatchHistory {
             if let nextSeasonNumber {
                 entry.seasonNumber = nextSeasonNumber
             }
-            entry.positionSeconds = entry.episodePositions[nextEpisode.id].flatMap { $0 >= 3 ? $0 : nil } ?? 0
+            entry.positionSeconds = entry.episodePositions[nextEpisode.id].flatMap { $0 >= 10 ? $0 : nil } ?? 0
             entry.durationSeconds = 0
             entry.hiddenFromContinueWatching = false
+            entry.isQueuedNextEpisode = true
         }
 
         updated[index] = entry
@@ -2143,44 +2151,48 @@ nonisolated enum TopShelfCurator {
         }
 
         if var last = lastPlayed {
-            seenIDs.insert(last.id)
-            _ = reserveTitle(last.title)
             let inferredLive = (last.isLive == true) || last.id.hasPrefix("\(LibrarySection.live.id)-")
-            last.isLive = inferredLive
-            last.group = inferredLive ? "live" : "continue"
-            if let (sec, item) = lookupItem(entryID: last.id) {
-                if let catID = item.categoryID {
-                    preferredCategoryKeys.insert("\(sec.id)-\(catID)")
+            // Only promote a VOD lastPlayed into Up Next if it is an active Continue Watching item (never completed/dismissed/1s ghost)
+            let includeLast = inferredLive || (!dismissedSet.contains(last.id) && continueWatching.contains(where: { $0.id == last.id }))
+            if includeLast {
+                seenIDs.insert(last.id)
+                _ = reserveTitle(last.title)
+                last.isLive = inferredLive
+                last.group = inferredLive ? "live" : "continue"
+                if let (sec, item) = lookupItem(entryID: last.id) {
+                    if let catID = item.categoryID {
+                        preferredCategoryKeys.insert("\(sec.id)-\(catID)")
+                    }
+                    if last.artworkURL == nil { last.artworkURL = item.artwork }
+                    if last.backdropURL == nil { last.backdropURL = item.backdrop }
+                    if last.categoryName == nil { last.categoryName = categoryName(for: item, in: sec) }
+                    if last.ratingText == nil { last.ratingText = TopShelfEntry.formatRating(item.rating) }
+                    last.isLive = (sec == .live)
+                    last.group = (sec == .live) ? "live" : "continue"
+                    if last.qualityTags == nil {
+                        let tags = TopShelfEntry.inferQualityTags(from: item.name)
+                        if !tags.isEmpty { last.qualityTags = tags }
+                    }
+                    if last.releaseYear == nil { last.releaseYear = TopShelfEntry.inferReleaseYear(from: item.name) }
+                    if let matchingHistory = continueWatching.first(where: { $0.id == last.id }) {
+                        last.playbackProgress = matchingHistory.progress
+                        last.contextTitle = "\(continueLabel) · \(matchingHistory.subtitle.uppercased())"
+                    } else if sec == .live {
+                        last.contextTitle = liveNowLabel
+                    }
+                    targets.append(TopShelfEnrichmentTarget(entryID: last.id, section: sec, item: item))
+                } else {
+                    // Ensure cold-start lastPlayed (before catalog finishes loading) is still queued for HTTPS artwork rescue
+                    let fallbackSec: LibrarySection = inferredLive ? .live : (last.id.hasPrefix("\(LibrarySection.series.id)-") ? .series : .movies)
+                    let rawID = String(last.id.dropFirst("\(fallbackSec.id)-".count))
+                    targets.append(TopShelfEnrichmentTarget(
+                        entryID: last.id,
+                        section: fallbackSec,
+                        item: StreamItem(id: rawID, name: last.title, streamID: rawID, artwork: last.artworkURL, backdrop: last.backdropURL)
+                    ))
                 }
-                if last.artworkURL == nil { last.artworkURL = item.artwork }
-                if last.backdropURL == nil { last.backdropURL = item.backdrop }
-                if last.categoryName == nil { last.categoryName = categoryName(for: item, in: sec) }
-                if last.ratingText == nil { last.ratingText = TopShelfEntry.formatRating(item.rating) }
-                last.isLive = (sec == .live)
-                last.group = (sec == .live) ? "live" : "continue"
-                if last.qualityTags == nil {
-                    let tags = TopShelfEntry.inferQualityTags(from: item.name)
-                    if !tags.isEmpty { last.qualityTags = tags }
-                }
-                if last.releaseYear == nil { last.releaseYear = TopShelfEntry.inferReleaseYear(from: item.name) }
-                if let matchingHistory = continueWatching.first(where: { $0.id == last.id }) {
-                    last.playbackProgress = matchingHistory.progress
-                    last.contextTitle = "\(continueLabel) · \(matchingHistory.subtitle.uppercased())"
-                } else if sec == .live {
-                    last.contextTitle = liveNowLabel
-                }
-                targets.append(TopShelfEnrichmentTarget(entryID: last.id, section: sec, item: item))
-            } else {
-                // Ensure cold-start lastPlayed (before catalog finishes loading) is still queued for HTTPS artwork rescue
-                let fallbackSec: LibrarySection = inferredLive ? .live : (last.id.hasPrefix("\(LibrarySection.series.id)-") ? .series : .movies)
-                let rawID = String(last.id.dropFirst("\(fallbackSec.id)-".count))
-                targets.append(TopShelfEnrichmentTarget(
-                    entryID: last.id,
-                    section: fallbackSec,
-                    item: StreamItem(id: rawID, name: last.title, streamID: rawID, artwork: last.artworkURL, backdrop: last.backdropURL)
-                ))
+                entries.append(last)
             }
-            entries.append(last)
         }
 
         let personalOnly = topShelfContent == "personal"

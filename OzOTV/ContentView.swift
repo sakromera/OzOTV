@@ -785,7 +785,7 @@ struct ContentView: View {
                         activeDestination: activeSidebarDestination,
                         activeProfileName: userStore.activeProfile.name,
                         isKidsProfile: userStore.activeProfile.isKids,
-                        badgeCountMyStuff: userStore.favourites.count + userStore.watchLater.count + downloadManager.downloads.count,
+                        badgeCountMyStuff: userStore.favourites.count + downloadManager.downloads.count,
                         showSmartRecommendations: appSettings.showSmartRecommendations,
                         onSelect: handleSidebarSelection,
                         onMoveDown: {
@@ -795,12 +795,14 @@ struct ContentView: View {
                             } else if showingMyStuff {
                                 focusedMyStuffPrimary = true
                             } else if !showingFavourites && !showingDownloads && !showingWatchHistory && !showingDiscover {
+                                let cwEntries = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
+                                let upNextIDs = Set(userStore.newEpisodeAlerts.map { "\(LibrarySection.series.id)-\($0.seriesID)" })
+                                    .union(cwEntries.map(\.id))
                                 let fallback: HomeFocusTarget? = {
                                     if let alert = userStore.newEpisodeAlerts.first { return .recommendation("newep-\(alert.seriesID)") }
-                                    if let cw = userStore.continueWatching.first { return .continueWatching(cw.id) }
-                                    if let fav = userStore.favourites.first { return .favourite(fav.id) }
-                                    if let wl = userStore.watchLater.first { return .watchLater(wl.id) }
-                                    if let liveID = userStore.lastChannelRecall.recentChannelIDs.first { return .recentLive(liveID) }
+                                    if let cw = cwEntries.first { return .continueWatching(cw.id) }
+                                    if let live = userStore.liveNowChannels(in: store, limit: 1).first { return .recentLive(live.id) }
+                                    if let fav = userStore.myListVOD(excluding: upNextIDs).first { return .favourite(fav.id) }
                                     if let dl = downloadManager.downloads.first { return .downloadItem(dl.id) }
                                     return nil
                                 }()
@@ -2434,20 +2436,9 @@ struct ContentView: View {
                                                     toggleFavourite(result.item, in: result.section)
                                                 } label: {
                                                     Label(
-                                                        favourited ? t("Remove from Favourites") : t("Add to Favourites"),
-                                                        systemImage: favourited ? "heart.slash" : "heart"
+                                                        favourited ? t("Remove from My List") : t("Add to My List"),
+                                                        systemImage: favourited ? "bookmark.slash" : "bookmark"
                                                     )
-                                                }
-                                                if result.section == .movies || result.section == .series {
-                                                    let savedLater = userStore.isWatchLater(result.item, in: result.section)
-                                                    Button {
-                                                        toggleWatchLater(result.item, in: result.section)
-                                                    } label: {
-                                                        Label(
-                                                            savedLater ? t("Remove from Watch Later") : t("Watch Later"),
-                                                            systemImage: savedLater ? "bookmark.slash" : "bookmark"
-                                                        )
-                                                    }
                                                 }
                                                 if result.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: result.item.id) {
                                                     Button {
@@ -2497,44 +2488,34 @@ struct ContentView: View {
     private func homeShelfID(for target: HomeFocusTarget) -> String {
         switch target {
         case .continueWatching: return "shelf-cw"
-        case .favourite: return "shelf-favs"
-        case .watchLater: return "shelf-wl"
+        case .favourite, .watchLater: return "shelf-mylist"
         case .recentLive: return "shelf-live"
         case .downloadItem: return "shelf-dl"
-        case .recommendation(let key):
-            if key.hasPrefix("newep-") { return "shelf-newep" }
-            return "shelf-cw"
+        case .recommendation: return "shelf-cw"
         }
-    }
-
-    private var recentLiveChannelsForHome: [StreamItem] {
-        var ordered: [StreamItem] = []
-        var seen: Set<String> = []
-        if let cur = userStore.lastChannelRecall.currentChannelID,
-           let ch = store.item(withID: cur, in: .live),
-           seen.insert(cur).inserted {
-            ordered.append(ch)
-        }
-        for id in userStore.lastChannelRecall.recentChannelIDs {
-            if let ch = store.item(withID: id, in: .live), seen.insert(id).inserted {
-                ordered.append(ch)
-            }
-            if ordered.count >= 14 { break }
-        }
-        return ordered
     }
 
     private var homeScreen: some View {
-        let continueEntries = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
-        let favouriteEntries = userStore.favourites
-        let watchLaterEntries = userStore.watchLater
         let newAlerts = userStore.newEpisodeAlerts
-        let recentLive = recentLiveChannelsForHome
-        let hasAnyActivity = !newAlerts.isEmpty
-            || !continueEntries.isEmpty
-            || !favouriteEntries.isEmpty
-            || !watchLaterEntries.isEmpty
-            || !recentLive.isEmpty
+        let newAlertSeriesIDs = Set(newAlerts.map(\.seriesID))
+        let rawContinueEntries = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
+        // Deduplicate: series already highlighted with a New Episode card in Up Next don't appear a second time
+        let continueEntries = rawContinueEntries.filter { entry in
+            !(entry.section == .series && newAlertSeriesIDs.contains(entry.item.id))
+        }
+        let upNextCount = newAlerts.count + continueEntries.count
+        let upNextIDs = Set(newAlerts.map { "\(LibrarySection.series.id)-\($0.seriesID)" })
+            .union(rawContinueEntries.map(\.id))
+
+        // Unified Live Now (Recently Played Live + Favourite Live, strictly deduplicated)
+        let liveNow = userStore.liveNowChannels(in: store, limit: 14)
+
+        // Unified My List (merged Watch Later + non-live Favourites, excluding anything already in Up Next)
+        let myListEntries = userStore.myListVOD(excluding: upNextIDs)
+
+        let hasAnyActivity = upNextCount > 0
+            || !liveNow.isEmpty
+            || !myListEntries.isEmpty
             || downloadManager.hasAnyItems
 
         let isHomeStageCompact: Bool = {
@@ -2544,9 +2525,9 @@ struct ContentView: View {
                 return false
             case .recommendation(let key):
                 return !key.hasPrefix("newep-")
-            case .favourite:
-                return !continueEntries.isEmpty || !newAlerts.isEmpty
-            case .watchLater, .recentLive, .downloadItem:
+            case .recentLive:
+                return upNextCount > 0
+            case .favourite, .watchLater, .downloadItem:
                 return true
             }
         }()
@@ -2555,9 +2536,9 @@ struct ContentView: View {
             TVLivingFocusStage(
                 focused: focusedStageItem ?? defaultActivityStageItem(
                     continueEntries: continueEntries,
-                    favourites: favouriteEntries,
-                    watchLater: watchLaterEntries,
-                    recentLive: recentLive
+                    favourites: myListEntries,
+                    watchLater: [],
+                    recentLive: liveNow
                 ),
                 store: store,
                 credentials: credentials,
@@ -2594,7 +2575,7 @@ struct ContentView: View {
                                 Text(t("Your Home is Ready"))
                                     .font(.system(size: 36, weight: .bold, design: .rounded))
                                     .foregroundStyle(.white)
-                                Text(t("Start watching Live TV, Movies, or Series — your watch history, favourites, Watch Later, and downloads will appear right here."))
+                                Text(t("Start watching Live TV, Movies, or Series — your Up Next, Live Now, My List, and downloads will appear right here."))
                                     .font(.system(size: 22, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.72))
                                     .frame(maxWidth: 960, alignment: .leading)
@@ -2626,80 +2607,14 @@ struct ContentView: View {
                             .focusSection()
                         }
 
-                        // 1. New Episodes for series the user watches or favourited
-                        if !newAlerts.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "sparkles.tv.fill").foregroundStyle(.green)
-                                    Text(t("New Episodes"))
-                                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                                    Spacer()
-                                }
-                                ScrollViewReader { rowProxy in
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        LazyHStack(spacing: 22) {
-                                            ForEach(newAlerts) { alert in
-                                                if let seriesItem = store.item(withID: alert.seriesID, in: .series)
-                                                    ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
-                                                    Button {
-                                                        lastFocusedHomeTarget = .recommendation("newep-\(alert.seriesID)")
-                                                        selectedSeries = seriesItem
-                                                    } label: {
-                                                        HStack(spacing: 16) {
-                                                            OzResilientImage(urls: [seriesItem.artwork, seriesItem.backdrop], contentMode: .fill) {
-                                                                Color.white.opacity(0.08)
-                                                            }
-                                                            .frame(width: 78, height: 112)
-                                                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                                                            VStack(alignment: .leading, spacing: 6) {
-                                                                Text("+\(alert.newCount) \(t("NEW"))")
-                                                                    .font(.system(size: 14, weight: .heavy))
-                                                                    .foregroundStyle(.black)
-                                                                    .padding(.horizontal, 10)
-                                                                    .padding(.vertical, 4)
-                                                                    .background(Color.green, in: Capsule())
-                                                                Text(alert.seriesName)
-                                                                    .font(.system(size: 22, weight: .bold, design: .rounded))
-                                                                    .foregroundStyle(.white)
-                                                                    .lineLimit(2)
-                                                                Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
-                                                                    .font(.system(size: 17, weight: .medium))
-                                                                    .foregroundStyle(.white.opacity(0.68))
-                                                            }
-                                                        }
-                                                        .padding(14)
-                                                        .frame(width: 360, alignment: .leading)
-                                                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                                    }
-                                                    .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05))
-                                                    .focused($focusedHomeTarget, equals: .recommendation("newep-\(alert.seriesID)"))
-                                                    .id("newep-\(alert.seriesID)")
-                                                }
-                                            }
-                                        }
-                                        .padding(.vertical, 22)
-                                        .padding(.horizontal, 18)
-                                    }
-                                    .scrollClipDisabled()
-                                    .onAppear {
-                                        if case let .recommendation(key) = lastFocusedHomeTarget, key.hasPrefix("newep-") {
-                                            rowProxy.scrollTo(key, anchor: .center)
-                                        }
-                                    }
-                                }
-                            }
-                            .id("shelf-newep")
-                            .focusSection()
-                        }
-
-                        // 2. Continue Watching / Up Next
-                        if !continueEntries.isEmpty {
+                        // 1. Up Next (merged New Episodes + Continue Watching, zero duplicates)
+                        if upNextCount > 0 {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(t("Up Next"))
                                         .font(.system(size: 30, weight: .bold, design: .rounded))
                                     Spacer()
-                                    Text(tf(continueEntries.count == 1 ? "{1} title" : "{1} titles", continueEntries.count.formatted()))
+                                    Text(tf(upNextCount == 1 ? "{1} title" : "{1} titles", upNextCount.formatted()))
                                         .font(.system(size: 20, weight: .medium))
                                         .foregroundStyle(.white.opacity(0.65))
                                 }
@@ -2707,6 +2622,57 @@ struct ContentView: View {
                                 ScrollViewReader { rowProxy in
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         LazyHStack(spacing: 24) {
+                                            ForEach(newAlerts) { alert in
+                                                if let seriesItem = store.item(withID: alert.seriesID, in: .series)
+                                                    ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
+                                                    Button {
+                                                        lastFocusedHomeTarget = .recommendation("newep-\(alert.seriesID)")
+                                                        selectedSeries = seriesItem
+                                                    } label: {
+                                                        ZStack(alignment: .bottomLeading) {
+                                                            OzResilientImage(
+                                                                urls: [seriesItem.backdrop, seriesItem.artwork],
+                                                                contentMode: .fill,
+                                                                fallbackTitle: seriesItem.name,
+                                                                allowIMDbRescue: true
+                                                            ) {
+                                                                Color.white.opacity(0.08)
+                                                            }
+                                                            .frame(width: 384, height: 216)
+                                                            .clipped()
+
+                                                            LinearGradient(
+                                                                colors: [.clear, .black.opacity(0.35), .black.opacity(0.92)],
+                                                                startPoint: .top,
+                                                                endPoint: .bottom
+                                                            )
+
+                                                            VStack(alignment: .leading, spacing: 6) {
+                                                                Text("+\(alert.newCount) \(t("NEW EPISODE"))")
+                                                                    .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                                                    .foregroundStyle(.black)
+                                                                    .padding(.horizontal, 10)
+                                                                    .padding(.vertical, 4)
+                                                                    .background(Color.green, in: Capsule())
+                                                                Text(TopShelfEntry.cleanDisplayTitle(alert.seriesName))
+                                                                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                                                                    .foregroundStyle(.white)
+                                                                    .lineLimit(1)
+                                                                Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
+                                                                    .font(.system(size: 15, weight: .semibold))
+                                                                    .foregroundStyle(.white.opacity(0.75))
+                                                            }
+                                                            .padding(16)
+                                                        }
+                                                        .frame(width: 384, height: 216)
+                                                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                                                    }
+                                                    .buttonStyle(OzCardButtonStyle(cornerRadius: 20, focusScale: 1.04))
+                                                    .focused($focusedHomeTarget, equals: .recommendation("newep-\(alert.seriesID)"))
+                                                    .id("newep-\(alert.seriesID)")
+                                                }
+                                            }
+
                                             ForEach(continueEntries.prefix(16)) { entry in
                                                 wideUpNextButton(entry)
                                                     .focused($focusedHomeTarget, equals: .continueWatching(entry.id))
@@ -2720,6 +2686,8 @@ struct ContentView: View {
                                     .onAppear {
                                         if case let .continueWatching(entryID) = lastFocusedHomeTarget {
                                             rowProxy.scrollTo(entryID, anchor: .center)
+                                        } else if case let .recommendation(key) = lastFocusedHomeTarget, key.hasPrefix("newep-") {
+                                            rowProxy.scrollTo(key, anchor: .center)
                                         }
                                     }
                                 }
@@ -2728,157 +2696,11 @@ struct ContentView: View {
                             .focusSection()
                         }
 
-                        // 3. Favourites (explicitly favourited Live, Movies & Series)
-                        if !favouriteEntries.isEmpty {
+                        // 2. Live Now (unified Recently Played Live + Favourite Live, zero duplicates)
+                        if !liveNow.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(alignment: .firstTextBaseline) {
-                                    Label(t("Favourites"), systemImage: "heart.fill")
-                                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                                    Spacer()
-                                    Text(tf(favouriteEntries.count == 1 ? "{1} title" : "{1} titles", favouriteEntries.count.formatted()))
-                                        .font(.system(size: 20, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.65))
-                                }
-
-                                ScrollViewReader { rowProxy in
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        LazyHStack(spacing: 24) {
-                                            ForEach(favouriteEntries.prefix(20)) { entry in
-                                                let sectionQueue = favouriteEntries.filter { $0.section == entry.section }.map(\.item)
-                                                Button {
-                                                    lastFocusedHomeTarget = .favourite(entry.id)
-                                                    select(entry.item, in: entry.section, queue: sectionQueue)
-                                                } label: {
-                                                    StreamCard(
-                                                        item: entry.item,
-                                                        section: entry.section,
-                                                        isFavourite: true,
-                                                        progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress,
-                                                        downloadProgress: downloadManager.activeJob(section: entry.section, itemID: entry.item.id)?.progress,
-                                                        isDownloaded: downloadManager.isDownloaded(section: entry.section, itemID: entry.item.id),
-                                                        posterHeight: 270
-                                                    )
-                                                    .frame(width: 205)
-                                                }
-                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-                                                .focused($focusedHomeTarget, equals: .favourite(entry.id))
-                                                .id(entry.id)
-                                                .contextMenu {
-                                                    Button(role: .destructive) {
-                                                        toggleFavourite(entry.item, in: entry.section)
-                                                    } label: {
-                                                        Label(t("Remove from Favourites"), systemImage: "heart.slash")
-                                                    }
-                                                    if entry.section != .live {
-                                                        Button {
-                                                            markAlreadyWatched(entry.item, in: entry.section)
-                                                        } label: {
-                                                            Label(t("Already Watched"), systemImage: "checkmark.circle")
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        .padding(.vertical, 22)
-                                        .padding(.horizontal, 18)
-                                    }
-                                    .scrollClipDisabled()
-                                    .onAppear {
-                                        if case let .favourite(entryID) = lastFocusedHomeTarget {
-                                            rowProxy.scrollTo(entryID, anchor: .center)
-                                        }
-                                    }
-                                }
-                            }
-                            .id("shelf-favs")
-                            .focusSection()
-                        }
-
-                        // 4. Watch Later
-                        if !watchLaterEntries.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(alignment: .firstTextBaseline) {
-                                    Label(t("Watch Later"), systemImage: "bookmark.fill")
-                                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                                    Spacer()
-                                    Text(tf(watchLaterEntries.count == 1 ? "{1} title" : "{1} titles", watchLaterEntries.count.formatted()))
-                                        .font(.system(size: 20, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.65))
-                                }
-
-                                ScrollViewReader { rowProxy in
-                                    ScrollView(.horizontal, showsIndicators: false) {
-                                        LazyHStack(spacing: 24) {
-                                            ForEach(watchLaterEntries) { entry in
-                                                let favourited = userStore.isFavourite(entry.item, in: entry.section)
-                                                let sectionQueue = watchLaterEntries.filter { $0.section == entry.section }.map(\.item)
-                                                Button {
-                                                    lastFocusedHomeTarget = .watchLater(entry.id)
-                                                    select(entry.item, in: entry.section, queue: sectionQueue)
-                                                } label: {
-                                                    StreamCard(
-                                                        item: entry.item,
-                                                        section: entry.section,
-                                                        isFavourite: favourited,
-                                                        progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress,
-                                                        downloadProgress: downloadManager.activeJob(section: entry.section, itemID: entry.item.id)?.progress,
-                                                        isDownloaded: downloadManager.isDownloaded(section: entry.section, itemID: entry.item.id),
-                                                        posterHeight: 270
-                                                    )
-                                                    .frame(width: 205)
-                                                }
-                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-                                                .focused($focusedHomeTarget, equals: .watchLater(entry.id))
-                                                .id(entry.id)
-                                                .contextMenu {
-                                                    Button(role: .destructive) {
-                                                        toggleWatchLater(entry.item, in: entry.section)
-                                                    } label: {
-                                                        Label(t("Remove from Watch Later"), systemImage: "bookmark.slash")
-                                                    }
-                                                    Button {
-                                                        toggleFavourite(entry.item, in: entry.section)
-                                                    } label: {
-                                                        Label(
-                                                            favourited ? t("Remove from Favourites") : t("Add to Favourites"),
-                                                            systemImage: favourited ? "heart.slash" : "heart"
-                                                        )
-                                                    }
-                                                    if entry.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: entry.item.id) {
-                                                        Button {
-                                                            startDownload(entry.item, in: .movies)
-                                                        } label: {
-                                                            Label(t("Download"), systemImage: "arrow.down.circle")
-                                                        }
-                                                    }
-                                                    Button {
-                                                        markAlreadyWatched(entry.item, in: entry.section)
-                                                    } label: {
-                                                        Label(t("Already Watched"), systemImage: "checkmark.circle")
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        .padding(.vertical, 22)
-                                        .padding(.horizontal, 18)
-                                    }
-                                    .scrollClipDisabled()
-                                    .onAppear {
-                                        if case let .watchLater(entryID) = lastFocusedHomeTarget {
-                                            rowProxy.scrollTo(entryID, anchor: .center)
-                                        }
-                                    }
-                                }
-                            }
-                            .id("shelf-wl")
-                            .focusSection()
-                        }
-
-                        // 5. Recently Played Live Channels
-                        if !recentLive.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(alignment: .firstTextBaseline) {
-                                    Label(t("Recently Played Live"), systemImage: "dot.radiowaves.left.and.right")
+                                    Label(t("Live Now"), systemImage: "dot.radiowaves.left.and.right")
                                         .font(.system(size: 30, weight: .bold, design: .rounded))
                                     Spacer()
                                 }
@@ -2886,11 +2708,11 @@ struct ContentView: View {
                                 ScrollViewReader { rowProxy in
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         LazyHStack(spacing: 20) {
-                                            ForEach(recentLive) { channel in
+                                            ForEach(liveNow) { channel in
                                                 let fav = userStore.isFavourite(channel, in: .live)
                                                 Button {
                                                     lastFocusedHomeTarget = .recentLive(channel.id)
-                                                    select(channel, in: .live, queue: recentLive)
+                                                    select(channel, in: .live, queue: liveNow)
                                                 } label: {
                                                     HStack(spacing: 14) {
                                                         ZStack {
@@ -2924,9 +2746,9 @@ struct ContentView: View {
                                                         .frame(maxWidth: .infinity, alignment: .leading)
 
                                                         if fav {
-                                                            Image(systemName: "heart.fill")
+                                                            Image(systemName: "bookmark.fill")
                                                                 .font(.system(size: 16, weight: .bold))
-                                                                .foregroundStyle(.pink)
+                                                                .foregroundStyle(activeTheme.accent)
                                                         }
                                                     }
                                                     .padding(.horizontal, 16)
@@ -2941,7 +2763,7 @@ struct ContentView: View {
                                                     Button {
                                                         toggleFavourite(channel, in: .live)
                                                     } label: {
-                                                        Label(fav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: fav ? "heart.slash" : "heart")
+                                                        Label(fav ? t("Remove from My List") : t("Add to My List"), systemImage: fav ? "bookmark.slash" : "bookmark")
                                                     }
                                                 }
                                             }
@@ -2961,7 +2783,78 @@ struct ContentView: View {
                             .focusSection()
                         }
 
-                        // 6. Downloads
+                        // 3. My List (merged Watch Later + non-live Favourites, excluding items already in Up Next)
+                        if !myListEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Label(t("My List"), systemImage: "bookmark.fill")
+                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    Spacer()
+                                    Text(tf(myListEntries.count == 1 ? "{1} title" : "{1} titles", myListEntries.count.formatted()))
+                                        .font(.system(size: 20, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(myListEntries.prefix(20)) { entry in
+                                                let sectionQueue = myListEntries.filter { $0.section == entry.section }.map(\.item)
+                                                Button {
+                                                    lastFocusedHomeTarget = .favourite(entry.id)
+                                                    select(entry.item, in: entry.section, queue: sectionQueue)
+                                                } label: {
+                                                    StreamCard(
+                                                        item: entry.item,
+                                                        section: entry.section,
+                                                        isFavourite: true,
+                                                        progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress,
+                                                        downloadProgress: downloadManager.activeJob(section: entry.section, itemID: entry.item.id)?.progress,
+                                                        isDownloaded: downloadManager.isDownloaded(section: entry.section, itemID: entry.item.id),
+                                                        posterHeight: 270
+                                                    )
+                                                    .frame(width: 205)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                                .focused($focusedHomeTarget, equals: .favourite(entry.id))
+                                                .id(entry.id)
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        toggleFavourite(entry.item, in: entry.section)
+                                                    } label: {
+                                                        Label(t("Remove from My List"), systemImage: "bookmark.slash")
+                                                    }
+                                                    if entry.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: entry.item.id) {
+                                                        Button {
+                                                            startDownload(entry.item, in: .movies)
+                                                        } label: {
+                                                            Label(t("Download"), systemImage: "arrow.down.circle")
+                                                        }
+                                                    }
+                                                    Button {
+                                                        markAlreadyWatched(entry.item, in: entry.section)
+                                                    } label: {
+                                                        Label(t("Already Watched"), systemImage: "checkmark.circle")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if case let .favourite(entryID) = lastFocusedHomeTarget {
+                                            rowProxy.scrollTo(entryID, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("shelf-mylist")
+                            .focusSection()
+                        }
+
+                        // 4. Downloads
                         if downloadManager.hasAnyItems {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(alignment: .center) {
@@ -3084,9 +2977,8 @@ struct ContentView: View {
                     let fallbackTarget: HomeFocusTarget? = {
                         if let firstAlert = newAlerts.first { return .recommendation("newep-\(firstAlert.seriesID)") }
                         if let firstCW = continueEntries.first { return .continueWatching(firstCW.id) }
-                        if let firstFav = favouriteEntries.first { return .favourite(firstFav.id) }
-                        if let firstWL = watchLaterEntries.first { return .watchLater(firstWL.id) }
-                        if let firstLive = recentLive.first { return .recentLive(firstLive.id) }
+                        if let firstLive = liveNow.first { return .recentLive(firstLive.id) }
+                        if let firstMyList = myListEntries.first { return .favourite(firstMyList.id) }
                         if let firstDL = downloadManager.downloads.first { return .downloadItem(firstDL.id) }
                         return nil
                     }()
@@ -3602,7 +3494,7 @@ struct ContentView: View {
                         showingMyStuff = false
                         showingFavourites = true
                     } label: {
-                        Label("\(t("Favourites")) (\(userStore.favourites.count))", systemImage: "heart.fill")
+                        Label("\(t("My List")) (\(userStore.favourites.count))", systemImage: "bookmark.fill")
                             .font(.system(size: 21, weight: .semibold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
@@ -3628,11 +3520,11 @@ struct ContentView: View {
                 }
                 .focusSection()
 
-                if userStore.favourites.isEmpty && userStore.watchLater.isEmpty && downloadManager.downloads.isEmpty && userStore.watchHistory.isEmpty {
+                if userStore.favourites.isEmpty && downloadManager.downloads.isEmpty && userStore.watchHistory.isEmpty {
                     ContentUnavailableView(
                         t("Your library is empty"),
                         systemImage: "bookmark.fill",
-                        description: Text(t("Add Favourites, Watch Later titles, Watch History, or Offline Downloads to see them all here."))
+                        description: Text(t("Add titles to My List, watch shows, or download for offline playback to see them here."))
                     )
                     .frame(maxWidth: .infinity, minHeight: 420)
                 } else {
@@ -3691,42 +3583,14 @@ struct ContentView: View {
                         }
                         .focusSection()
                     }
-                    if !userStore.watchLater.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(t("Watch Later")).font(.system(size: 30, weight: .bold, design: .rounded))
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 24) {
-                                    ForEach(userStore.watchLater) { entry in
-                                        let queue = userStore.watchLater.filter { $0.section == entry.section }.map(\.item)
-                                        Button {
-                                            select(entry.item, in: entry.section, queue: queue)
-                                        } label: {
-                                            StreamCard(
-                                                item: entry.item,
-                                                section: entry.section,
-                                                isFavourite: userStore.isFavourite(entry.item, in: entry.section),
-                                                progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress,
-                                                posterHeight: 270
-                                            )
-                                            .frame(width: 205)
-                                        }
-                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-                                    }
-                                }
-                                .padding(.vertical, 22)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
-                        }
-                        .focusSection()
-                    }
 
                     if !userStore.favourites.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(t("Favourites")).font(.system(size: 30, weight: .bold, design: .rounded))
+                            Label(t("My List"), systemImage: "bookmark.fill")
+                                .font(.system(size: 30, weight: .bold, design: .rounded))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 24) {
-                                    ForEach(userStore.favourites.prefix(20)) { fav in
+                                    ForEach(userStore.favourites.prefix(24)) { fav in
                                         let queue = userStore.favourites.filter { $0.section == fav.section }.map(\.item)
                                         Button {
                                             select(fav.item, in: fav.section, queue: queue)
@@ -3741,6 +3605,13 @@ struct ContentView: View {
                                             .frame(width: fav.section == .live ? 260 : 205)
                                         }
                                         .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                        .contextMenu {
+                                            Button(role: .destructive) {
+                                                toggleFavourite(fav.item, in: fav.section)
+                                            } label: {
+                                                Label(t("Remove from My List"), systemImage: "bookmark.slash")
+                                            }
+                                        }
                                     }
                                 }
                                 .padding(.vertical, 22)
@@ -4009,7 +3880,6 @@ struct ContentView: View {
                         .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
                         .focused($focusedHomeTarget, equals: .recommendation(focusKey))
                         .contextMenu {
-                            let savedLater = userStore.isWatchLater(rec.item, in: rec.section)
                             Button {
                                 userStore.recordTasteReaction(item: rec.item, section: rec.section, reaction: .loved, mediaInfo: store.mediaInfoCache[rec.id])
                                 userStore.enrichLovedTitlesInBackground(items: [(rec.section, rec.item)], store: store, credentials: credentials)
@@ -4021,16 +3891,8 @@ struct ContentView: View {
                                 toggleFavourite(rec.item, in: rec.section)
                             } label: {
                                 Label(
-                                    favourited ? t("Remove from Favourites") : t("Add to Favourites"),
-                                    systemImage: favourited ? "heart.slash" : "heart"
-                                )
-                            }
-                            Button {
-                                toggleWatchLater(rec.item, in: rec.section)
-                            } label: {
-                                Label(
-                                    savedLater ? t("Remove from Watch Later") : t("Watch Later"),
-                                    systemImage: savedLater ? "bookmark.slash" : "bookmark"
+                                    favourited ? t("Remove from My List") : t("Add to My List"),
+                                    systemImage: favourited ? "bookmark.slash" : "bookmark"
                                 )
                             }
                             if rec.section == .movies && !downloadManager.isDownloaded(section: .movies, itemID: rec.item.id) {
@@ -4990,23 +4852,11 @@ private struct SeriesDetailsView: View {
                                     onToggleFavourite(resolvedSeries)
                                 } label: {
                                     Label(
-                                        L10n.t(isFavourite ? "Favourited" : "Add to Favourites", language: lang),
-                                        systemImage: isFavourite ? "heart.fill" : "heart"
+                                        L10n.t(isFavourite ? "In My List" : "Add to My List", language: lang),
+                                        systemImage: isFavourite ? "bookmark.fill" : "bookmark"
                                     )
                                     .font(.system(size: 24, weight: .semibold))
-                                    .foregroundStyle(isFavourite ? .pink : .white)
-                                }
-                                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 24, verticalPadding: 14))
-
-                                Button {
-                                    onToggleWatchLater(resolvedSeries)
-                                } label: {
-                                    Label(
-                                        L10n.t(isWatchLater ? "In Watch Later" : "Watch Later", language: lang),
-                                        systemImage: isWatchLater ? "bookmark.fill" : "bookmark"
-                                    )
-                                    .font(.system(size: 24, weight: .semibold))
-                                    .foregroundStyle(isWatchLater ? theme.accent : .white)
+                                    .foregroundStyle(isFavourite ? theme.accent : .white)
                                 }
                                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 24, verticalPadding: 14))
 
@@ -5743,22 +5593,12 @@ private struct MovieDetailsView: View {
                                 Button {
                                     onToggleFavourite()
                                 } label: {
-                                    Image(systemName: isFavourite ? "heart.fill" : "heart")
+                                    Image(systemName: isFavourite ? "bookmark.fill" : "bookmark")
                                         .font(.system(size: 24, weight: .semibold))
-                                        .foregroundStyle(isFavourite ? .pink : .white)
+                                        .foregroundStyle(isFavourite ? theme.accent : .white)
                                 }
                                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 18, verticalPadding: 14))
-                                .accessibilityLabel(L10n.t(isFavourite ? "Favourited" : "Add to Favourites", language: lang))
-
-                                Button {
-                                    onToggleWatchLater()
-                                } label: {
-                                    Image(systemName: isWatchLater ? "bookmark.fill" : "bookmark")
-                                        .font(.system(size: 24, weight: .semibold))
-                                        .foregroundStyle(isWatchLater ? theme.accent : .white)
-                                }
-                                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 18, verticalPadding: 14))
-                                .accessibilityLabel(L10n.t(isWatchLater ? "In Watch Later" : "Watch Later", language: lang))
+                                .accessibilityLabel(L10n.t(isFavourite ? "In My List" : "Add to My List", language: lang))
 
                                 let downloadedMovie = downloadManager.downloadedItem(section: .movies, itemID: movie.id)
                                 let movieDownloadJob = downloadManager.activeJob(section: .movies, itemID: movie.id)

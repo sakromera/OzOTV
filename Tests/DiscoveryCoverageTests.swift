@@ -1065,5 +1065,37 @@ enum DiscoveryCoverageTests {
                      && liveCurated.entries[0].isLive == true
                      && liveCurated.entries[0].id == "Live-live-recent-1",
                      "Activity-only Top Shelf must surface Recently Played Live channels in the Live Now group")
+
+        // 11. 1-second accidental movie opens stay out of Up Next; completed VOD lastPlayed stays out of Top Shelf Up Next
+        let ghostMovie = StreamItem(id: "ghost-1", name: "Accidental Tap (2025)", streamID: "ghost-1")
+        var ghostHist = WatchHistory.recordingStart(in: [], section: .movies, item: ghostMovie, now: t2)
+        ghostHist = WatchHistory.updatingProgress(in: ghostHist, section: .movies, itemID: ghostMovie.id, positionSeconds: 4, durationSeconds: 5400, now: t2.addingTimeInterval(4))
+        precondition(WatchHistory.continueWatching(from: ghostHist).isEmpty,
+                     "Movie watched for < 10 seconds must not pollute Up Next")
+        let ghostLast = TopShelfEntry(
+            id: "Movies-ghost-1",
+            title: "Accidental Tap",
+            contextTitle: "CONTINUE WATCHING · WATCHED",
+            summary: nil,
+            artworkURL: nil,
+            backdropURL: nil,
+            previewVideoURL: nil,
+            playURL: URL(string: "ozotv://open")!,
+            displayURL: nil,
+            isLive: false
+        )
+        let topShelfNoGhost = TopShelfCurator.curate(
+            lastPlayed: ghostLast,
+            continueWatching: [],
+            favourites: [],
+            watchLater: [],
+            libraryItems: [:],
+            categories: [:],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { _, _ in nil },
+            topShelfContent: "personal"
+        )
+        precondition(topShelfNoGhost.entries.isEmpty,
+                     "Completed or non-active VOD lastPlayed must never sneak into Top Shelf Up Next")
     }
 }
