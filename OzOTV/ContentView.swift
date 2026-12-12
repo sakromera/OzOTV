@@ -1727,9 +1727,6 @@ struct ContentView: View {
                         multiViewSeedChannels = [currentChannel]
                         showingMultiView = true
                     } : nil,
-                    onSelectInSightPerson: { person in
-                        selectedInSightPerson = person
-                    },
                     onPrevious: neighbors.previous.map { previous in
                         {
                             playbackStartOverrideSeconds = nil
@@ -8383,7 +8380,6 @@ private struct PlayerView: View {
     var conciergeReason: String = ""
     var onPickConciergeVibe: ((ConciergeVibe) -> Void)? = nil
     var onOpenSplitScreen: (() -> Void)? = nil
-    var onSelectInSightPerson: ((InSightPerson) -> Void)? = nil
     let onPrevious: (() -> Void)?
     let onNext: (() -> Void)?
 
@@ -9787,21 +9783,6 @@ private struct PlayerView: View {
                         }
 
                         Spacer()
-
-                        // OzOTV 3.0 Apple TV+ "InSight" Pause Strip (Cast, Director, Age Rating & Ends-At Clock)
-                        if isPaused, allowsSeeking, !isBottomShelfOpen {
-                            InSightPauseStrip(
-                                info: mediaInfo,
-                                endsAtText: durationSeconds > currentSeconds
-                                    ? OzMatchAndClockEngine.endsAtClockString(remainingSeconds: durationSeconds - currentSeconds)
-                                    : nil
-                            ) { person in
-                                onSelectInSightPerson?(person)
-                            }
-                            .padding(.horizontal, 74)
-                            .padding(.bottom, 14)
-                            .focusSection()
-                        }
 
                         // Bottom YouTube TV stack: Timecode -> Edge-to-Edge Red Scrubber -> Circular Controls
                         let isScrubbingActive = allowsSeeking && durationSeconds > 0 && (focusedControl == .scrubber || pendingSeekTarget != nil)

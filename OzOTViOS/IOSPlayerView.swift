@@ -224,7 +224,6 @@ struct IOSPlayerView: View {
     @State private var catchUpStartOverURL: URL?
     @State private var mediaInfo: MediaInfoDetails?
     @State private var isLoadingInfo = false
-    @State private var selectedInSightPerson: InSightPerson?
     @State private var iosDrawableView: OzVLCAutoLayoutView?
     @State private var didSyncIOSVideoGeometry = false
     @State private var lastObservedIOSVideoSize: CGSize = .zero
@@ -524,39 +523,6 @@ struct IOSPlayerView: View {
         .sheet(isPresented: $showChaptersSheet) { chaptersSheet }
         .sheet(isPresented: $showExternalSubtitlesSheet) { externalSubtitlesSheet }
         .sheet(isPresented: $showSendToTVSheet) { sendToTVSheet }
-        .sheet(item: $selectedInSightPerson) { person in
-            let excludedID = session.parentSeries?.id ?? currentItem.id
-            let initialMatches = InSightEngine.relatedTitles(
-                for: person.name,
-                excludingItemID: excludedID,
-                items: store.items,
-                categories: store.categories,
-                mediaInfoCache: store.mediaInfoCache,
-                hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                kidsMode: userStore.activeProfile.isKids
-            )
-            InSightPersonCatalogSheet(
-                person: person,
-                matches: initialMatches,
-                loadMore: {
-                    await store.resolveRelatedTitles(
-                        for: person.name,
-                        excludingItemID: excludedID,
-                        hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                        kidsMode: userStore.activeProfile.isKids
-                    )
-                }
-            ) { sec, chosen in
-                if sec == .movies && session.section == .movies {
-                    switchItem(chosen)
-                } else {
-                    dismiss()
-                    onOpenRelatedItem?(sec, chosen)
-                }
-            }
-            .environment(\.appLanguage, lang)
-            .environment(\.ozTheme, theme)
-        }
         .onChange(of: showTracksSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showOptionsSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showInfoSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
@@ -847,20 +813,8 @@ struct IOSPlayerView: View {
 
                 Spacer()
 
-                // Bottom Bar: InSight Pause Strip -> Timecode / Live + Fullscreen Rotate -> Red Scrubber -> Quick Action Pills
+                // Bottom Bar: Timecode / Live + Fullscreen Rotate -> Red Scrubber -> Quick Action Pills
                 VStack(spacing: 10) {
-                    if !isPlaying && !isLive && !isLoadingStream {
-                        InSightPauseStrip(
-                            info: mediaInfo,
-                            endsAtText: durationSeconds > currentSeconds
-                                ? OzMatchAndClockEngine.endsAtClockString(remainingSeconds: durationSeconds - currentSeconds)
-                                : nil,
-                            compact: true
-                        ) { person in
-                            selectedInSightPerson = person
-                        }
-                    }
-
                     HStack(alignment: .center) {
                         if isLive {
                             HStack(spacing: 8) {
