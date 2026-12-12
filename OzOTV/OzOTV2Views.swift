@@ -816,6 +816,7 @@ struct TVFloatingGlassNavBar: View {
     var onMoveDown: (() -> Void)? = nil
 
     @FocusState private var focusedItem: TVSidebarDestination?
+    @Namespace private var navFocusScope
 
     private var mainTabs: [TVSidebarDestination] {
         if showSmartRecommendations {
@@ -890,6 +891,7 @@ struct TVFloatingGlassNavBar: View {
                     }
                     .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
                     .focused($focusedItem, equals: item)
+                    .prefersDefaultFocus(isSelected, in: navFocusScope)
                 }
             }
             .padding(.horizontal, 10)
@@ -965,7 +967,24 @@ struct TVFloatingGlassNavBar: View {
         .padding(.top, 18)
         .padding(.bottom, 6)
         .zIndex(30)
+        .focusScope(navFocusScope)
         .focusSection()
+        .onChange(of: focusedItem) { oldValue, newValue in
+            // Whenever focus enters the top nav bar from page content below, land on the active page's tab.
+            if oldValue == nil, let newValue, newValue != activeDestination {
+                let isInBar = mainTabs.contains(activeDestination)
+                    || activeDestination == .profiles
+                    || activeDestination == .settings
+                if isInBar {
+                    focusedItem = activeDestination
+                    DispatchQueue.main.async {
+                        if focusedItem == newValue {
+                            focusedItem = activeDestination
+                        }
+                    }
+                }
+            }
+        }
         .onMoveCommand { direction in
             if direction == .down {
                 focusedItem = nil

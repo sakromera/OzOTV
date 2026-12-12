@@ -754,7 +754,7 @@ struct ContentView: View {
                         onMoveDown: {
                             if selectedSection != nil {
                                 contentFocusTrigger &+= 1
-                            } else if !showingMyStuff && !showingFavourites && !showingDownloads && !showingDiscover {
+                            } else if !showingMyStuff && !showingFavourites && !showingDownloads && !showingWatchHistory && !showingDiscover {
                                 let fallback: HomeFocusTarget? = {
                                     if let alert = userStore.newEpisodeAlerts.first { return .recommendation("newep-\(alert.seriesID)") }
                                     if let cw = userStore.continueWatching.first { return .continueWatching(cw.id) }
