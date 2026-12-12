@@ -1386,7 +1386,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
     }
 
     var resumeSeconds: Double {
-        guard !isCompleted, positionSeconds >= 3 else { return 0 }
+        guard !isCompleted, positionSeconds >= 10 else { return 0 }
         return positionSeconds
     }
 
@@ -1395,7 +1395,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         if playableItem.id == episodeID {
             return resumeSeconds
         }
-        guard section == .series, let saved = episodePositions[episodeID], saved >= 3 else {
+        guard section == .series, let saved = episodePositions[episodeID], saved >= 10 else {
             return 0
         }
         return saved

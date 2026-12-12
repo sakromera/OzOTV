@@ -1773,18 +1773,21 @@ struct IOSPlayerView: View {
         let resolvedStartSeconds: Double = {
             guard !isLive else { return 0 }
             if let initialStartOverride {
-                return max(0, initialStartOverride)
+                return initialStartOverride >= 10 ? initialStartOverride : 0
             }
             if let saved = userStore.historyEntry(for: primaryEntity.id, in: session.section) {
                 let remembered = saved.resumeSeconds(forEpisodeID: item.id)
-                if remembered >= 3 {
+                if remembered >= 10 {
                     return remembered
                 }
             }
             return 0
         }()
-        if !isLive && resolvedStartSeconds >= 3 {
+        if !isLive && url.isFileURL && resolvedStartSeconds >= 10 {
+            // Only pass `:start-time` for local files; remote HTTP IPTV VOD seeks cleanly after Open() via `startPolling`.
             media.addOption(":start-time=\(Int(resolvedStartSeconds))")
+        }
+        if !isLive && resolvedStartSeconds >= 10 {
             currentSeconds = resolvedStartSeconds
         }
         let baseCaching = isLive ? appSettings.liveCachingMs : 1500
@@ -1797,9 +1800,9 @@ struct IOSPlayerView: View {
 
         seekCommitTask?.cancel()
         pendingSeekTarget = nil
-        seekInFlightTarget = resolvedStartSeconds >= 3 ? resolvedStartSeconds : nil
-        seekGraceUntil = resolvedStartSeconds >= 3 ? (.now + .seconds(5)) : nil
-        appliedResumeSeek = resolvedStartSeconds < 3
+        seekInFlightTarget = resolvedStartSeconds >= 10 ? resolvedStartSeconds : nil
+        seekGraceUntil = resolvedStartSeconds >= 10 ? (.now + .seconds(6)) : nil
+        appliedResumeSeek = resolvedStartSeconds < 10
         didSyncIOSVideoGeometry = false
         lastObservedIOSVideoSize = .zero
         player.media = media

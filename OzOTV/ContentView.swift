@@ -8642,7 +8642,9 @@ private struct PlayerView: View {
             // keep native VLC demuxing for MP4/MOV/TS so HTTP Range seeking stays fast and reliable.
             media.addOption(":demux=avformat")
         }
-        if allowsSeeking && startSeconds >= 3 {
+        if allowsSeeking && activeURL.isFileURL && startSeconds >= 10 {
+            // Only use `:start-time` for local files; on remote HTTP IPTV VOD it issues an early Range seek during Open()
+            // that can stall single-connection Xtream panels and trigger reconnect loops.
             media.addOption(":start-time=\(Int(startSeconds))")
         }
         if !allowsSeeking {
@@ -8653,6 +8655,8 @@ private struct PlayerView: View {
         } else if isUsingLowData {
             media.addOption(":network-caching=800")
             media.addOption(":file-caching=600")
+        } else {
+            media.addOption(":network-caching=1500")
         }
         return media
     }
@@ -8737,8 +8741,9 @@ private struct PlayerView: View {
         if !allowsSeeking {
             liveEdgeTracker.reset()
         }
-        pendingResumeSeconds = allowsSeeking ? max(0, startSeconds) : 0
-        isApplyingResume = pendingResumeSeconds >= 3
+        pendingResumeSeconds = allowsSeeking && startSeconds >= 10 ? startSeconds : 0
+        isApplyingResume = pendingResumeSeconds >= 10
+        currentSeconds = pendingResumeSeconds
         if silentReconnect {
             playbackMessage = nil
         } else if forceFreshLive {
@@ -8803,7 +8808,7 @@ private struct PlayerView: View {
             }
 
             var retriedStopped = false
-            let deadline = ContinuousClock.now + .seconds(15)
+            let deadline = ContinuousClock.now + .seconds(allowsSeeking ? 25 : 15)
             while ContinuousClock.now < deadline {
                 guard !Task.isCancelled else { return }
                 if isPaused {
@@ -9071,7 +9076,7 @@ private struct PlayerView: View {
     }
 
     private func applyPendingResumeIfNeeded() async {
-        guard allowsSeeking, pendingResumeSeconds >= 3 else {
+        guard allowsSeeking, pendingResumeSeconds >= 10 else {
             player.audio?.isMuted = false
             isApplyingResume = false
             return
@@ -9079,7 +9084,7 @@ private struct PlayerView: View {
         let targetSeconds = pendingResumeSeconds
         pendingResumeSeconds = 0
 
-        for _ in 0..<25 {
+        for _ in 0..<20 {
             guard !Task.isCancelled, !isPaused else {
                 player.audio?.isMuted = false
                 return
@@ -9102,7 +9107,7 @@ private struct PlayerView: View {
         let effectiveTarget = durationSeconds > 4 ? min(targetSeconds, durationSeconds - 3) : targetSeconds
         currentSeconds = effectiveTarget
 
-        // If VLC's `:start-time` option already positioned playback at/near the resume point, unmute immediately without an extra HTTP Range seek.
+        // If local `:start-time` already positioned playback at/near the resume point, unmute immediately without an extra seek.
         let initialLiveSec = Double(player.time.value?.intValue ?? -1) / 1000.0
         if player.isPlaying && initialLiveSec + 8 >= effectiveTarget {
             currentSeconds = initialLiveSec
@@ -9121,7 +9126,7 @@ private struct PlayerView: View {
         }
 
         var landedMs: Int?
-        for _ in 0..<24 {
+        for _ in 0..<14 {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, !isPaused else {
                 player.audio?.isMuted = false
