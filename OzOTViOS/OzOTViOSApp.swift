@@ -1498,8 +1498,10 @@ private struct IOSRootView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 12) {
-                    ForEach(userStore.favourites.prefix(15)) { fav in
-                        posterNavItem(fav.item, section: fav.section, queue: store.items[fav.section] ?? [fav.item])
+                    let topFavs = Array(userStore.favourites.prefix(15))
+                    ForEach(topFavs) { fav in
+                        let sectionQueue = topFavs.filter { $0.section == fav.section }.map(\.item)
+                        posterNavItem(fav.item, section: fav.section, queue: sectionQueue)
                             .frame(width: 112)
                     }
                 }
@@ -1963,7 +1965,7 @@ private struct IOSRootView: View {
                     IOSCategoryItemsView(
                         section: route.section,
                         category: route.category,
-                        allItems: (store.items[route.section] ?? []).filter { $0.categoryID == route.category.id },
+                        allItems: store.items(in: route.section, categoryID: route.category.id),
                         defaultSortAlphabetically: appSettings.defaultSortAlphabetically,
                         showMovieDetailsScreen: appSettings.showMovieDetailsScreen,
                         userStore: userStore,
@@ -2838,8 +2840,8 @@ private struct IOSCategoryItemsView: View {
         if section == .live {
             base = allItems
         } else {
-            let stacked = store.stackedGroups(in: section, categoryID: category.id).map(\.primary)
-            base = store.filteredUnwatched(stacked, in: section, tasteProfile: userStore.tasteProfile)
+            let stacked = store.stackedGroups(in: section, categoryID: category.id)
+            base = store.filteredUnwatchedGroups(stacked, in: section, tasteProfile: userStore.tasteProfile)
         }
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = query.isEmpty ? base : base.filter { $0.name.localizedStandardContains(query) }

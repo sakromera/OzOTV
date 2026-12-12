@@ -1673,43 +1673,43 @@ struct TVMediaStorefrontView: View {
     }
 
     private func leadItem(forCategoryID catID: String) -> StreamItem? {
-        let raw = (store.items[section] ?? []).filter { $0.categoryID == catID }
-        return store.filteredUnwatched(Array(raw.prefix(40)), in: section, tasteProfile: userStore.tasteProfile).first
+        let raw = store.items(in: section, categoryID: catID)
+        return store.filteredUnwatched(Array(raw.prefix(24)), in: section, tasteProfile: userStore.tasteProfile).first
             ?? raw.first
+    }
+
+    private func makeDefaultStage(folderItems: [StreamItem]) -> FocusedStageItem? {
+        if selectedFolderID != nil {
+            if let saved = lastFocusedItemID, let match = folderItems.first(where: { $0.id == saved }) {
+                return makeStageItem(for: match)
+            }
+            if let first = folderItems.first {
+                return makeStageItem(for: first)
+            }
+        } else {
+            let targetCatID = lastFocusedFolderID ?? visibleCategories.first?.id
+            if let targetCatID, let lead = leadItem(forCategoryID: targetCatID) {
+                let catName = visibleCategories.first(where: { $0.id == targetCatID })?.name
+                return makeStageItem(for: lead, subtitle: catName)
+            }
+        }
+        if let fallback = (store.items[section] ?? []).first {
+            return makeStageItem(for: fallback)
+        }
+        return nil
     }
 
     var body: some View {
         let folderItems: [StreamItem] = {
             guard let folderID = selectedFolderID else { return [] }
-            let deduped = store.stackedGroups(in: section, categoryID: folderID).map(\.primary)
-            let unwatched = store.filteredUnwatched(deduped, in: section, tasteProfile: userStore.tasteProfile)
+            let groups = store.stackedGroups(in: section, categoryID: folderID)
+            let unwatched = store.filteredUnwatchedGroups(groups, in: section, tasteProfile: userStore.tasteProfile)
             return folderSortOrder.sort(unwatched)
-        }()
-
-        let defaultStage: FocusedStageItem? = {
-            if selectedFolderID != nil {
-                if let saved = lastFocusedItemID, let match = folderItems.first(where: { $0.id == saved }) {
-                    return makeStageItem(for: match)
-                }
-                if let first = folderItems.first {
-                    return makeStageItem(for: first)
-                }
-            } else {
-                let targetCatID = lastFocusedFolderID ?? visibleCategories.first?.id
-                if let targetCatID, let lead = leadItem(forCategoryID: targetCatID) {
-                    let catName = visibleCategories.first(where: { $0.id == targetCatID })?.name
-                    return makeStageItem(for: lead, subtitle: catName)
-                }
-            }
-            if let fallback = (store.items[section] ?? []).first {
-                return makeStageItem(for: fallback)
-            }
-            return nil
         }()
 
         VStack(spacing: 0) {
             TVLivingFocusStage(
-                focused: focusedStage ?? defaultStage,
+                focused: focusedStage ?? makeDefaultStage(folderItems: folderItems),
                 store: store,
                 credentials: credentials,
                 tasteProfile: userStore.tasteProfile,
@@ -1746,7 +1746,7 @@ struct TVMediaStorefrontView: View {
             stageDebounceTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(110))
                 guard !Task.isCancelled else { return }
-                if let item = (store.items[section] ?? []).first(where: { $0.id == rawID }) {
+                if let item = store.item(withID: rawID, in: section) {
                     focusedStage = makeStageItem(for: item)
                 }
             }
@@ -2248,10 +2248,6 @@ struct TVLiveBroadcastDeskView: View {
         )
     }
 
-    private var activePill: LiveDeskPill {
-        pills.first(where: { $0.id == selectedPillID }) ?? pills[0]
-    }
-
     private var visibleLiveCategories: [ProviderCategory] {
         LiveBroadcastDeskEngine.visibleCategories(
             from: store.categories[.live] ?? [],
@@ -2263,11 +2259,11 @@ struct TVLiveBroadcastDeskView: View {
         )
     }
 
-    private var visibleChannels: [StreamItem] {
-        if activePill.kind == .categories, let folderID = selectedFolderID {
+    private func channelsForPill(_ pill: LiveDeskPill) -> [StreamItem] {
+        if pill.kind == .categories, let folderID = selectedFolderID {
             return LiveBroadcastDeskEngine.channelsInCategory(
                 folderID,
-                allLive: store.items[.live] ?? [],
+                allLive: store.items(in: .live, categoryID: folderID),
                 liveCategories: store.categories[.live] ?? [],
                 hiddenCategoryKeys: userStore.hiddenCategoryKeys,
                 includeHidden: showHiddenCategories,
@@ -2275,7 +2271,7 @@ struct TVLiveBroadcastDeskView: View {
             )
         }
         return LiveBroadcastDeskEngine.channels(
-            for: activePill,
+            for: pill,
             allLive: store.items[.live] ?? [],
             liveCategories: store.categories[.live] ?? [],
             favourites: userStore.favourites,
@@ -2319,17 +2315,25 @@ struct TVLiveBroadcastDeskView: View {
     }
 
     var body: some View {
-        let channels = visibleChannels
-        let stageChannel = LiveBroadcastDeskEngine.stageChannel(
-            preferredID: activeChannelID,
-            allLive: store.items[.live] ?? [],
-            liveCategories: store.categories[.live] ?? [],
-            favourites: userStore.favourites,
-            lastChannelID: userStore.lastChannelRecall.currentChannelID,
-            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-            includeHidden: showHiddenCategories,
-            kidsMode: userStore.activeProfile.isKids
-        )
+        let deskPills = pills
+        let currentPill = deskPills.first(where: { $0.id == selectedPillID }) ?? deskPills[0]
+        let channels = channelsForPill(currentPill)
+        let stageChannel: StreamItem? = {
+            if let preferred = activeChannelID,
+               let direct = channels.first(where: { $0.id == preferred }) ?? store.item(withID: preferred, in: .live) {
+                return direct
+            }
+            return LiveBroadcastDeskEngine.stageChannel(
+                preferredID: activeChannelID,
+                allLive: store.items[.live] ?? [],
+                liveCategories: store.categories[.live] ?? [],
+                favourites: userStore.favourites,
+                lastChannelID: userStore.lastChannelRecall.currentChannelID,
+                hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                includeHidden: showHiddenCategories,
+                kidsMode: userStore.activeProfile.isKids
+            )
+        }()
         let stagePrograms = !activeEPG.isEmpty ? activeEPG : (stageChannel.flatMap { store.xmltvPrograms(for: $0) } ?? [])
         let nowNext = EPGNowNext.resolve(from: stagePrograms, at: .now)
         let fullscreenQueue = channels.contains(where: { $0.id == stageChannel?.id }) ? channels : (stageChannel.map { [$0] } ?? [])
@@ -2554,11 +2558,11 @@ struct TVLiveBroadcastDeskView: View {
             // Middle Clean Filter Bar: Recently Played · Favourites · Categories · (Custom Lists) (Search lives in Floating Glass Nav Bar)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
-                    ForEach(pills) { pill in
-                        let isSelected = pill.id == activePill.id
+                    ForEach(deskPills) { pill in
+                        let isSelected = pill.id == currentPill.id
                         Button {
                             if pill.kind == .categories {
-                                if activePill.kind == .categories {
+                                if currentPill.kind == .categories {
                                     selectedFolderID = nil
                                 } else {
                                     selectedPillID = pill.id
@@ -2589,7 +2593,7 @@ struct TVLiveBroadcastDeskView: View {
             .focusSection()
 
             // Lower Browse Pane (only lower pane swaps between Favourites, inline Categories/Folders, and Channels)
-            lowerBrowsePane(channels: channels, stageChannel: stageChannel)
+            lowerBrowsePane(pill: currentPill, channels: channels, stageChannel: stageChannel)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear {
@@ -2681,8 +2685,8 @@ struct TVLiveBroadcastDeskView: View {
     }
 
     @ViewBuilder
-    private func lowerBrowsePane(channels: [StreamItem], stageChannel: StreamItem?) -> some View {
-        if activePill.kind == .categories {
+    private func lowerBrowsePane(pill: LiveDeskPill, channels: [StreamItem], stageChannel: StreamItem?) -> some View {
+        if pill.kind == .categories {
             if let folderID = selectedFolderID {
                 let folderName = (store.categories[.live] ?? []).first(where: { $0.id == folderID })?.name ?? t("Categories")
                 VStack(alignment: .leading, spacing: 10) {
@@ -2729,16 +2733,16 @@ struct TVLiveBroadcastDeskView: View {
                         }
                         .frame(maxWidth: .infinity)
                     } else {
-                        channelGridView(channels: channels, stageChannel: stageChannel)
+                        channelGridView(pill: pill, channels: channels, stageChannel: stageChannel)
                     }
                 }
             } else if visibleLiveCategories.count <= 1 && !channels.isEmpty {
-                channelGridView(channels: channels, stageChannel: stageChannel)
+                channelGridView(pill: pill, channels: channels, stageChannel: stageChannel)
             } else {
                 inlineCategoriesGridView()
             }
         } else {
-            channelGridView(channels: channels, stageChannel: stageChannel)
+            channelGridView(pill: pill, channels: channels, stageChannel: stageChannel)
         }
     }
 
@@ -2880,7 +2884,7 @@ struct TVLiveBroadcastDeskView: View {
         .focusSection()
     }
 
-    private func channelGridView(channels: [StreamItem], stageChannel: StreamItem?) -> some View {
+    private func channelGridView(pill: LiveDeskPill, channels: [StreamItem], stageChannel: StreamItem?) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
                 LazyVGrid(
@@ -2967,7 +2971,7 @@ struct TVLiveBroadcastDeskView: View {
                         } label: {
                             Label("Match EPG Channel…", systemImage: "wand.and.stars")
                         }
-                        if activePill.kind == .recentlyPlayed {
+                        if pill.kind == .recentlyPlayed {
                             Button(role: .destructive) {
                                 userStore.removeRecentLiveChannel(channel.id)
                             } label: {

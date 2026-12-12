@@ -1555,6 +1555,8 @@ final class IPTVStore {
     @ObservationIgnored private var dedupCache: [String: [StackedStreamGroup]] = [:]
     @ObservationIgnored private var variantIndexBySection: [LibrarySection: [String: [StreamVariant]]] = [:]
     @ObservationIgnored private var categoryNameBySection: [LibrarySection: [String: String]] = [:]
+    @ObservationIgnored private var itemsByIDCache: [LibrarySection: [String: StreamItem]] = [:]
+    @ObservationIgnored private var itemsByCategoryCache: [LibrarySection: [String: [StreamItem]]] = [:]
     @ObservationIgnored private var smartHubsCache: [String: [SmartHubMatch]] = [:]
     @ObservationIgnored private var topTenCache: [String: [TopTenEntry]] = [:]
     @ObservationIgnored private var editorialShelvesCache: [String: [EditorialShelf]] = [:]
@@ -1570,6 +1572,8 @@ final class IPTVStore {
         dedupCache = [:]
         variantIndexBySection = [:]
         categoryNameBySection = [:]
+        itemsByIDCache = [:]
+        itemsByCategoryCache = [:]
         smartHubsCache = [:]
         topTenCache = [:]
         editorialShelvesCache = [:]
@@ -1587,6 +1591,8 @@ final class IPTVStore {
             dedupCache = [:]
             variantIndexBySection = [:]
             categoryNameBySection = [:]
+            itemsByIDCache = [:]
+            itemsByCategoryCache = [:]
             smartHubsCache = [:]
             topTenCache = [:]
             editorialShelvesCache = [:]
@@ -1600,14 +1606,45 @@ final class IPTVStore {
         }
     }
 
+    /// O(1) cached item lookup by ID so focus handlers & Home shelves never scan 40k items on `@MainActor`.
+    func item(withID id: String, in section: LibrarySection) -> StreamItem? {
+        ensureV2CachesFresh()
+        if let map = itemsByIDCache[section] {
+            return map[id]
+        }
+        let raw = items[section] ?? []
+        var map: [String: StreamItem] = [:]
+        map.reserveCapacity(raw.count)
+        for entry in raw {
+            if map[entry.id] == nil { map[entry.id] = entry }
+        }
+        itemsByIDCache[section] = map
+        return map[id]
+    }
+
+    /// O(1) cached category-bucket lookup so opening/previewing folders never filters 40k items on `@MainActor`.
+    func items(in section: LibrarySection, categoryID: String) -> [StreamItem] {
+        ensureV2CachesFresh()
+        if let buckets = itemsByCategoryCache[section] {
+            return buckets[categoryID] ?? []
+        }
+        let raw = items[section] ?? []
+        var buckets: [String: [StreamItem]] = [:]
+        for entry in raw {
+            guard let cid = entry.categoryID else { continue }
+            buckets[cid, default: []].append(entry)
+        }
+        itemsByCategoryCache[section] = buckets
+        return buckets[categoryID] ?? []
+    }
+
     func stackedGroups(in section: LibrarySection, categoryID: String? = nil) -> [StackedStreamGroup] {
         ensureV2CachesFresh()
         let cacheKey = "\(section.id)::\(categoryID ?? "*")"
         if let cached = dedupCache[cacheKey] {
             return cached
         }
-        let raw = items[section] ?? []
-        let filtered = categoryID.map { cid in raw.filter { $0.categoryID == cid } } ?? raw
+        let filtered = categoryID.map { items(in: section, categoryID: $0) } ?? (items[section] ?? [])
         let groups = TitleDeduplicator.deduplicate(filtered)
         dedupCache[cacheKey] = groups
         if categoryID == nil {
@@ -1706,6 +1743,28 @@ final class IPTVStore {
                 && !hiddenCanonicals.contains("\(LibrarySection.movies.id)-\(group.canonicalKey)")
         }
         return Array(visible.prefix(limit))
+    }
+
+    /// Zero-regex unwatched filter for already-deduplicated `StackedStreamGroup`s using cached `group.canonicalKey`.
+    func filteredUnwatchedGroups(
+        _ groups: [StackedStreamGroup],
+        in section: LibrarySection,
+        tasteProfile: TasteProfile
+    ) -> [StreamItem] {
+        guard section != .live else { return groups.map(\.primary) }
+        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
+        guard !hiddenIDs.isEmpty else { return groups.map(\.primary) }
+        let hiddenCanonicals = cachedHiddenCanonicalKeys(for: tasteProfile)
+        var out: [StreamItem] = []
+        out.reserveCapacity(groups.count)
+        for group in groups {
+            if hiddenIDs.contains("\(section.id)-\(group.primary.id)") { continue }
+            if !hiddenCanonicals.isEmpty, hiddenCanonicals.contains("\(section.id)-\(group.canonicalKey)") {
+                continue
+            }
+            out.append(group.primary)
+        }
+        return out
     }
 
     /// Filters out watched, dismissed, and disliked Movies/Series (and their 4K/FHD duplicate copies) for folder browsing.

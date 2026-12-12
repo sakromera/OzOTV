@@ -2482,16 +2482,15 @@ struct ContentView: View {
     }
 
     private var recentLiveChannelsForHome: [StreamItem] {
-        let allLive = store.items[.live] ?? []
-        guard !allLive.isEmpty else { return [] }
-        let byID = Dictionary(uniqueKeysWithValues: allLive.map { ($0.id, $0) })
         var ordered: [StreamItem] = []
         var seen: Set<String> = []
-        if let cur = userStore.lastChannelRecall.currentChannelID, let ch = byID[cur], seen.insert(cur).inserted {
+        if let cur = userStore.lastChannelRecall.currentChannelID,
+           let ch = store.item(withID: cur, in: .live),
+           seen.insert(cur).inserted {
             ordered.append(ch)
         }
         for id in userStore.lastChannelRecall.recentChannelIDs {
-            if let ch = byID[id], seen.insert(id).inserted {
+            if let ch = store.item(withID: id, in: .live), seen.insert(id).inserted {
                 ordered.append(ch)
             }
             if ordered.count >= 14 { break }
@@ -2614,7 +2613,7 @@ struct ContentView: View {
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         LazyHStack(spacing: 22) {
                                             ForEach(newAlerts) { alert in
-                                                if let seriesItem = (store.items[.series] ?? []).first(where: { $0.id == alert.seriesID })
+                                                if let seriesItem = store.item(withID: alert.seriesID, in: .series)
                                                     ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
                                                     Button {
                                                         lastFocusedHomeTarget = .recommendation("newep-\(alert.seriesID)")
@@ -3435,7 +3434,7 @@ struct ContentView: View {
                 )
             }
         case .recentLive(let chID):
-            if let ch = (store.items[.live] ?? []).first(where: { $0.id == chID }) {
+            if let ch = store.item(withID: chID, in: .live) {
                 focusedStageItem = FocusedStageItem(
                     section: .live,
                     item: ch,
