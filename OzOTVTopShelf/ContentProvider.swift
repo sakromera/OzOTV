@@ -102,7 +102,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             title: L10n.t("Live Now", language: language),
             entries: liveNow,
             shape: .poster,
-            preferBackdrop: true,
+            preferBackdrop: false,
             filterToHTTPSWhenPossible: false,
             fallbackURL: liveFallbackURL
         ) {
@@ -423,13 +423,13 @@ final class ContentProvider: TVTopShelfContentProvider {
     }
 
     private static func imageCacheToken(for url: URL) -> String {
-        // FNV-1a 32-bit hash so identifier changes whenever an entry upgrades from fallback to real title art
+        // FNV-1a 32-bit hash + v2 salt so HeadBoard immediately invalidates previously cached zoomed/stale bitmaps
         var hash: UInt32 = 2_166_136_261
         for byte in url.absoluteString.utf8 {
             hash ^= UInt32(byte)
             hash &*= 16_777_619
         }
-        return String(hash, radix: 16)
+        return "v2-" + String(hash, radix: 16)
     }
 
     private static func cleanupLegacyCacheFiles() {

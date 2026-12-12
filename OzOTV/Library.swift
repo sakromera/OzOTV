@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Security
 
 nonisolated enum LibrarySection: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
@@ -2826,29 +2827,31 @@ actor TopShelfArtworkResolver {
         let query: Query?
     }
 
-    private static func pngDimensions(from header: Data) -> (width: Int, height: Int)? {
-        // PNG signature (8 bytes) + IHDR length/type (8 bytes) + width (4B BE) + height (4B BE) = 24 bytes
-        guard header.count >= 24 else { return nil }
-        let bytes = [UInt8](header.prefix(24))
-        guard bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 else { return nil }
-        let w = (Int(bytes[16]) << 24) | (Int(bytes[17]) << 16) | (Int(bytes[18]) << 8) | Int(bytes[19])
-        let h = (Int(bytes[20]) << 24) | (Int(bytes[21]) << 16) | (Int(bytes[22]) << 8) | Int(bytes[23])
-        guard w > 0, h > 0 else { return nil }
+    private static func imageDimensions(from data: Data) -> (width: Int, height: Int)? {
+        guard !data.isEmpty,
+              let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else {
+            return nil
+        }
         return (w, h)
     }
 
     func verifyReachableHTTPS(
         _ rawURL: URL?,
-        rejectWideOrTinyLogo: Bool = false,
+        requirePortraitPoster: Bool = false,
         session: URLSession = .shared
     ) async -> URL? {
         guard let safe = TopShelfEntry.headBoardSafeImageURL(rawURL) else { return nil }
-        let key = "\(safe.absoluteString)|\(rejectWideOrTinyLogo ? "logo" : "any")"
+        let key = "\(safe.absoluteString)|\(requirePortraitPoster ? "portrait" : "any")"
         if let cached = urlValidityCache[key] {
             return cached ? safe : nil
         }
         var req = URLRequest(url: safe, timeoutInterval: 2.2)
-        req.setValue("bytes=0-63", forHTTPHeaderField: "Range")
+        // 32 KB covers PNG, JPEG EXIF/SOF, WebP, and GIF headers without downloading large files
+        req.setValue(requirePortraitPoster ? "bytes=0-32767" : "bytes=0-63", forHTTPHeaderField: "Range")
         req.setValue("OzOTV/3.0", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
@@ -2862,9 +2865,12 @@ actor TopShelfArtworkResolver {
             urlValidityCache[key] = false
             return nil
         }
-        if rejectWideOrTinyLogo, let dims = Self.pngDimensions(from: data) {
-            // Wide horizontal wordmarks or tiny logos get massively zoomed/cropped by HeadBoard's 2:3 `.poster` aspectFill
-            if dims.width > Int(Double(dims.height) * 1.4) || min(dims.width, dims.height) < 120 {
+        if requirePortraitPoster {
+            // HeadBoard always renders `.poster` (2:3) with scaleAspectFill; reject square (1:1) & landscape (16:9) channel logos
+            // so they never zoom and clip inside Live Now cards.
+            guard let dims = Self.imageDimensions(from: data),
+                  Double(dims.height) >= Double(dims.width) * 1.15,
+                  min(dims.width, dims.height) >= 160 else {
                 urlValidityCache[key] = false
                 return nil
             }
@@ -2985,17 +2991,21 @@ actor TopShelfArtworkResolver {
             for (idx, entry) in entries.enumerated() {
                 group.addTask {
                     let isLive = (entry.isLive == true) || entry.group == "live" || entry.id.hasPrefix("\(LibrarySection.live.id)-")
-                    let validBackdrop = await self.verifyReachableHTTPS(entry.backdropURL, session: session)
+                    let validBackdrop = await self.verifyReachableHTTPS(
+                        entry.backdropURL,
+                        requirePortraitPoster: isLive,
+                        session: session
+                    )
                     var validArtwork = await self.verifyReachableHTTPS(
                         entry.artworkURL,
-                        rejectWideOrTinyLogo: isLive,
+                        requirePortraitPoster: isLive,
                         session: session
                     )
 
                     if isLive {
                         if validArtwork == nil,
                            let logo = ChannelLogoCatalog.lookup(name: entry.title, in: logoIndex) {
-                            validArtwork = await self.verifyReachableHTTPS(logo, rejectWideOrTinyLogo: true, session: session)
+                            validArtwork = await self.verifyReachableHTTPS(logo, requirePortraitPoster: true, session: session)
                         }
                         return (idx, validArtwork, validBackdrop)
                     }
