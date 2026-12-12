@@ -10,15 +10,22 @@ final class ContentProvider: TVTopShelfContentProvider {
         let language = (snapshot?.languageCode.flatMap(AppLanguage.init(rawValue:)) ?? .system).resolved()
         let style = snapshot?.style ?? "poster"
         let isKids = snapshot?.isKidsProfile ?? false
+        let showSmartRecs = snapshot?.showSmartRecommendations ?? false
         let rawEntries = Array((snapshot?.items ?? []).prefix(18))
 
         // tvOS HeadBoard enforces ATS (HTTPS) for remote images and reads local files only from Bundle.main.
         let bundledFallbackURL = Bundle.main.url(forResource: "TopShelfWelcome", withExtension: "jpg")
         let bundledLiveFallbackURL = Bundle.main.url(forResource: "TopShelfLiveFallback", withExtension: "jpg") ?? bundledFallbackURL
 
-        // Empty / First-Run state: render crisp branded Quick Jump cards instead of a single generic slide
+        // Empty / First-Run state: render crisp branded Quick Jump cards only when personal shelves are empty
         if rawEntries.isEmpty {
-            if let quickSection = Self.makeQuickJumpCollection(language: language, isKids: isKids, fallbackURL: bundledFallbackURL) {
+            if let quickSection = Self.makeQuickJumpCollection(
+                language: language,
+                isKids: isKids,
+                showSmartRecs: showSmartRecs,
+                fallbackURL: bundledFallbackURL,
+                liveFallbackURL: bundledLiveFallbackURL
+            ) {
                 return TVTopShelfSectionedContent(sections: [quickSection])
             }
             return nil
@@ -33,138 +40,121 @@ final class ContentProvider: TVTopShelfContentProvider {
             SharedTopShelfStore.save(updatedSnapshot)
         }
 
-        let hour = Calendar.current.component(.hour, from: Date())
-        let isDaytime = (6..<18).contains(hour)
-
         if style == "poster" {
-            return Self.makeAdaptiveSectionedContent(
+            return Self.makeFixedSectionedContent(
                 entries: entries,
                 language: language,
-                isDaytime: isDaytime,
                 isKids: isKids,
+                showSmartRecs: showSmartRecs,
                 fallbackURL: bundledFallbackURL,
                 liveFallbackURL: bundledLiveFallbackURL
             )
         }
 
-        return Self.makeCinematicSpotlightContent(
+        if let carousel = Self.makeCinematicSpotlightContent(
             entries: entries,
             language: language,
-            isDaytime: isDaytime,
+            showSmartRecs: showSmartRecs,
             fallbackURL: bundledFallbackURL
-        )
+        ) {
+            return carousel
+        }
+        if let quickSection = Self.makeQuickJumpCollection(
+            language: language,
+            isKids: isKids,
+            showSmartRecs: showSmartRecs,
+            fallbackURL: bundledFallbackURL,
+            liveFallbackURL: bundledLiveFallbackURL
+        ) {
+            return TVTopShelfSectionedContent(sections: [quickSection])
+        }
+        return nil
     }
 
-    // MARK: - Mode 1 (Default): "Up Next Shelf" — Time-Adaptive Mixed-Shape Sectioned Shelf
+    // MARK: - Mode 1 (Default): "Up Next Shelf" — Fixed Activity-First Sectioned Shelf (Uniform `.poster` Cards)
 
-    private static func makeAdaptiveSectionedContent(
+    private static func makeFixedSectionedContent(
         entries: [TopShelfEntry],
         language: AppLanguage,
-        isDaytime: Bool,
         isKids: Bool,
+        showSmartRecs: Bool,
         fallbackURL: URL?,
         liveFallbackURL: URL?
     ) -> TVTopShelfSectionedContent? {
-        enum SectionKind {
-            case upNext
-            case picked
-            case liveNow
-            case quickJump
-            case watchLater
-            case favourites
-        }
-
-        // Smart Adaptive Time-of-Day + Profile Ordering
-        let order: [SectionKind]
-        if isKids {
-            order = isDaytime
-                ? [.upNext, .picked, .quickJump, .watchLater, .favourites]
-                : [.upNext, .picked, .watchLater, .favourites, .quickJump]
-        } else if isDaytime {
-            // Daytime: quick resume, live channels/news, instant Quick Jump, then picks
-            order = [.upNext, .liveNow, .quickJump, .picked, .watchLater, .favourites]
-        } else {
-            // Prime Time / Evening: Up Next + New Episodes → Taste Movie Night Picks → Live Now → Quick Jump
-            order = [.upNext, .picked, .liveNow, .quickJump, .watchLater, .favourites]
-        }
-
         var sections: [TVTopShelfItemCollection<TVTopShelfSectionedItem>] = []
-        for kind in order {
-            switch kind {
-            case .upNext:
-                let matched = entries.filter { ($0.group ?? "") == "continue" && $0.isLive != true }
-                let allHaveBackdrops = !matched.isEmpty && matched.allSatisfy { TopShelfEntry.headBoardSafeImageURL($0.backdropURL) != nil }
-                if let col = makeCollection(
-                    title: L10n.t("Up Next", language: language),
-                    entries: matched,
-                    shape: allHaveBackdrops ? .hdtv : .poster,
-                    preferBackdrop: allHaveBackdrops,
-                    filterToHTTPSWhenPossible: false,
-                    fallbackURL: fallbackURL
-                ) {
-                    sections.append(col)
-                }
 
-            case .picked:
-                let matched = entries.filter {
-                    let g = $0.group ?? "featured"
-                    return g == "picked" || g == "featured"
-                }
-                if let col = makeCollection(
-                    title: L10n.t("Picked for You", language: language),
-                    entries: matched,
-                    shape: .poster,
-                    preferBackdrop: false,
-                    filterToHTTPSWhenPossible: true,
-                    fallbackURL: fallbackURL
-                ) {
-                    sections.append(col)
-                }
+        // 1. Up Next (Continue Watching + New Episodes)
+        let upNext = entries.filter { ($0.group ?? "") == "continue" && $0.isLive != true }
+        if let col = makeCollection(
+            title: L10n.t("Up Next", language: language),
+            entries: upNext,
+            shape: .poster,
+            preferBackdrop: false,
+            filterToHTTPSWhenPossible: false,
+            fallbackURL: fallbackURL
+        ) {
+            sections.append(col)
+        }
 
-            case .liveNow:
-                let matched = entries.filter { ($0.group ?? "") == "live" || $0.isLive == true }
-                if let col = makeCollection(
-                    title: L10n.t("Live Now", language: language),
-                    entries: matched,
-                    shape: .hdtv,
-                    preferBackdrop: true,
-                    filterToHTTPSWhenPossible: false,
-                    fallbackURL: liveFallbackURL
-                ) {
-                    sections.append(col)
-                }
+        // 2. Live Now (Recently Played Live + Favourite Live — uniform `.poster` card size with 2:3 Live fallback)
+        let liveNow = entries.filter { ($0.group ?? "") == "live" || $0.isLive == true }
+        if let col = makeCollection(
+            title: L10n.t("Live Now", language: language),
+            entries: liveNow,
+            shape: .poster,
+            preferBackdrop: true,
+            filterToHTTPSWhenPossible: false,
+            fallbackURL: liveFallbackURL
+        ) {
+            sections.append(col)
+        }
 
-            case .quickJump:
-                if let quickCol = makeQuickJumpCollection(language: language, isKids: isKids, fallbackURL: fallbackURL) {
-                    sections.append(quickCol)
-                }
+        // 3. My List (merged Watch Later + non-live Favourites, deduped preserving order)
+        var seenMyList: Set<String> = []
+        let myList = entries.filter { entry in
+            let g = entry.group ?? ""
+            guard (g == "watchLater" || g == "favourites"), entry.isLive != true else { return false }
+            return seenMyList.insert(entry.id).inserted
+        }
+        if let col = makeCollection(
+            title: L10n.t("My List", language: language),
+            entries: myList,
+            shape: .poster,
+            preferBackdrop: false,
+            filterToHTTPSWhenPossible: true,
+            fallbackURL: fallbackURL
+        ) {
+            sections.append(col)
+        }
 
-            case .watchLater:
-                let matched = entries.filter { ($0.group ?? "") == "watchLater" }
-                if let col = makeCollection(
-                    title: L10n.t("Watch Later", language: language),
-                    entries: matched,
-                    shape: .poster,
-                    preferBackdrop: false,
-                    filterToHTTPSWhenPossible: true,
-                    fallbackURL: fallbackURL
-                ) {
-                    sections.append(col)
-                }
-
-            case .favourites:
-                let matched = entries.filter { ($0.group ?? "") == "favourites" && $0.isLive != true }
-                if let col = makeCollection(
-                    title: L10n.t("Favourites", language: language),
-                    entries: matched,
-                    shape: .poster,
-                    preferBackdrop: false,
-                    filterToHTTPSWhenPossible: true,
-                    fallbackURL: fallbackURL
-                ) {
-                    sections.append(col)
-                }
+        // 4. Picked for You (opt-in only when Smart Recommendations is enabled)
+        if showSmartRecs {
+            let picked = entries.filter {
+                let g = $0.group ?? "featured"
+                return g == "picked" || g == "featured"
             }
+            if let col = makeCollection(
+                title: L10n.t("Picked for You", language: language),
+                entries: picked,
+                shape: .poster,
+                preferBackdrop: false,
+                filterToHTTPSWhenPossible: true,
+                fallbackURL: fallbackURL
+            ) {
+                sections.append(col)
+            }
+        }
+
+        // 5. Quick Jump only when personal shelves are empty
+        if sections.isEmpty,
+           let quickCol = makeQuickJumpCollection(
+               language: language,
+               isKids: isKids,
+               showSmartRecs: showSmartRecs,
+               fallbackURL: fallbackURL,
+               liveFallbackURL: liveFallbackURL
+           ) {
+            sections.append(quickCol)
         }
 
         guard !sections.isEmpty else { return nil }
@@ -240,22 +230,42 @@ final class ContentProvider: TVTopShelfContentProvider {
     private static func makeQuickJumpCollection(
         language: AppLanguage,
         isKids: Bool,
-        fallbackURL: URL?
+        showSmartRecs: Bool,
+        fallbackURL: URL?,
+        liveFallbackURL: URL?
     ) -> TVTopShelfItemCollection<TVTopShelfSectionedItem>? {
         struct QuickSpec {
             let id: String
             let title: String
             let resource: String
             let action: TopShelfPlayPayload.Action
+            let section: LibrarySection?
             let hubID: String?
         }
 
         var specs: [QuickSpec] = [
             QuickSpec(
-                id: "quick-play-something",
-                title: L10n.t("Play Something", language: language),
-                resource: "TopShelfQuickPlaySomething",
-                action: .playSomething,
+                id: "quick-live-tv",
+                title: L10n.t("Live TV", language: language),
+                resource: "TopShelfLiveFallback",
+                action: .openSection,
+                section: .live,
+                hubID: nil
+            ),
+            QuickSpec(
+                id: "quick-movies",
+                title: L10n.t("Movies", language: language),
+                resource: "TopShelfWelcome",
+                action: .openSection,
+                section: .movies,
+                hubID: nil
+            ),
+            QuickSpec(
+                id: "quick-series",
+                title: L10n.t("Series", language: language),
+                resource: "TopShelfWelcome",
+                action: .openSection,
+                section: .series,
                 hubID: nil
             )
         ]
@@ -266,16 +276,8 @@ final class ContentProvider: TVTopShelfContentProvider {
                     title: L10n.t("TV Guide", language: language),
                     resource: "TopShelfQuickTVGuide",
                     action: .openTVGuide,
+                    section: nil,
                     hubID: nil
-                )
-            )
-            specs.append(
-                QuickSpec(
-                    id: "quick-4k-hub",
-                    title: "4K Cinema",
-                    resource: "TopShelfQuick4KHub",
-                    action: .openHub,
-                    hubID: "cinema-4k"
                 )
             )
         }
@@ -285,18 +287,37 @@ final class ContentProvider: TVTopShelfContentProvider {
                 title: L10n.t("Search", language: language),
                 resource: "TopShelfQuickSearch",
                 action: .openSearch,
+                section: nil,
                 hubID: nil
             )
         )
+        if showSmartRecs {
+            specs.append(
+                QuickSpec(
+                    id: "quick-play-something",
+                    title: L10n.t("Play Something", language: language),
+                    resource: "TopShelfQuickPlaySomething",
+                    action: .playSomething,
+                    section: nil,
+                    hubID: nil
+                )
+            )
+        }
 
         let items: [TVTopShelfSectionedItem] = specs.compactMap { spec in
-            guard let url = TopShelfPlayPayload.makeQuickURL(action: spec.action, hubID: spec.hubID) else { return nil }
+            guard let url = TopShelfPlayPayload.makeQuickURL(
+                action: spec.action,
+                section: spec.section,
+                hubID: spec.hubID
+            ) else { return nil }
             let item = TVTopShelfSectionedItem(identifier: spec.id)
             item.title = spec.title
             item.imageShape = .square
             item.playAction = TVTopShelfAction(url: url)
             item.displayAction = TVTopShelfAction(url: url)
-            if let imgURL = Bundle.main.url(forResource: spec.resource, withExtension: "jpg") ?? fallbackURL {
+            let imgURL = Bundle.main.url(forResource: spec.resource, withExtension: "jpg")
+                ?? (spec.section == .live ? liveFallbackURL : fallbackURL)
+            if let imgURL {
                 item.setImageURL(imgURL, for: .screenScale1x)
                 item.setImageURL(imgURL, for: .screenScale2x)
             }
@@ -313,32 +334,28 @@ final class ContentProvider: TVTopShelfContentProvider {
     private static func makeCinematicSpotlightContent(
         entries: [TopShelfEntry],
         language: AppLanguage,
-        isDaytime: Bool,
+        showSmartRecs: Bool,
         fallbackURL: URL?
     ) -> TVTopShelfCarouselContent? {
-        // Time-of-day prioritized 7-slide showcase, preferring verified HTTPS 16:9 backdrops first
+        let filteredEntries = showSmartRecs
+            ? entries
+            : entries.filter {
+                let g = $0.group ?? "featured"
+                return g != "picked" && g != "featured"
+            }
+        guard !filteredEntries.isEmpty else { return nil }
+
+        // Fixed priority order: Up Next → Live Now → My List → Picked for You
         let groupRank: (TopShelfEntry) -> Int = { entry in
-            let g = entry.group ?? "featured"
-            if isDaytime {
-                switch g {
-                case "continue": return 0
-                case "live": return 1
-                case "picked", "featured": return 2
-                case "watchLater": return 3
-                default: return 4
-                }
-            } else {
-                switch g {
-                case "continue": return 0
-                case "picked", "featured": return 1
-                case "live": return 2
-                case "watchLater": return 3
-                default: return 4
-                }
+            switch entry.group ?? "featured" {
+            case "continue": return 0
+            case "live": return 1
+            case "watchLater", "favourites": return 2
+            default: return 3
             }
         }
 
-        let ordered = entries.sorted { lhs, rhs in
+        let ordered = filteredEntries.sorted { lhs, rhs in
             let lg = groupRank(lhs)
             let rg = groupRank(rhs)
             if lg != rg { return lg < rg }

@@ -581,6 +581,15 @@ struct ContentView: View {
             selectedSeries = nil
             selectedMovie = nil
             showingSearchOverlay = true
+        case .openSection:
+            selectedItem = nil
+            selectedSmartHub = nil
+            selectedSeries = nil
+            selectedMovie = nil
+            showingMyStuff = false
+            showingDiscover = false
+            showingWatchHistory = false
+            selectedSection = payload.section
         case .openHub:
             selectedItem = nil
             selectedSeries = nil
@@ -1008,6 +1017,7 @@ struct ContentView: View {
             }
             if previous.topShelfStyle != updated.topShelfStyle
                 || previous.topShelfContent != updated.topShelfContent
+                || previous.showSmartRecommendations != updated.showSmartRecommendations
                 || previous.appLanguage != updated.appLanguage
                 || previous.parentalPIN != updated.parentalPIN
                 || previous.maxMovieRating != updated.maxMovieRating {
@@ -7808,12 +7818,14 @@ private struct SettingsView: View {
                             ) {
                                 settings.showContinueWatchingOnHome.toggle()
                             }
-                            settingRow(
-                                title: t("Top Shelf Content"),
-                                subtitle: t("Choose what appears on the Apple TV Home Screen"),
-                                value: t(settings.topShelfContent == "personal" ? "My History & Favourites Only" : "Adaptive (Up Next, Picks & Live)")
-                            ) {
-                                settings.topShelfContent = settings.topShelfContent == "personal" ? "featured" : "personal"
+                            if settings.showSmartRecommendations {
+                                settingRow(
+                                    title: t("Top Shelf Content"),
+                                    subtitle: t("Choose what appears on the Apple TV Home Screen"),
+                                    value: t(settings.topShelfContent == "personal" ? "My History & Favourites Only" : "Adaptive (Up Next, Picks & Live)")
+                                ) {
+                                    settings.topShelfContent = settings.topShelfContent == "personal" ? "featured" : "personal"
+                                }
                             }
                             settingRow(
                                 title: t("Movie Details Screen"),

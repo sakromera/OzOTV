@@ -2242,7 +2242,8 @@ final class UserLibraryStore {
     @ObservationIgnored private var recommendationTask: Task<Void, Never>?
 
     var continueWatching: [WatchHistoryEntry] {
-        WatchHistory.continueWatching(from: watchHistory)
+        let watched = Set(tasteProfile.watchedItemIDs)
+        return WatchHistory.continueWatching(from: watchHistory).filter { !watched.contains($0.id) }
     }
 
     private func scopedKey(_ base: String) -> String {
@@ -3472,27 +3473,65 @@ final class UserLibraryStore {
         let snapshotContinueWatching = continueWatching
         let snapshotFavourites = favourites
         let snapshotWatchLater = watchLater
-        let snapshotLibrary = cachedLibraryItems
-        let snapshotCategories = cachedCategories
         let snapshotHidden = hiddenCategoryKeys
         let snapshotTaste = tasteProfile
         let snapshotIsKids = activeProfile.isKids
+        let snapshotShowSmartRecs = activeSettings.showSmartRecommendations
+        let effectiveTopShelfContent = snapshotShowSmartRecs ? activeSettings.topShelfContent : "personal"
         let snapshotNewEpHints = newEpisodeAlerts.map {
             TopShelfNewEpisodeHint(seriesID: $0.seriesID, seriesName: $0.seriesName, newCount: $0.newCount)
         }
+        // Resolve recently played live channels via O(1) index so Live Now mirrors Home without copying 40k items
+        var recentLiveOrdered: [StreamItem] = []
+        var recentLiveSeen: Set<String> = []
+        if let cur = lastChannelRecall.currentChannelID,
+           let ch = resolvedStore?.item(withID: cur, in: .live),
+           recentLiveSeen.insert(cur).inserted {
+            recentLiveOrdered.append(ch)
+        }
+        for id in lastChannelRecall.recentChannelIDs {
+            if let ch = resolvedStore?.item(withID: id, in: .live), recentLiveSeen.insert(id).inserted {
+                recentLiveOrdered.append(ch)
+            }
+            if recentLiveOrdered.count >= 6 { break }
+        }
+        let snapshotRecentLive = recentLiveOrdered
+
+        // Skip copying the 40k-item catalog into the background task when Top Shelf is Activity-Only
+        let snapshotLibrary: [LibrarySection: [StreamItem]]
+        if effectiveTopShelfContent == "personal" {
+            var slim: [LibrarySection: [StreamItem]] = [:]
+            if let last = snapshotLastPlayed {
+                for sec in LibrarySection.allCases where last.id.hasPrefix("\(sec.id)-") {
+                    let rawID = String(last.id.dropFirst("\(sec.id)-".count))
+                    if let found = resolvedStore?.item(withID: rawID, in: sec) {
+                        slim[sec, default: []].append(found)
+                    }
+                }
+            }
+            for hint in snapshotNewEpHints {
+                if let s = resolvedStore?.item(withID: hint.seriesID, in: .series) {
+                    slim[.series, default: []].append(s)
+                }
+            }
+            snapshotLibrary = slim
+        } else {
+            snapshotLibrary = cachedLibraryItems
+        }
+        let snapshotCategories = cachedCategories
         let snapshotMediaInfo = resolvedStore?.mediaInfoCache ?? [:]
         let style = activeSettings.topShelfStyle
-        let topShelfContent = activeSettings.topShelfContent
 
         topShelfEnrichmentTask?.cancel()
         topShelfEnrichmentTask = Task { [weak self] in
-            // Score & sort the full catalog and write to Keychain off the main thread so playback & focus stay 60fps
+            // Score & sort off the main thread so playback & focus stay 60fps
             let curated = await Task.detached(priority: .utility) {
                 let result = TopShelfCurator.curate(
                     lastPlayed: snapshotLastPlayed,
                     continueWatching: snapshotContinueWatching,
                     favourites: snapshotFavourites,
                     watchLater: snapshotWatchLater,
+                    recentLiveChannels: snapshotRecentLive,
                     libraryItems: snapshotLibrary,
                     categories: snapshotCategories,
                     hiddenCategoryKeys: snapshotHidden,
@@ -3507,7 +3546,7 @@ final class UserLibraryStore {
                     },
                     maxItems: 18,
                     language: resolvedLang,
-                    topShelfContent: topShelfContent,
+                    topShelfContent: effectiveTopShelfContent,
                     restrictToFamilySafe: restrictToFamilySafe || snapshotIsKids,
                     tasteProfile: snapshotTaste,
                     newEpisodeHints: snapshotNewEpHints
@@ -3530,7 +3569,8 @@ final class UserLibraryStore {
                         updatedAt: Date(),
                         style: style,
                         languageCode: resolvedLang.rawValue,
-                        isKidsProfile: snapshotIsKids
+                        isKidsProfile: snapshotIsKids,
+                        showSmartRecommendations: snapshotShowSmartRecs
                     )
                 )
                 return (entries: entries, targets: result.targets, backupMovies: result.backupMovies)
@@ -3665,7 +3705,8 @@ final class UserLibraryStore {
                         updatedAt: Date(),
                         style: style,
                         languageCode: resolvedLang.rawValue,
-                        isKidsProfile: snapshotIsKids
+                        isKidsProfile: snapshotIsKids,
+                        showSmartRecommendations: snapshotShowSmartRecs
                     )
                 )
             }.value

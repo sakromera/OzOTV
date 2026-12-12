@@ -1008,18 +1008,21 @@ enum DiscoveryCoverageTests {
                      && mergedEp.entries.first?.resumeSeconds(forEpisodeID: ep2.id) == 600,
                      "Merged watch history must retain per-episode positions from both devices")
 
-        // 8. Manually marked "Already Watched" appends to the END of watch history (both locally and after sync merge)
-        let manualMovie = StreamItem(id: "manual-1", name: "Already Seen (2022)", streamID: "manual-1")
-        let afterManual = WatchHistory.appendingAlreadyWatched(in: movieEntry, section: .movies, item: manualMovie, clearedAt: t0, now: t2.addingTimeInterval(60))
+        // 8. Manually marked "Already Watched" appends to the END of watch history AND beats stale unfinished sync entries
+        let manualMovie = StreamItem(id: "manual-1", name: "Heart of the Beast", streamID: "manual-1")
+        let staleUnfinished = WatchHistoryEntry(section: .movies, item: manualMovie, episode: nil, seasonNumber: nil, positionSeconds: 600, durationSeconds: 6000, watchedAt: t2)
+        let afterManual = WatchHistory.appendingAlreadyWatched(in: [staleUnfinished] + movieEntry, section: .movies, item: manualMovie, clearedAt: t0, now: t2.addingTimeInterval(60))
         precondition(afterManual.first?.item.id == favItem.id && afterManual.last?.item.id == manualMovie.id,
                      "Already Watched item must be appended at the end, keeping real watch history on top")
         let syncedAfterManual = UserLibrarySyncMerger.mergeHistory(
             local: afterManual,
             localClearedAt: t0,
-            remote: SyncedHistoryPayload(updatedAt: t2, clearedAt: t0, entries: [])
+            remote: SyncedHistoryPayload(updatedAt: t2, clearedAt: t0, entries: [staleUnfinished])
         )
         precondition(syncedAfterManual.entries.first?.item.id == favItem.id && syncedAfterManual.entries.last?.item.id == manualMovie.id,
                      "Already Watched item must stay at the end after cross-device history sync merge")
+        precondition(!WatchHistory.continueWatching(from: syncedAfterManual.entries).contains(where: { $0.item.id == manualMovie.id }),
+                     "Stale remote Continue Watching entry must NOT resurrect an Already Watched title into Up Next")
 
         // 9. HandoffPlaybackPayload preserves optional parent seriesItem and decodes legacy payloads cleanly
         let handoffWithSeries = HandoffPlaybackPayload(
@@ -1038,5 +1041,29 @@ enum DiscoveryCoverageTests {
         let decodedHandoff = try! JSONDecoder().decode(HandoffPlaybackPayload.self, from: encodedHandoff)
         precondition(decodedHandoff.seriesItem?.id == show.id && decodedHandoff.positionSeconds == 720,
                      "HandoffPlaybackPayload must round-trip parent seriesItem and timestamp")
+
+        // 10. Top Shelf openSection quick deep-link & recentLiveChannels curation in Activity-Only mode
+        let quickLiveURL = TopShelfPlayPayload.makeQuickURL(action: .openSection, section: .live)!
+        let decodedQuickLive = TopShelfPlayPayload.decode(from: quickLiveURL)
+        precondition(decodedQuickLive?.action == .openSection && decodedQuickLive?.section == .live,
+                     "Quick Jump openSection URL must round-trip target LibrarySection")
+        let recentCh = StreamItem(id: "live-recent-1", name: "beIN Sports 1 HD", streamID: "live-recent-1")
+        let liveCurated = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [],
+            favourites: [],
+            watchLater: [],
+            recentLiveChannels: [recentCh],
+            libraryItems: [:],
+            categories: [:],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { _, _ in nil },
+            topShelfContent: "personal"
+        )
+        precondition(liveCurated.entries.count == 1
+                     && liveCurated.entries[0].group == "live"
+                     && liveCurated.entries[0].isLive == true
+                     && liveCurated.entries[0].id == "Live-live-recent-1",
+                     "Activity-only Top Shelf must surface Recently Played Live channels in the Live Now group")
     }
 }

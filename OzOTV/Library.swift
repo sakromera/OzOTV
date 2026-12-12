@@ -1328,9 +1328,10 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
     var hiddenFromContinueWatching: Bool = false
     var watchedAt: Date
     var episodePositions: [String: Double] = [:]
+    var manuallyMarkedWatched: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions
+        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions, manuallyMarkedWatched
     }
 
     init(
@@ -1342,7 +1343,8 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         durationSeconds: Double,
         hiddenFromContinueWatching: Bool = false,
         watchedAt: Date,
-        episodePositions: [String: Double] = [:]
+        episodePositions: [String: Double] = [:],
+        manuallyMarkedWatched: Bool = false
     ) {
         self.section = section
         self.item = item
@@ -1353,6 +1355,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         self.hiddenFromContinueWatching = hiddenFromContinueWatching
         self.watchedAt = watchedAt
         self.episodePositions = episodePositions
+        self.manuallyMarkedWatched = manuallyMarkedWatched
     }
 
     init(from decoder: Decoder) throws {
@@ -1366,6 +1369,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         hiddenFromContinueWatching = try c.decodeIfPresent(Bool.self, forKey: .hiddenFromContinueWatching) ?? false
         watchedAt = try c.decode(Date.self, forKey: .watchedAt)
         episodePositions = try c.decodeIfPresent([String: Double].self, forKey: .episodePositions) ?? [:]
+        manuallyMarkedWatched = try c.decodeIfPresent(Bool.self, forKey: .manuallyMarkedWatched) ?? false
     }
 
     var id: String { "\(section.id)-\(item.id)" }
@@ -1572,8 +1576,8 @@ nonisolated enum WatchHistory {
         entries.filter { $0.id != id }
     }
 
-    /// Appends a manually marked "Already Watched" title to the end of watch history with a timestamp older than
-    /// real watched entries (yet newer than `clearedAt`) so it never pollutes the top of real watch history locally or after sync.
+    /// Appends a manually marked "Already Watched" title to the end of watch history with `watchedAt: now` and
+    /// `manuallyMarkedWatched = true` so it wins cross-device sync over stale unfinished progress while always sorting after real watch history.
     static func appendingAlreadyWatched(
         in entries: [WatchHistoryEntry],
         section: LibrarySection,
@@ -1585,14 +1589,7 @@ nonisolated enum WatchHistory {
         guard section == .movies || section == .series else { return entries }
         let entryID = "\(section.id)-\(item.id)"
         var remaining = entries.filter { $0.id != entryID }
-        let floorDate = (clearedAt ?? Date(timeIntervalSince1970: 0)).addingTimeInterval(1)
-        let oldestExisting = remaining.map(\.watchedAt).min()
-        let backdated: Date
-        if let oldestExisting {
-            backdated = max(floorDate, oldestExisting.addingTimeInterval(-60))
-        } else {
-            backdated = max(floorDate, now.addingTimeInterval(-86_400))
-        }
+        let effectiveDate = clearedAt.map { max(now, $0.addingTimeInterval(1)) } ?? now
         let completed = WatchHistoryEntry(
             section: section,
             item: item,
@@ -1601,7 +1598,8 @@ nonisolated enum WatchHistory {
             positionSeconds: 3600,
             durationSeconds: 3600,
             hiddenFromContinueWatching: true,
-            watchedAt: backdated
+            watchedAt: effectiveDate,
+            manuallyMarkedWatched: true
         )
         remaining.append(completed)
         return Array(remaining.prefix(limit))
@@ -1757,6 +1755,7 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
         case openTVGuide
         case openSearch
         case openHub
+        case openSection
     }
 
     let action: Action
@@ -1767,11 +1766,14 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
     var resumeSeconds: Double = 0
     var hubID: String? = nil
 
-    static func makeQuickURL(action: Action, hubID: String? = nil) -> URL? {
+    static func makeQuickURL(action: Action, section: LibrarySection? = nil, hubID: String? = nil) -> URL? {
         var components = URLComponents()
         components.scheme = "ozotv"
         components.host = "open"
         var items = [URLQueryItem(name: "quick", value: action.rawValue)]
+        if let section {
+            items.append(URLQueryItem(name: "section", value: section.id))
+        }
         if let hubID, !hubID.isEmpty {
             items.append(URLQueryItem(name: "hub", value: hubID))
         }
@@ -1780,8 +1782,8 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
     }
 
     func makeURL() -> URL? {
-        if action == .playSomething || action == .openTVGuide || action == .openSearch || action == .openHub {
-            return Self.makeQuickURL(action: action, hubID: hubID)
+        if action == .playSomething || action == .openTVGuide || action == .openSearch || action == .openHub || action == .openSection {
+            return Self.makeQuickURL(action: action, section: action == .openSection ? section : nil, hubID: hubID)
         }
         // Strip non-playback metadata so deep-link URLs and Keychain Top Shelf snapshots stay compact
         func slim(_ src: StreamItem) -> StreamItem {
@@ -1825,10 +1827,12 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
         if let quickRaw = components.queryItems?.first(where: { $0.name == "quick" })?.value,
            let quickAction = Action(rawValue: quickRaw) {
             let hub = components.queryItems?.first(where: { $0.name == "hub" })?.value
+            let secRaw = components.queryItems?.first(where: { $0.name == "section" })?.value
+            let resolvedSection = secRaw.flatMap { id in LibrarySection.allCases.first(where: { $0.id == id }) } ?? .movies
             return TopShelfPlayPayload(
                 action: quickAction,
-                section: .movies,
-                item: StreamItem(id: "quick-\(quickRaw)", name: quickRaw),
+                section: resolvedSection,
+                item: StreamItem(id: "quick-\(quickRaw)-\(resolvedSection.id)", name: quickRaw),
                 hubID: hub
             )
         }
@@ -2062,6 +2066,7 @@ nonisolated enum TopShelfCurator {
         continueWatching: [WatchHistoryEntry],
         favourites: [FavouriteEntry],
         watchLater: [WatchLaterEntry] = [],
+        recentLiveChannels: [StreamItem] = [],
         libraryItems: [LibrarySection: [StreamItem]],
         categories: [LibrarySection: [ProviderCategory]],
         hiddenCategoryKeys: Set<String>,
@@ -2120,7 +2125,7 @@ nonisolated enum TopShelfCurator {
 
         // Taste affinity: categories the user already watches, favourites, watch later, or seeded in onboarding
         var preferredCategoryKeys: Set<String> = Set(tasteProfile.seedCategoryKeys).union(tasteProfile.watchedCategoryKeys.keys)
-        let dismissedSet = Set(tasteProfile.dismissedItemIDs).union(tasteProfile.watchedItemIDs)
+        let dismissedSet = tasteProfile.hiddenVODEntryIDs
         for entry in continueWatching {
             if let catID = entry.item.categoryID {
                 preferredCategoryKeys.insert("\(entry.section.id)-\(catID)")
@@ -2268,25 +2273,33 @@ nonisolated enum TopShelfCurator {
             targets.append(TopShelfEnrichmentTarget(entryID: entryID, section: .series, item: seriesItem))
         }
 
-        // 1b. Live Now — Favourite Live TV channels (always shown in live group with EPG enrichment)
+        // 1b. Live Now — Recently Played Live channels first, then Favourite Live TV channels (deduped)
         let liveFavs = favourites.filter { $0.section == .live }
+        var liveCandidates: [(id: String, item: StreamItem, context: String)] = []
+        for ch in recentLiveChannels {
+            liveCandidates.append(("\(LibrarySection.live.id)-\(ch.id)", ch, liveNowLabel))
+        }
+        for fav in liveFavs {
+            liveCandidates.append((fav.id, fav.item, "\(liveNowLabel) · \(yourListLabel)"))
+        }
         var addedLive = 0
-        let liveLimit = 4
-        for fav in liveFavs where entries.count < maxItems && addedLive < liveLimit {
-            guard seenIDs.insert(fav.id).inserted else { continue }
-            _ = reserveTitle(fav.item.name)
-            let payload = TopShelfPlayPayload(action: .play, section: .live, item: fav.item)
+        let liveLimit = personalOnly ? 6 : 4
+        for cand in liveCandidates where entries.count < maxItems && addedLive < liveLimit {
+            guard !isHidden(cand.item, in: .live) else { continue }
+            guard seenIDs.insert(cand.id).inserted else { continue }
+            _ = reserveTitle(cand.item.name)
+            let payload = TopShelfPlayPayload(action: .play, section: .live, item: cand.item)
             guard let primaryURL = payload.makeURL() else { continue }
-            let catName = categoryName(for: fav.item, in: .live)
-            let tags = TopShelfEntry.inferQualityTags(from: fav.item.name)
+            let catName = categoryName(for: cand.item, in: .live)
+            let tags = TopShelfEntry.inferQualityTags(from: cand.item.name)
             entries.append(
                 TopShelfEntry(
-                    id: fav.id,
-                    title: TopShelfEntry.cleanDisplayTitle(fav.item.name),
-                    contextTitle: "\(liveNowLabel) · \(yourListLabel)",
+                    id: cand.id,
+                    title: TopShelfEntry.cleanDisplayTitle(cand.item.name),
+                    contextTitle: cand.context,
                     summary: catName ?? L10n.t("Live TV", language: language),
-                    artworkURL: fav.item.artwork,
-                    backdropURL: fav.item.backdrop,
+                    artworkURL: cand.item.artwork,
+                    backdropURL: cand.item.backdrop,
                     previewVideoURL: nil,
                     playURL: primaryURL,
                     displayURL: nil,
@@ -2301,7 +2314,7 @@ nonisolated enum TopShelfCurator {
                     group: "live"
                 )
             )
-            targets.append(TopShelfEnrichmentTarget(entryID: fav.id, section: .live, item: fav.item))
+            targets.append(TopShelfEnrichmentTarget(entryID: cand.id, section: .live, item: cand.item))
             addedLive += 1
         }
 
@@ -2686,6 +2699,7 @@ nonisolated struct TopShelfSnapshot: Codable, Hashable, Sendable {
     var style: String? = nil
     var languageCode: String? = nil
     var isKidsProfile: Bool? = nil
+    var showSmartRecommendations: Bool? = nil
 }
 
 nonisolated enum SharedTopShelfStore {
@@ -2800,9 +2814,24 @@ actor TopShelfArtworkResolver {
         let query: Query?
     }
 
-    func verifyReachableHTTPS(_ rawURL: URL?, session: URLSession = .shared) async -> URL? {
+    private static func pngDimensions(from header: Data) -> (width: Int, height: Int)? {
+        // PNG signature (8 bytes) + IHDR length/type (8 bytes) + width (4B BE) + height (4B BE) = 24 bytes
+        guard header.count >= 24 else { return nil }
+        let bytes = [UInt8](header.prefix(24))
+        guard bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 else { return nil }
+        let w = (Int(bytes[16]) << 24) | (Int(bytes[17]) << 16) | (Int(bytes[18]) << 8) | Int(bytes[19])
+        let h = (Int(bytes[20]) << 24) | (Int(bytes[21]) << 16) | (Int(bytes[22]) << 8) | Int(bytes[23])
+        guard w > 0, h > 0 else { return nil }
+        return (w, h)
+    }
+
+    func verifyReachableHTTPS(
+        _ rawURL: URL?,
+        rejectWideOrTinyLogo: Bool = false,
+        session: URLSession = .shared
+    ) async -> URL? {
         guard let safe = TopShelfEntry.headBoardSafeImageURL(rawURL) else { return nil }
-        let key = safe.absoluteString
+        let key = "\(safe.absoluteString)|\(rejectWideOrTinyLogo ? "logo" : "any")"
         if let cached = urlValidityCache[key] {
             return cached ? safe : nil
         }
@@ -2820,6 +2849,13 @@ actor TopShelfArtworkResolver {
         if mime.hasPrefix("text/html") || mime.hasPrefix("application/json") {
             urlValidityCache[key] = false
             return nil
+        }
+        if rejectWideOrTinyLogo, let dims = Self.pngDimensions(from: data) {
+            // Wide horizontal wordmarks or tiny logos get massively zoomed/cropped by HeadBoard's 2:3 `.poster` aspectFill
+            if dims.width > Int(Double(dims.height) * 1.4) || min(dims.width, dims.height) < 120 {
+                urlValidityCache[key] = false
+                return nil
+            }
         }
         urlValidityCache[key] = true
         return safe
@@ -2936,14 +2972,18 @@ actor TopShelfArtworkResolver {
         await withTaskGroup(of: (Int, URL?, URL?).self) { group in
             for (idx, entry) in entries.enumerated() {
                 group.addTask {
-                    let validBackdrop = await self.verifyReachableHTTPS(entry.backdropURL, session: session)
-                    var validArtwork = await self.verifyReachableHTTPS(entry.artworkURL, session: session)
-
                     let isLive = (entry.isLive == true) || entry.group == "live" || entry.id.hasPrefix("\(LibrarySection.live.id)-")
+                    let validBackdrop = await self.verifyReachableHTTPS(entry.backdropURL, session: session)
+                    var validArtwork = await self.verifyReachableHTTPS(
+                        entry.artworkURL,
+                        rejectWideOrTinyLogo: isLive,
+                        session: session
+                    )
+
                     if isLive {
                         if validArtwork == nil,
                            let logo = ChannelLogoCatalog.lookup(name: entry.title, in: logoIndex) {
-                            validArtwork = await self.verifyReachableHTTPS(logo, session: session)
+                            validArtwork = await self.verifyReachableHTTPS(logo, rejectWideOrTinyLogo: true, session: session)
                         }
                         return (idx, validArtwork, validBackdrop)
                     }
@@ -4308,7 +4348,12 @@ nonisolated enum UserLibrarySyncMerger {
         }
 
         let sorted = byID.values
-            .sorted { $0.watchedAt > $1.watchedAt }
+            .sorted { lhs, rhs in
+                if lhs.manuallyMarkedWatched != rhs.manuallyMarkedWatched {
+                    return !lhs.manuallyMarkedWatched
+                }
+                return lhs.watchedAt > rhs.watchedAt
+            }
             .prefix(limit)
         return (Array(sorted), effectiveClear)
     }
