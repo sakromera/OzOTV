@@ -1097,5 +1097,16 @@ enum DiscoveryCoverageTests {
         )
         precondition(topShelfNoGhost.entries.isEmpty,
                      "Completed or non-active VOD lastPlayed must never sneak into Top Shelf Up Next")
+
+        // 12. Live TV channel brand icon matcher for Top Shelf Live Now cards
+        let beinMatch = TopShelfArtworkResolver.matchChannelBrandQuery(for: "AR | beIN SPORTS 1 HD")
+        precondition(beinMatch?.term == "beIN SPORTS" && beinMatch?.cacheKey == "bein-sports",
+                     "beIN channel variants must resolve to official beIN SPORTS brand query")
+        let mbcMatch = TopShelfArtworkResolver.matchChannelBrandQuery(for: "AR: MBC 2 FHD")
+        precondition(mbcMatch?.term == "MBC Shahid",
+                     "MBC channel variants must resolve to MBC Shahid brand query")
+        let skyMatch = TopShelfArtworkResolver.matchChannelBrandQuery(for: "UK | Sky Sports Main Event 4K")
+        precondition(skyMatch?.term == "Sky Sports" && skyMatch?.country == "gb",
+                     "Sky Sports must query the UK store for official Sky Sports icon")
     }
 }

@@ -2801,8 +2801,25 @@ nonisolated enum SharedTopShelfStore {
 actor TopShelfArtworkResolver {
     static let shared = TopShelfArtworkResolver()
 
+    enum ImageAspectConstraint: String, Sendable {
+        case any
+        case portraitPoster
+        case squareIcon
+    }
+
     private var urlValidityCache: [String: Bool] = [:]
     private var rescuedPosterCache: [String: URL] = [:]
+    private var rescuedBrandIconCache: [String: URL] = [:]
+    private var negativeBrandIconKeys: Set<String> = []
+
+    private struct ITunesSearchResponse: Decodable {
+        struct AppResult: Decodable {
+            let trackName: String?
+            let artworkUrl512: String?
+            let primaryGenreName: String?
+        }
+        let results: [AppResult]?
+    }
 
     private struct TVMazeShowResponse: Decodable {
         struct ImageSet: Decodable {
@@ -2841,17 +2858,17 @@ actor TopShelfArtworkResolver {
 
     func verifyReachableHTTPS(
         _ rawURL: URL?,
-        requirePortraitPoster: Bool = false,
+        aspect: ImageAspectConstraint = .any,
         session: URLSession = .shared
     ) async -> URL? {
         guard let safe = TopShelfEntry.headBoardSafeImageURL(rawURL) else { return nil }
-        let key = "\(safe.absoluteString)|\(requirePortraitPoster ? "portrait" : "any")"
+        let key = "\(safe.absoluteString)|\(aspect.rawValue)"
         if let cached = urlValidityCache[key] {
             return cached ? safe : nil
         }
         var req = URLRequest(url: safe, timeoutInterval: 2.2)
-        // 32 KB covers PNG, JPEG EXIF/SOF, WebP, and GIF headers without downloading large files
-        req.setValue(requirePortraitPoster ? "bytes=0-32767" : "bytes=0-63", forHTTPHeaderField: "Range")
+        // 32 KB covers PNG, JPEG EXIF/SOF, WebP, and GIF headers without downloading full images
+        req.setValue(aspect == .any ? "bytes=0-63" : "bytes=0-32767", forHTTPHeaderField: "Range")
         req.setValue("OzOTV/3.0", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
@@ -2865,18 +2882,143 @@ actor TopShelfArtworkResolver {
             urlValidityCache[key] = false
             return nil
         }
-        if requirePortraitPoster {
-            // HeadBoard always renders `.poster` (2:3) with scaleAspectFill; reject square (1:1) & landscape (16:9) channel logos
-            // so they never zoom and clip inside Live Now cards.
-            guard let dims = Self.imageDimensions(from: data),
-                  Double(dims.height) >= Double(dims.width) * 1.15,
-                  min(dims.width, dims.height) >= 160 else {
-                urlValidityCache[key] = false
-                return nil
+        if aspect != .any, let dims = Self.imageDimensions(from: data) {
+            let ratio = Double(dims.width) / Double(dims.height)
+            switch aspect {
+            case .portraitPoster:
+                // Reject wide/landscape thumbnails (e.g. 16:9 episode frames) so `.poster` (2:3) cards never zoom 2.6x
+                if ratio > 0.92 || min(dims.width, dims.height) < 120 {
+                    urlValidityCache[key] = false
+                    return nil
+                }
+            case .squareIcon:
+                // Only accept true square (1:1) icons for `.square` Live Now cards; wide wordmarks fall through to brand icon lookup
+                if ratio > 1.25 || ratio < 0.80 || min(dims.width, dims.height) < 120 {
+                    urlValidityCache[key] = false
+                    return nil
+                }
+            case .any:
+                break
             }
         }
         urlValidityCache[key] = true
         return safe
+    }
+
+    /// Maps a raw IPTV Live TV channel name (e.g. "AR | beIN SPORTS 1 HD", "MBC 2 FHD") to an official App Store brand query.
+    nonisolated static func matchChannelBrandQuery(for channelName: String) -> (cacheKey: String, term: String, country: String, requireOverlap: Bool)? {
+        let lower = channelName.lowercased()
+        let curatedBrands: [(tokens: [String], key: String, term: String, country: String)] = [
+            (["bein sport", "bein xtra", "bein max", "bein 4k", "bein nba", "bein"], "bein-sports", "beIN SPORTS", "us"),
+            (["mbc", "shahid", "شاهد"], "mbc-shahid", "MBC Shahid", "us"),
+            (["osn"], "osn", "OSN+", "us"),
+            (["jazeera", "الجزيرة", "الجزيره"], "al-jazeera", "Al Jazeera", "us"),
+            (["arabiya", "العربية", "العربيه", "alhadath", "الحدث"], "al-arabiya", "Al Arabiya", "us"),
+            (["ssc", "thmanyah", "ثمانية"], "ssc-shahid", "MBC Shahid", "sa"),
+            (["ad sport", "abu dhabi", "أبو ظبي", "ابوظبي"], "adtv", "ADtv", "ae"),
+            (["alkass", "al kass", "الكأس", "الكاس"], "alkass", "Alkass", "qa"),
+            (["rotana", "روتانا"], "rotana", "Rotana On Demand", "us"),
+            (["on time", "ontime", "watch it", "dmc", "cbc", "alhayat"], "watch-it", "WATCH IT", "eg"),
+            (["dubai", "دبي", "awaan"], "dubai-tv", "Dubai Now", "ae"),
+            (["sky sport"], "sky-sports", "Sky Sports", "gb"),
+            (["sky news"], "sky-news", "Sky News", "gb"),
+            (["sky cinema", "sky movies", "sky atlantic", "sky "], "sky-uk", "Sky Go", "gb"),
+            (["espn"], "espn", "ESPN", "us"),
+            (["cnn"], "cnn", "CNN", "us"),
+            (["bbc"], "bbc", "BBC News", "us"),
+            (["fox sport"], "fox-sports", "FOX Sports", "us"),
+            (["fox news"], "fox-news", "Fox News", "us"),
+            (["dazn"], "dazn", "DAZN", "us"),
+            (["tnt sport", "bt sport"], "tnt-sports", "TNT Sports", "gb"),
+            (["disney"], "disney", "Disney+", "us"),
+            (["nat geo", "natgeo", "national geographic"], "natgeo", "National Geographic", "us"),
+            (["discovery"], "discovery", "Discovery+", "us"),
+            (["hbo", "cinemax"], "hbo-max", "Max", "us"),
+            (["starz"], "starzplay", "STARZPLAY", "us"),
+            (["paramount", "showtime"], "paramount", "Paramount+", "us"),
+            (["france 24", "france24"], "france24", "France 24", "us"),
+            (["euronews"], "euronews", "Euronews", "us"),
+            (["bloomberg"], "bloomberg", "Bloomberg", "us"),
+            (["cnbc"], "cnbc", "CNBC", "us"),
+            (["trt"], "trt", "TRT", "us"),
+            (["tod"], "tod", "TOD", "qa"),
+            (["cartoon network"], "cartoon-network", "Cartoon Network", "us"),
+            (["nickelodeon", "nick jr", "nicktoons"], "nickelodeon", "Nickelodeon", "us"),
+            (["netflix"], "netflix", "Netflix", "us"),
+            (["canal+", "canal plus"], "canal-plus", "myCANAL", "fr"),
+            (["abc "], "abc", "ABC", "us"),
+            (["nbc"], "nbc", "NBC", "us"),
+            (["cbs"], "cbs", "CBS", "us")
+        ]
+        for brand in curatedBrands {
+            if brand.tokens.contains(where: { lower.contains($0) }) {
+                return (brand.key, brand.term, brand.country, false)
+            }
+        }
+        // Generic brand extraction: strip IPTV prefixes, quality badges, and trailing channel numbers
+        let normalized = ChannelLogoCatalog.normalize(channelName)
+            .split(separator: " ")
+            .filter { token in
+                guard !token.isEmpty else { return false }
+                return !token.allSatisfy(\.isNumber)
+            }
+            .prefix(2)
+            .joined(separator: " ")
+        guard normalized.count >= 3 else { return nil }
+        return ("generic-\(normalized)", normalized, "us", true)
+    }
+
+    /// Resolves an official `512x512` padded `1:1` square HTTPS channel/network icon via Apple's iTunes Search API (`mzstatic.com`).
+    func resolveChannelBrandIconURL(
+        channelName: String,
+        session: URLSession = .shared
+    ) async -> URL? {
+        guard let spec = Self.matchChannelBrandQuery(for: channelName) else { return nil }
+        if let cached = rescuedBrandIconCache[spec.cacheKey] { return cached }
+        if negativeBrandIconKeys.contains(spec.cacheKey) { return nil }
+
+        var comps = URLComponents(string: "https://itunes.apple.com/search")
+        comps?.queryItems = [
+            URLQueryItem(name: "term", value: spec.term),
+            URLQueryItem(name: "entity", value: "software"),
+            URLQueryItem(name: "country", value: spec.country),
+            URLQueryItem(name: "limit", value: "5")
+        ]
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 3.5)
+        req.setValue("OzOTV/3.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(ITunesSearchResponse.self, from: data),
+              let results = decoded.results, !results.isEmpty else {
+            return nil
+        }
+
+        let allowedGenres: Set<String> = ["entertainment", "sports", "news", "photo & video", "lifestyle", "kids"]
+        let queryTokens = Set(spec.term.lowercased().split(separator: " ").map(String.init).filter { $0.count >= 2 })
+
+        let chosen = results.first { app in
+            guard let artStr = app.artworkUrl512, !artStr.isEmpty else { return false }
+            let genre = (app.primaryGenreName ?? "").lowercased()
+            let title = (app.trackName ?? "").lowercased()
+            if title.contains("hotel") || title.contains("airline") || title.contains("bank") {
+                return false
+            }
+            if spec.requireOverlap {
+                guard allowedGenres.contains(genre) else { return false }
+                return queryTokens.contains(where: { title.contains($0) })
+            }
+            return allowedGenres.contains(genre) || queryTokens.contains(where: { title.contains($0) })
+        } ?? (spec.requireOverlap ? nil : results.first(where: { !($0.artworkUrl512 ?? "").isEmpty }))
+
+        if let artStr = chosen?.artworkUrl512,
+           let artURL = TopShelfEntry.headBoardSafeImageURL(URL(string: artStr)) {
+            rescuedBrandIconCache[spec.cacheKey] = artURL
+            return artURL
+        }
+        negativeBrandIconKeys.insert(spec.cacheKey)
+        return nil
     }
 
     private static func cleanSearchSubject(_ raw: String) -> String {
@@ -2993,23 +3135,31 @@ actor TopShelfArtworkResolver {
                     let isLive = (entry.isLive == true) || entry.group == "live" || entry.id.hasPrefix("\(LibrarySection.live.id)-")
                     let validBackdrop = await self.verifyReachableHTTPS(
                         entry.backdropURL,
-                        requirePortraitPoster: isLive,
-                        session: session
-                    )
-                    var validArtwork = await self.verifyReachableHTTPS(
-                        entry.artworkURL,
-                        requirePortraitPoster: isLive,
+                        aspect: .any,
                         session: session
                     )
 
                     if isLive {
+                        var validArtwork = await self.verifyReachableHTTPS(
+                            entry.artworkURL,
+                            aspect: .squareIcon,
+                            session: session
+                        )
                         if validArtwork == nil,
                            let logo = ChannelLogoCatalog.lookup(name: entry.title, in: logoIndex) {
-                            validArtwork = await self.verifyReachableHTTPS(logo, requirePortraitPoster: true, session: session)
+                            validArtwork = await self.verifyReachableHTTPS(logo, aspect: .squareIcon, session: session)
+                        }
+                        if validArtwork == nil {
+                            validArtwork = await self.resolveChannelBrandIconURL(channelName: entry.title, session: session)
                         }
                         return (idx, validArtwork, validBackdrop)
                     }
 
+                    var validArtwork = await self.verifyReachableHTTPS(
+                        entry.artworkURL,
+                        aspect: .portraitPoster,
+                        session: session
+                    )
                     if validArtwork == nil {
                         let isSeries = entry.id.hasPrefix("\(LibrarySection.series.id)-")
                         validArtwork = await self.rescuePosterURL(

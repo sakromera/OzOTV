@@ -96,12 +96,12 @@ final class ContentProvider: TVTopShelfContentProvider {
             sections.append(col)
         }
 
-        // 2. Live Now (Recently Played Live + Favourite Live — uniform `.poster` card size with 2:3 Live fallback)
+        // 2. Live Now (Recently Played Live + Favourite Live — `.square` 608x608pt matches `.poster` height and fits 1:1 network icons with zero zoom)
         let liveNow = entries.filter { ($0.group ?? "") == "live" || $0.isLive == true }
         if let col = makeCollection(
             title: L10n.t("Live Now", language: language),
             entries: liveNow,
-            shape: .poster,
+            shape: .square,
             preferBackdrop: false,
             filterToHTTPSWhenPossible: false,
             fallbackURL: liveFallbackURL
@@ -175,8 +175,11 @@ final class ContentProvider: TVTopShelfContentProvider {
         let resolvedEntries: [TopShelfEntry]
         if filterToHTTPSWhenPossible {
             let withHTTPS = entries.filter {
-                TopShelfEntry.headBoardSafeImageURL($0.artworkURL) != nil
-                    || TopShelfEntry.headBoardSafeImageURL($0.backdropURL) != nil
+                if preferBackdrop {
+                    return TopShelfEntry.headBoardSafeImageURL($0.backdropURL) != nil
+                        || TopShelfEntry.headBoardSafeImageURL($0.artworkURL) != nil
+                }
+                return TopShelfEntry.headBoardSafeImageURL($0.artworkURL) != nil
             }
             guard !withHTTPS.isEmpty else { return nil }
             resolvedEntries = withHTTPS
@@ -185,13 +188,13 @@ final class ContentProvider: TVTopShelfContentProvider {
         }
 
         let items: [TVTopShelfSectionedItem] = resolvedEntries.map { entry in
+            // Never drop a 16:9 backdrop into a 2:3 `.poster` or 1:1 `.square` card — HeadBoard's scaleAspectFill would zoom it 1.8x–2.7x
             let preferredImage: URL?
             if preferBackdrop {
                 preferredImage = TopShelfEntry.headBoardSafeImageURL(entry.backdropURL)
                     ?? TopShelfEntry.headBoardSafeImageURL(entry.artworkURL)
             } else {
                 preferredImage = TopShelfEntry.headBoardSafeImageURL(entry.artworkURL)
-                    ?? TopShelfEntry.headBoardSafeImageURL(entry.backdropURL)
             }
             let effectiveImage = preferredImage ?? fallbackURL
             // Include a deterministic image-URL hash in the item identifier so tvOS HeadBoard immediately invalidates any previously cached fallback bitmap
@@ -423,13 +426,13 @@ final class ContentProvider: TVTopShelfContentProvider {
     }
 
     private static func imageCacheToken(for url: URL) -> String {
-        // FNV-1a 32-bit hash + v2 salt so HeadBoard immediately invalidates previously cached zoomed/stale bitmaps
+        // FNV-1a 32-bit hash + v3 salt so HeadBoard immediately invalidates previously cached zoomed/stale bitmaps
         var hash: UInt32 = 2_166_136_261
         for byte in url.absoluteString.utf8 {
             hash ^= UInt32(byte)
             hash &*= 16_777_619
         }
-        return "v2-" + String(hash, radix: 16)
+        return "v3-" + String(hash, radix: 16)
     }
 
     private static func cleanupLegacyCacheFiles() {
