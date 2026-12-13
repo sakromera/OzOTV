@@ -309,6 +309,8 @@ struct ContentView: View {
             appSettings: appSettings,
             onSettingsUpdated: { updated in
                 appSettings = updated
+                let effective = userStore.effectiveSettingsForProfile(updated)
+                userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
             }
         )
     }
@@ -321,6 +323,8 @@ struct ContentView: View {
             appSettings: appSettings,
             onSettingsUpdated: { updated in
                 appSettings = updated
+                let effective = userStore.effectiveSettingsForProfile(updated)
+                userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
             }
         )
     }
@@ -781,13 +785,11 @@ struct ContentView: View {
                                 focusedMyStuffPrimary = true
                             } else if !showingFavourites && !showingDownloads && !showingWatchHistory && !showingDiscover {
                                 let cwEntries = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
-                                let upNextIDs = Set(userStore.newEpisodeAlerts.map { "\(LibrarySection.series.id)-\($0.seriesID)" })
-                                    .union(cwEntries.map(\.id))
                                 let fallback: HomeFocusTarget? = {
-                                    if let alert = userStore.newEpisodeAlerts.first { return .recommendation("newep-\(alert.seriesID)") }
+                                    if let alert = userStore.activeNewEpisodeAlerts.first { return .recommendation("newep-\(alert.seriesID)") }
                                     if let cw = cwEntries.first { return .continueWatching(cw.id) }
                                     if let live = userStore.liveNowChannels(in: store, limit: 1).first { return .recentLive(live.id) }
-                                    if let fav = userStore.myListVOD(excluding: upNextIDs).first { return .favourite(fav.id) }
+                                    if let fav = userStore.myListVOD.first { return .favourite(fav.id) }
                                     if let dl = downloadManager.downloads.first { return .downloadItem(dl.id) }
                                     return nil
                                 }()
@@ -2501,7 +2503,7 @@ struct ContentView: View {
     }
 
     private var homeScreen: some View {
-        let newAlerts = userStore.newEpisodeAlerts
+        let newAlerts = userStore.activeNewEpisodeAlerts
         let newAlertSeriesIDs = Set(newAlerts.map(\.seriesID))
         let rawContinueEntries = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
         // Deduplicate: series already highlighted with a New Episode card in Up Next don't appear a second time
@@ -2509,14 +2511,12 @@ struct ContentView: View {
             !(entry.section == .series && newAlertSeriesIDs.contains(entry.item.id))
         }
         let upNextCount = newAlerts.count + continueEntries.count
-        let upNextIDs = Set(newAlerts.map { "\(LibrarySection.series.id)-\($0.seriesID)" })
-            .union(rawContinueEntries.map(\.id))
 
         // Unified Live Now (Recently Played Live + Favourite Live, strictly deduplicated)
         let liveNow = userStore.liveNowChannels(in: store, limit: 14)
 
-        // Unified My List (merged Watch Later + non-live Favourites, excluding anything already in Up Next)
-        let myListEntries = userStore.myListVOD(excluding: upNextIDs)
+        // Unified My List (all saved Movies & Series — consistent across Home, My Stuff, Top Shelf, and iOS)
+        let myListEntries = userStore.myListVOD
 
         let hasAnyActivity = upNextCount > 0
             || !liveNow.isEmpty
@@ -3428,7 +3428,9 @@ struct ContentView: View {
     }
 
     private var myStuffScreen: some View {
-        ScrollView(.vertical) {
+        let myListVODEntries = userStore.myListVOD
+        let favLiveEntries = userStore.favouriteLiveChannels
+        return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 32) {
                 HStack(spacing: 18) {
                     Text(t("My Stuff"))
@@ -3438,7 +3440,7 @@ struct ContentView: View {
                         showingMyStuff = false
                         showingFavourites = true
                     } label: {
-                        Label("\(t("My List")) (\(userStore.favourites.count))", systemImage: "bookmark.fill")
+                        Label("\(t("My List")) (\(myListVODEntries.count))", systemImage: "bookmark.fill")
                             .font(.system(size: 26, weight: .semibold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
@@ -3536,14 +3538,20 @@ struct ContentView: View {
                         .focusSection()
                     }
 
-                    if !userStore.favourites.isEmpty {
+                    if !myListVODEntries.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            Label(t("My List"), systemImage: "bookmark.fill")
-                                .font(.system(size: 36, weight: .bold, design: .rounded))
+                            HStack(alignment: .firstTextBaseline) {
+                                Label(t("My List"), systemImage: "bookmark.fill")
+                                    .font(.system(size: 36, weight: .bold, design: .rounded))
+                                Spacer()
+                                Text(tf(myListVODEntries.count == 1 ? "{1} title" : "{1} titles", myListVODEntries.count.formatted()))
+                                    .font(.system(size: 25, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.65))
+                            }
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 24) {
-                                    ForEach(userStore.favourites.prefix(24)) { fav in
-                                        let queue = userStore.favourites.filter { $0.section == fav.section }.map(\.item)
+                                    ForEach(myListVODEntries.prefix(24)) { fav in
+                                        let queue = myListVODEntries.filter { $0.section == fav.section }.map(\.item)
                                         Button {
                                             select(fav.item, in: fav.section, queue: queue)
                                         } label: {
@@ -3552,9 +3560,9 @@ struct ContentView: View {
                                                 section: fav.section,
                                                 isFavourite: true,
                                                 progress: userStore.historyEntry(for: fav.item.id, in: fav.section)?.progress,
-                                                posterHeight: fav.section == .live ? 165 : 270
+                                                posterHeight: 285
                                             )
-                                            .frame(width: fav.section == .live ? 260 : 205)
+                                            .frame(width: 226)
                                         }
                                         .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
                                         .contextMenu {
@@ -3562,6 +3570,49 @@ struct ContentView: View {
                                                 toggleFavourite(fav.item, in: fav.section)
                                             } label: {
                                                 Label(t("Remove from My List"), systemImage: "bookmark.slash")
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 22)
+                                .padding(.horizontal, 18)
+                            }
+                            .scrollClipDisabled()
+                        }
+                        .focusSection()
+                    }
+
+                    if !favLiveEntries.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Label(t("Live TV"), systemImage: "dot.radiowaves.left.and.right")
+                                    .font(.system(size: 36, weight: .bold, design: .rounded))
+                                Spacer()
+                                Text("\(favLiveEntries.count)")
+                                    .font(.system(size: 25, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.65))
+                            }
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 24) {
+                                    ForEach(favLiveEntries.prefix(24)) { fav in
+                                        let queue = favLiveEntries.map(\.item)
+                                        Button {
+                                            select(fav.item, in: .live, queue: queue)
+                                        } label: {
+                                            StreamCard(
+                                                item: fav.item,
+                                                section: .live,
+                                                isFavourite: true,
+                                                posterHeight: 165
+                                            )
+                                            .frame(width: 280)
+                                        }
+                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                        .contextMenu {
+                                            Button(role: .destructive) {
+                                                toggleFavourite(fav.item, in: .live)
+                                            } label: {
+                                                Label(t("Remove from Favourites"), systemImage: "heart.slash")
                                             }
                                         }
                                     }
@@ -3923,7 +3974,7 @@ struct ContentView: View {
     }
 
     private var favouritesScreen: some View {
-        let favouriteEntries = userStore.favourites
+        let favouriteEntries = userStore.myListVOD
 
         return VStack(alignment: .leading, spacing: 24) {
             HStack(spacing: 18) {

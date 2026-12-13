@@ -2080,7 +2080,7 @@ nonisolated enum TopShelfCurator {
         categories: [LibrarySection: [ProviderCategory]],
         hiddenCategoryKeys: Set<String>,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?,
-        maxItems: Int = 18,
+        maxItems: Int = 24,
         language: AppLanguage = .english,
         topShelfContent: String = "featured",
         restrictToFamilySafe: Bool = false,
@@ -2091,6 +2091,9 @@ nonisolated enum TopShelfCurator {
         var entries: [TopShelfEntry] = []
         var targets: [TopShelfEnrichmentTarget] = []
         var seenIDs: Set<String> = []
+        var seenContinueIDs: Set<String> = []
+        var seenLiveIDs: Set<String> = []
+        var seenMyListIDs: Set<String> = []
         var seenTitles: Set<String> = []
 
         var categoryNameMap: [LibrarySection: [String: String]] = [:]
@@ -2153,13 +2156,14 @@ nonisolated enum TopShelfCurator {
 
         if var last = lastPlayed {
             let inferredLive = (last.isLive == true) || last.id.hasPrefix("\(LibrarySection.live.id)-")
-            // Only promote a VOD lastPlayed into Up Next if it is an active Continue Watching item (never completed/dismissed/1s ghost)
-            let includeLast = inferredLive || (!dismissedSet.contains(last.id) && continueWatching.contains(where: { $0.id == last.id }))
-            if includeLast {
+            // Only honor device-local lastPlayed for Live TV; VOD Up Next comes exclusively from synced continueWatching
+            // so stale device-local VOD entries never hijack slot #1 ahead of synced Watch History.
+            if inferredLive {
                 seenIDs.insert(last.id)
+                seenLiveIDs.insert(last.id)
                 _ = reserveTitle(last.title)
-                last.isLive = inferredLive
-                last.group = inferredLive ? "live" : "continue"
+                last.isLive = true
+                last.group = "live"
                 if let (sec, item) = lookupItem(entryID: last.id) {
                     if let catID = item.categoryID {
                         preferredCategoryKeys.insert("\(sec.id)-\(catID)")
@@ -2168,27 +2172,21 @@ nonisolated enum TopShelfCurator {
                     if last.backdropURL == nil { last.backdropURL = item.backdrop }
                     if last.categoryName == nil { last.categoryName = categoryName(for: item, in: sec) }
                     if last.ratingText == nil { last.ratingText = TopShelfEntry.formatRating(item.rating) }
-                    last.isLive = (sec == .live)
-                    last.group = (sec == .live) ? "live" : "continue"
+                    last.isLive = true
+                    last.group = "live"
                     if last.qualityTags == nil {
                         let tags = TopShelfEntry.inferQualityTags(from: item.name)
                         if !tags.isEmpty { last.qualityTags = tags }
                     }
                     if last.releaseYear == nil { last.releaseYear = TopShelfEntry.inferReleaseYear(from: item.name) }
-                    if let matchingHistory = continueWatching.first(where: { $0.id == last.id }) {
-                        last.playbackProgress = matchingHistory.progress
-                        last.contextTitle = "\(continueLabel) · \(matchingHistory.subtitle.uppercased())"
-                    } else if sec == .live {
-                        last.contextTitle = liveNowLabel
-                    }
+                    last.contextTitle = liveNowLabel
                     targets.append(TopShelfEnrichmentTarget(entryID: last.id, section: sec, item: item))
                 } else {
-                    // Ensure cold-start lastPlayed (before catalog finishes loading) is still queued for HTTPS artwork rescue
-                    let fallbackSec: LibrarySection = inferredLive ? .live : (last.id.hasPrefix("\(LibrarySection.series.id)-") ? .series : .movies)
-                    let rawID = String(last.id.dropFirst("\(fallbackSec.id)-".count))
+                    // Ensure cold-start Live lastPlayed (before catalog finishes loading) is still queued for artwork rescue
+                    let rawID = String(last.id.dropFirst("\(LibrarySection.live.id)-".count))
                     targets.append(TopShelfEnrichmentTarget(
                         entryID: last.id,
-                        section: fallbackSec,
+                        section: .live,
                         item: StreamItem(id: rawID, name: last.title, streamID: rawID, artwork: last.artworkURL, backdrop: last.backdropURL)
                     ))
                 }
@@ -2197,11 +2195,53 @@ nonisolated enum TopShelfCurator {
         }
 
         let personalOnly = topShelfContent == "personal"
-        let continueLimit = min(4, maxItems)
+        let continueLimit = min(8, maxItems)
+        var addedContinue = 0
 
-        // 1. Up Next — Continue Watching + New Episode Radar alerts
-        for entry in continueWatching where entries.count < continueLimit {
-            guard seenIDs.insert(entry.id).inserted else { continue }
+        // 1a. New Episode Radar alerts first in Up Next (exact same order & dedup as Home Up Next)
+        let newEpBadge = L10n.t("NEW EPISODE", language: language)
+        for hint in newEpisodeHints where entries.count < maxItems && addedContinue < continueLimit {
+            let entryID = "\(LibrarySection.series.id)-\(hint.seriesID)"
+            guard !dismissedSet.contains(entryID) else { continue }
+            guard let seriesItem = (libraryItems[.series] ?? []).first(where: { $0.id == hint.seriesID }) else { continue }
+            guard seenContinueIDs.insert(entryID).inserted else { continue }
+            seenIDs.insert(entryID)
+            _ = reserveTitle(seriesItem.name)
+            let payload = TopShelfPlayPayload(action: .openSeries, section: .series, item: seriesItem)
+            guard let primaryURL = payload.makeURL() else { continue }
+            let catName = categoryName(for: seriesItem, in: .series)
+            entries.append(
+                TopShelfEntry(
+                    id: entryID,
+                    title: TopShelfEntry.cleanDisplayTitle(seriesItem.name),
+                    contextTitle: "\(newEpBadge) · +\(hint.newCount)",
+                    summary: "+\(hint.newCount) \(L10n.t("New Episodes", language: language))",
+                    artworkURL: seriesItem.artwork,
+                    backdropURL: seriesItem.backdrop,
+                    previewVideoURL: nil,
+                    playURL: primaryURL,
+                    displayURL: primaryURL,
+                    snapshotJPEG: nil,
+                    genre: catName,
+                    releaseYear: TopShelfEntry.inferReleaseYear(from: seriesItem.name),
+                    ratingText: TopShelfEntry.formatRating(seriesItem.rating),
+                    categoryName: catName,
+                    statusText: "+\(hint.newCount) \(L10n.t("NEW", language: language))",
+                    qualityTags: nil,
+                    isLive: false,
+                    playbackProgress: nil,
+                    group: "continue"
+                )
+            )
+            targets.append(TopShelfEnrichmentTarget(entryID: entryID, section: .series, item: seriesItem))
+            addedContinue += 1
+        }
+
+        // 1b. Up Next — Continue Watching (canonical synced Watch History order, independent of Live count)
+        for entry in continueWatching where entries.count < maxItems && addedContinue < continueLimit {
+            guard !dismissedSet.contains(entry.id) else { continue }
+            guard seenContinueIDs.insert(entry.id).inserted else { continue }
+            seenIDs.insert(entry.id)
             _ = reserveTitle(entry.item.name)
             let payload = TopShelfPlayPayload(
                 action: .play,
@@ -2248,45 +2288,10 @@ nonisolated enum TopShelfCurator {
                 )
             )
             targets.append(TopShelfEnrichmentTarget(entryID: entry.id, section: entry.section, item: entry.item))
+            addedContinue += 1
         }
 
-        // 1a. New Episode Radar alerts promoted into Up Next
-        let newEpBadge = L10n.t("NEW EPISODE", language: language)
-        for hint in newEpisodeHints where entries.count < maxItems {
-            let entryID = "\(LibrarySection.series.id)-\(hint.seriesID)"
-            guard let seriesItem = (libraryItems[.series] ?? []).first(where: { $0.id == hint.seriesID }) else { continue }
-            guard seenIDs.insert(entryID).inserted else { continue }
-            _ = reserveTitle(seriesItem.name)
-            let payload = TopShelfPlayPayload(action: .openSeries, section: .series, item: seriesItem)
-            guard let primaryURL = payload.makeURL() else { continue }
-            let catName = categoryName(for: seriesItem, in: .series)
-            entries.append(
-                TopShelfEntry(
-                    id: entryID,
-                    title: TopShelfEntry.cleanDisplayTitle(seriesItem.name),
-                    contextTitle: "\(newEpBadge) · +\(hint.newCount)",
-                    summary: "+\(hint.newCount) \(L10n.t("New Episodes", language: language))",
-                    artworkURL: seriesItem.artwork,
-                    backdropURL: seriesItem.backdrop,
-                    previewVideoURL: nil,
-                    playURL: primaryURL,
-                    displayURL: primaryURL,
-                    snapshotJPEG: nil,
-                    genre: catName,
-                    releaseYear: TopShelfEntry.inferReleaseYear(from: seriesItem.name),
-                    ratingText: TopShelfEntry.formatRating(seriesItem.rating),
-                    categoryName: catName,
-                    statusText: "+\(hint.newCount) \(L10n.t("NEW", language: language))",
-                    qualityTags: nil,
-                    isLive: false,
-                    playbackProgress: nil,
-                    group: "continue"
-                )
-            )
-            targets.append(TopShelfEnrichmentTarget(entryID: entryID, section: .series, item: seriesItem))
-        }
-
-        // 1b. Live Now — Recently Played Live channels first, then Favourite Live TV channels (deduped)
+        // 1c. Live Now — Recently Played Live channels first, then Favourite Live TV channels (deduped)
         let liveFavs = favourites.filter { $0.section == .live }
         var liveCandidates: [(id: String, item: StreamItem, context: String)] = []
         for ch in recentLiveChannels {
@@ -2295,11 +2300,12 @@ nonisolated enum TopShelfCurator {
         for fav in liveFavs {
             liveCandidates.append((fav.id, fav.item, "\(liveNowLabel) · \(yourListLabel)"))
         }
-        var addedLive = 0
-        let liveLimit = personalOnly ? 6 : 4
+        var addedLive = seenLiveIDs.count
+        let liveLimit = personalOnly ? 8 : 6
         for cand in liveCandidates where entries.count < maxItems && addedLive < liveLimit {
             guard !isHidden(cand.item, in: .live) else { continue }
-            guard seenIDs.insert(cand.id).inserted else { continue }
+            guard seenLiveIDs.insert(cand.id).inserted else { continue }
+            seenIDs.insert(cand.id)
             _ = reserveTitle(cand.item.name)
             let payload = TopShelfPlayPayload(action: .play, section: .live, item: cand.item)
             guard let primaryURL = payload.makeURL() else { continue }
@@ -2331,11 +2337,12 @@ nonisolated enum TopShelfCurator {
             addedLive += 1
         }
 
-        // 1c. Watch Later
-        let watchLaterLimit = personalOnly ? min(6, maxItems) : min(3, maxItems)
+        // 1d. Legacy Watch Later (kept for backwards-compatible snapshots; unified My List mirrors Home & My Stuff)
+        let watchLaterLimit = min(12, maxItems)
         var addedWatchLater = 0
         for saved in watchLater where entries.count < maxItems && addedWatchLater < watchLaterLimit {
-            guard seenIDs.insert(saved.id).inserted else { continue }
+            guard seenMyListIDs.insert(saved.id).inserted else { continue }
+            seenIDs.insert(saved.id)
             _ = reserveTitle(saved.item.name)
             let action: TopShelfPlayPayload.Action = saved.section == .series ? .openSeries : .openMovie
             let payload = TopShelfPlayPayload(action: action, section: saved.section, item: saved.item)
@@ -2369,11 +2376,12 @@ nonisolated enum TopShelfCurator {
             addedWatchLater += 1
         }
 
-        // 2. Non-Live Favourites
-        let favouriteLimit = personalOnly ? min(6, maxItems) : min(3, maxItems)
+        // 2. My List — Non-Live Favourites (never hidden just because a title is also in Up Next)
+        let favouriteLimit = min(12, maxItems)
         var addedFavourites = 0
         for fav in favourites where fav.section != .live && entries.count < maxItems && addedFavourites < favouriteLimit {
-            guard seenIDs.insert(fav.id).inserted else { continue }
+            guard seenMyListIDs.insert(fav.id).inserted else { continue }
+            seenIDs.insert(fav.id)
             _ = reserveTitle(fav.item.name)
             let action: TopShelfPlayPayload.Action = fav.section == .series ? .openSeries : .play
             let payload = TopShelfPlayPayload(action: action, section: fav.section, item: fav.item)
@@ -2779,7 +2787,7 @@ nonisolated enum SharedTopShelfStore {
     /// Deterministically merges previously verified HTTPS artwork into newly curated entries so progress ticks or relaunches never revert to raw `http://` URLs.
     static func carryForwardVerifiedArtwork(into entries: [TopShelfEntry], from previous: TopShelfSnapshot?) -> [TopShelfEntry] {
         guard let previous, !previous.items.isEmpty else { return entries }
-        let prevByID = Dictionary(uniqueKeysWithValues: previous.items.map { ($0.id, $0) })
+        let prevByID = Dictionary(previous.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return entries.map { entry in
             guard let old = prevByID[entry.id] else { return entry }
             var copy = entry
@@ -2826,6 +2834,7 @@ actor TopShelfArtworkResolver {
             let original: String?
             let medium: String?
         }
+        let name: String?
         let image: ImageSet?
     }
 
@@ -3034,6 +3043,21 @@ actor TopShelfArtworkResolver {
         return cleaned
     }
 
+    private static func titlesOverlap(_ query: String, _ candidate: String) -> Bool {
+        let stopWords: Set<String> = ["the", "and", "for", "of", "in", "on", "to", "at", "by", "from", "film", "movie", "series", "tv", "فيلم", "مسلسل"]
+        func tokens(_ s: String) -> Set<String> {
+            Set(
+                s.lowercased()
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { $0.count >= 2 && !stopWords.contains($0) }
+            )
+        }
+        let q = tokens(query)
+        let c = tokens(candidate)
+        guard !q.isEmpty, !c.isEmpty else { return false }
+        return !q.isDisjoint(with: c)
+    }
+
     func rescuePosterURL(
         title: String,
         isSeries: Bool,
@@ -3059,14 +3083,15 @@ actor TopShelfArtworkResolver {
                 fallbackTitle: clean,
                 preferredYear: releaseYear.map(String.init)
                ),
-               let verified = await verifyReachableHTTPS(parsed.artwork, session: session) {
+               Self.titlesOverlap(clean, parsed.title),
+               let verified = await verifyReachableHTTPS(parsed.artwork, aspect: .portraitPoster, session: session) {
                 rescuedPosterCache[cacheKey] = verified
                 return verified
             }
         }
 
-        // 2. TVMaze Show Lookup (strong coverage for English & international series)
-        if isSeries || !MediaInfoParser.containsArabic(clean) {
+        // 2. TVMaze Show Lookup (strictly for TV series, requiring title overlap so unrelated shows never replace a poster)
+        if isSeries {
             var comps = URLComponents(string: "https://api.tvmaze.com/singlesearch/shows")
             comps?.queryItems = [URLQueryItem(name: "q", value: clean)]
             if let mazeURL = comps?.url {
@@ -3075,15 +3100,16 @@ actor TopShelfArtworkResolver {
                 if let (data, resp) = try? await session.data(for: req),
                    (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
                    let show = try? JSONDecoder().decode(TVMazeShowResponse.self, from: data),
+                   Self.titlesOverlap(clean, show.name ?? ""),
                    let rawImg = show.image?.original ?? show.image?.medium,
-                   let verified = await verifyReachableHTTPS(URL(string: rawImg), session: session) {
+                   let verified = await verifyReachableHTTPS(URL(string: rawImg), aspect: .portraitPoster, session: session) {
                     rescuedPosterCache[cacheKey] = verified
                     return verified
                 }
             }
         }
 
-        // 3. Wikipedia MediaWiki `pageimages` with `pilicense=any` (covers Arabic series/movies like الحشاشين & ولاد رزق + global titles)
+        // 3. Wikipedia MediaWiki `pageimages` with `pilicense=any` (requires title overlap + portrait aspect)
         let isArabic = MediaInfoParser.containsArabic(clean)
         let wikiHost = isArabic ? "ar.wikipedia.org" : "en.wikipedia.org"
         let qualifiedQuery = isArabic
@@ -3110,9 +3136,10 @@ actor TopShelfArtworkResolver {
                   let pages = decoded.query?.pages?.values else { continue }
             let ordered = pages.sorted { ($0.index ?? 999) < ($1.index ?? 999) }
             for page in ordered {
+                guard Self.titlesOverlap(clean, page.title ?? "") else { continue }
                 if let thumb = page.thumbnail?.source,
                    let parsedURL = StreamItem.parseArtworkURL(thumb),
-                   let verified = await verifyReachableHTTPS(parsedURL, session: session) {
+                   let verified = await verifyReachableHTTPS(parsedURL, aspect: .portraitPoster, session: session) {
                     rescuedPosterCache[cacheKey] = verified
                     return verified
                 }

@@ -11,7 +11,7 @@ final class ContentProvider: TVTopShelfContentProvider {
         let style = snapshot?.style ?? "poster"
         let isKids = snapshot?.isKidsProfile ?? false
         let showSmartRecs = snapshot?.showSmartRecommendations ?? false
-        let rawEntries = Array((snapshot?.items ?? []).prefix(18))
+        let rawEntries = Array((snapshot?.items ?? []).prefix(24))
 
         // tvOS HeadBoard enforces ATS (HTTPS) for remote images and reads local files only from Bundle.main.
         let bundledFallbackURL = Bundle.main.url(forResource: "TopShelfWelcome", withExtension: "jpg")
@@ -86,6 +86,7 @@ final class ContentProvider: TVTopShelfContentProvider {
         // 1. Up Next (Continue Watching + New Episodes)
         let upNext = entries.filter { ($0.group ?? "") == "continue" && $0.isLive != true }
         if let col = makeCollection(
+            sectionKey: "upnext",
             title: L10n.t("Up Next", language: language),
             entries: upNext,
             shape: .poster,
@@ -99,6 +100,7 @@ final class ContentProvider: TVTopShelfContentProvider {
         // 2. Live Now (Recently Played Live + Favourite Live — `.square` 608x608pt matches `.poster` height and fits 1:1 network icons with zero zoom)
         let liveNow = entries.filter { ($0.group ?? "") == "live" || $0.isLive == true }
         if let col = makeCollection(
+            sectionKey: "live",
             title: L10n.t("Live Now", language: language),
             entries: liveNow,
             shape: .square,
@@ -109,7 +111,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             sections.append(col)
         }
 
-        // 3. My List (merged Watch Later + non-live Favourites, deduped preserving order)
+        // 3. My List (merged Watch Later + non-live Favourites, deduped preserving order — never drop saved items lacking HTTPS art)
         var seenMyList: Set<String> = []
         let myList = entries.filter { entry in
             let g = entry.group ?? ""
@@ -117,11 +119,12 @@ final class ContentProvider: TVTopShelfContentProvider {
             return seenMyList.insert(entry.id).inserted
         }
         if let col = makeCollection(
+            sectionKey: "mylist",
             title: L10n.t("My List", language: language),
             entries: myList,
             shape: .poster,
             preferBackdrop: false,
-            filterToHTTPSWhenPossible: true,
+            filterToHTTPSWhenPossible: false,
             fallbackURL: fallbackURL
         ) {
             sections.append(col)
@@ -134,6 +137,7 @@ final class ContentProvider: TVTopShelfContentProvider {
                 return g == "picked" || g == "featured"
             }
             if let col = makeCollection(
+                sectionKey: "picked",
                 title: L10n.t("Picked for You", language: language),
                 entries: picked,
                 shape: .poster,
@@ -162,6 +166,7 @@ final class ContentProvider: TVTopShelfContentProvider {
     }
 
     private static func makeCollection(
+        sectionKey: String,
         title: String,
         entries: [TopShelfEntry],
         shape: TVTopShelfSectionedItem.ImageShape,
@@ -197,8 +202,9 @@ final class ContentProvider: TVTopShelfContentProvider {
                 preferredImage = TopShelfEntry.headBoardSafeImageURL(entry.artworkURL)
             }
             let effectiveImage = preferredImage ?? fallbackURL
-            // Include a deterministic image-URL hash in the item identifier so tvOS HeadBoard immediately invalidates any previously cached fallback bitmap
-            let itemID = effectiveImage.map { "\(entry.id)#\(Self.imageCacheToken(for: $0))" } ?? entry.id
+            // Prefix with sectionKey so an item in both Up Next & My List never collides in HeadBoard, and hash image URL for instant cache busting
+            let baseID = "\(sectionKey)::\(entry.id)"
+            let itemID = effectiveImage.map { "\(baseID)#\(Self.imageCacheToken(for: $0))" } ?? baseID
             let item = TVTopShelfSectionedItem(identifier: itemID)
             if entry.isLive == true,
                let liveShow = entry.statusText,
@@ -370,11 +376,13 @@ final class ContentProvider: TVTopShelfContentProvider {
             return lart > rart
         }
 
-        let httpsSlides = ordered.filter {
+        var seenCarouselIDs: Set<String> = []
+        let dedupedOrdered = ordered.filter { seenCarouselIDs.insert($0.id).inserted }
+        let httpsSlides = dedupedOrdered.filter {
             TopShelfEntry.headBoardSafeImageURL($0.backdropURL) != nil
                 || TopShelfEntry.headBoardSafeImageURL($0.artworkURL) != nil
         }
-        let chosenSlides = Array((httpsSlides.isEmpty ? ordered : httpsSlides).prefix(7))
+        let chosenSlides = Array((httpsSlides.isEmpty ? dedupedOrdered : httpsSlides).prefix(7))
 
         var carouselItems: [TVTopShelfCarouselItem] = []
         for entry in chosenSlides {

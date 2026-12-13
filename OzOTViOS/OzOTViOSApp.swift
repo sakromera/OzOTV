@@ -1048,16 +1048,14 @@ private struct IOSRootView: View {
                             .padding(.horizontal)
                         }
 
-                        let newAlerts = userStore.newEpisodeAlerts
+                        let newAlerts = userStore.activeNewEpisodeAlerts
                         let newAlertSeriesIDs = Set(newAlerts.map(\.seriesID))
                         let rawContinue = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
                         let dedupedContinue = rawContinue.filter { entry in
                             !(entry.section == .series && newAlertSeriesIDs.contains(entry.item.id))
                         }
-                        let upNextIDs = Set(newAlerts.map { "\(LibrarySection.series.id)-\($0.seriesID)" })
-                            .union(rawContinue.map(\.id))
                         let liveNow = userStore.liveNowChannels(in: store, limit: 14)
-                        let myListEntries = userStore.myListVOD(excluding: upNextIDs)
+                        let myListEntries = userStore.myListVOD
 
                         if !newAlerts.isEmpty || !dedupedContinue.isEmpty {
                             upNextShelf(newAlerts: newAlerts, continueEntries: dedupedContinue)

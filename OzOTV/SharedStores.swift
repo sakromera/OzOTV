@@ -2094,8 +2094,13 @@ final class UserLibraryStore {
     @ObservationIgnored private var recommendationTask: Task<Void, Never>?
 
     var continueWatching: [WatchHistoryEntry] {
-        let watched = Set(tasteProfile.watchedItemIDs)
-        return WatchHistory.continueWatching(from: watchHistory).filter { !watched.contains($0.id) }
+        let hidden = tasteProfile.hiddenVODEntryIDs
+        return WatchHistory.continueWatching(from: watchHistory).filter { !hidden.contains($0.id) }
+    }
+
+    var activeNewEpisodeAlerts: [NewEpisodeAlert] {
+        let hidden = tasteProfile.hiddenVODEntryIDs
+        return newEpisodeAlerts.filter { !hidden.contains("\(LibrarySection.series.id)-\($0.seriesID)") }
     }
 
     /// Unified Live Now list (Recently Played Live first, then Favourite Live, strictly deduplicated).
@@ -2120,9 +2125,23 @@ final class UserLibraryStore {
         return ordered
     }
 
-    /// Unified My List for Movies & Series (excluding live channels and any IDs already shown in Up Next).
-    func myListVOD(excluding excludedIDs: Set<String> = []) -> [FavouriteEntry] {
-        favourites.filter { $0.section != .live && !excludedIDs.contains($0.id) }
+    /// Unified My List for Movies & Series — consistent across Home, My Stuff, Top Shelf, and iOS.
+    var myListVOD: [FavouriteEntry] {
+        favourites.filter { $0.section != .live }
+    }
+
+    /// Bookmarked Live TV channels (surfaced in Live Now on Home/Top Shelf and Favourite Channels in My Stuff).
+    var favouriteLiveChannels: [FavouriteEntry] {
+        favourites.filter { $0.section == .live }
+    }
+
+    private func pruneStaleLastPlayed() {
+        guard let last = lastPlayed else { return }
+        let isLive = (last.isLive == true) || last.id.hasPrefix("\(LibrarySection.live.id)-")
+        if !isLive && !continueWatching.contains(where: { $0.id == last.id }) {
+            lastPlayed = nil
+            UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
+        }
     }
 
     private func scopedKey(_ base: String) -> String {
@@ -2706,6 +2725,10 @@ final class UserLibraryStore {
             lastPlayed = nil
             UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
         }
+        if section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == item.id }) {
+            newEpisodeAlerts.removeAll { $0.seriesID == item.id }
+            NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
+        }
     }
 
     func markAlreadyWatched(
@@ -2749,6 +2772,10 @@ final class UserLibraryStore {
             if lastPlayed?.id == entryID {
                 lastPlayed = nil
                 UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
+            }
+            if section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == item.id }) {
+                newEpisodeAlerts.removeAll { $0.seriesID == item.id }
+                NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
             }
             syncTopShelf(playbackURLProvider: playbackURLProvider)
         }
@@ -3084,12 +3111,22 @@ final class UserLibraryStore {
             lastPlayed = nil
             UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
         }
+        if entry.section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == entry.item.id }) {
+            newEpisodeAlerts.removeAll { $0.seriesID == entry.item.id }
+            NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
+        }
         saveHistory(syncCloud: true)
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
 
     func clearHistory(playbackURLProvider: (StreamItem, LibrarySection) -> URL?) {
         watchHistory = []
+        lastPlayed = nil
+        UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
+        if !newEpisodeAlerts.isEmpty {
+            newEpisodeAlerts = []
+            NewEpisodeRadarStore.saveAlerts([], profilePrefix: activeProfile.storagePrefix)
+        }
         lastChannelRecall = LastChannelRecall()
         Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
         historyClearedAt = .now
@@ -3187,6 +3224,7 @@ final class UserLibraryStore {
             savePinnedCategories(syncCloud: false)
         }
         migrateWatchLaterIntoFavourites(syncCloud: false)
+        pruneStaleLastPlayed()
     }
 
     // MARK: Multi-Device Canonical Sync Bundle Export & Apply
@@ -3347,6 +3385,7 @@ final class UserLibraryStore {
         }
 
         migrateWatchLaterIntoFavourites(syncCloud: false)
+        pruneStaleLastPlayed()
         return true
     }
 
@@ -3384,7 +3423,7 @@ final class UserLibraryStore {
         let restrictToFamilySafe = activeSettings.hasParentalPIN && activeSettings.maxMovieRating != "all"
 
         let snapshotLastPlayed = lastPlayed
-        let snapshotContinueWatching = continueWatching
+        let snapshotContinueWatching = activeSettings.showContinueWatchingOnHome ? continueWatching : []
         let snapshotFavourites = favourites
         let snapshotWatchLater = watchLater
         let snapshotHidden = hiddenCategoryKeys
@@ -3392,7 +3431,7 @@ final class UserLibraryStore {
         let snapshotIsKids = activeProfile.isKids
         let snapshotShowSmartRecs = activeSettings.showSmartRecommendations
         let effectiveTopShelfContent = snapshotShowSmartRecs ? activeSettings.topShelfContent : "personal"
-        let snapshotNewEpHints = newEpisodeAlerts.map {
+        let snapshotNewEpHints = activeNewEpisodeAlerts.map {
             TopShelfNewEpisodeHint(seriesID: $0.seriesID, seriesName: $0.seriesName, newCount: $0.newCount)
         }
         // Resolve recently played live channels via O(1) index so Live Now mirrors Home without copying 40k items
@@ -3458,7 +3497,7 @@ final class UserLibraryStore {
                             password: activeCredentials.password
                         )
                     },
-                    maxItems: 18,
+                    maxItems: 24,
                     language: resolvedLang,
                     topShelfContent: effectiveTopShelfContent,
                     restrictToFamilySafe: restrictToFamilySafe || snapshotIsKids,
@@ -3516,9 +3555,12 @@ final class UserLibraryStore {
             let backupMovies = curated.backupMovies
             var changed = false
 
+            var seenEnrichedTargetIDs: Set<String> = []
             for target in targets {
                 guard !Task.isCancelled else { return }
-                guard let idx = enriched.firstIndex(where: { $0.id == target.entryID }) else { continue }
+                guard seenEnrichedTargetIDs.insert(target.entryID).inserted else { continue }
+                let matchingIndices = enriched.indices.filter { enriched[$0].id == target.entryID }
+                guard !matchingIndices.isEmpty else { continue }
                 switch target.section {
                 case .movies, .series:
                     let info = await resolvedStore.fetchMediaInfo(
@@ -3530,10 +3572,13 @@ final class UserLibraryStore {
                         password: activeCredentials.password
                     )
                     guard !Task.isCancelled else { return }
-                    let before = enriched[idx]
-                    enriched[idx].applyMediaInfo(info)
-                    if enriched[idx] != before { changed = true }
+                    for idx in matchingIndices {
+                        let before = enriched[idx]
+                        enriched[idx].applyMediaInfo(info)
+                        if enriched[idx] != before { changed = true }
+                    }
                 case .live:
+                    let idx = matchingIndices[0]
                     if let streamID = target.item.streamID {
                         let programs = await resolvedStore.fetchShortEPG(
                             streamID: streamID,

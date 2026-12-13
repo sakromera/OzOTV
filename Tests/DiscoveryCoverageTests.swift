@@ -1070,5 +1070,53 @@ enum DiscoveryCoverageTests {
         let skyMatch = TopShelfArtworkResolver.matchChannelBrandQuery(for: "UK | Sky Sports Main Event 4K")
         precondition(skyMatch?.term == "Sky Sports" && skyMatch?.country == "gb",
                      "Sky Sports must query the UK store for official Sky Sports icon")
+
+        // 13. Top Shelf My List stays complete even when a title is also in Up Next, and stale VOD lastPlayed never hijacks Up Next slot #1
+        let activeMovie = StreamItem(id: "m-active", name: "Dune Part Two", streamID: "m-active")
+        let savedMovie = StreamItem(id: "m-saved", name: "Arrival", streamID: "m-saved")
+        let olderMovie = StreamItem(id: "m-older", name: "Interstellar", streamID: "m-older")
+        let staleVODLast = TopShelfEntry(
+            id: "\(LibrarySection.movies.id)-m-older",
+            title: "Interstellar",
+            contextTitle: "CONTINUE WATCHING",
+            summary: nil,
+            artworkURL: nil,
+            backdropURL: nil,
+            previewVideoURL: nil,
+            playURL: URL(string: "ozotv://open")!,
+            displayURL: nil,
+            isLive: false
+        )
+        let cwRecentFirst = [
+            WatchHistoryEntry(section: .movies, item: activeMovie, episode: nil, seasonNumber: nil, positionSeconds: 600, durationSeconds: 3600, watchedAt: Date()),
+            WatchHistoryEntry(section: .movies, item: olderMovie, episode: nil, seasonNumber: nil, positionSeconds: 300, durationSeconds: 3600, watchedAt: Date().addingTimeInterval(-3600))
+        ]
+        let favList = [
+            FavouriteEntry(section: .movies, item: activeMovie, addedAt: Date()),
+            FavouriteEntry(section: .movies, item: savedMovie, addedAt: Date().addingTimeInterval(-60))
+        ]
+        let consistentTopShelf = TopShelfCurator.curate(
+            lastPlayed: staleVODLast,
+            continueWatching: cwRecentFirst,
+            favourites: favList,
+            watchLater: [],
+            libraryItems: [:],
+            categories: [:],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { _, _ in nil },
+            topShelfContent: "personal"
+        )
+        let upNextEntries = consistentTopShelf.entries.filter { $0.group == "continue" }
+        let myListEntries = consistentTopShelf.entries.filter { $0.group == "favourites" }
+        precondition(upNextEntries.first?.id == "\(LibrarySection.movies.id)-m-active",
+                     "Synced continueWatching[0] must stay slot #1 in Top Shelf Up Next (never hijacked by stale local VOD lastPlayed)")
+        precondition(myListEntries.map(\.id) == ["\(LibrarySection.movies.id)-m-active", "\(LibrarySection.movies.id)-m-saved"],
+                     "Top Shelf My List must keep all saved VOD titles even when one is also in Up Next")
+        let carried = SharedTopShelfStore.carryForwardVerifiedArtwork(
+            into: consistentTopShelf.entries,
+            from: TopShelfSnapshot(items: consistentTopShelf.entries, updatedAt: Date())
+        )
+        precondition(carried.count == consistentTopShelf.entries.count,
+                     "carryForwardVerifiedArtwork must safely handle items appearing in both Up Next and My List")
     }
 }
