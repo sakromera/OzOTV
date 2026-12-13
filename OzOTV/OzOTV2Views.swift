@@ -114,24 +114,24 @@ struct SmartHubTile: View {
                     )
                 )
             Image(systemName: hub.icon)
-                .font(.system(size: compact ? 24 : 38, weight: .bold))
+                .font(.system(size: compact ? 24 : 42, weight: .bold))
                 .foregroundStyle(accent.opacity(0.92))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 .padding(compact ? 10 : 16)
 
             VStack(alignment: .leading, spacing: compact ? 2 : 4) {
                 Text(hub.title)
-                    .font(.system(size: compact ? 14 : 23, weight: .bold, design: .rounded))
+                    .font(.system(size: compact ? 14 : 28, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                 Text("\(count)")
-                    .font(.system(size: compact ? 11 : 17, weight: .semibold, design: .rounded))
+                    .font(.system(size: compact ? 11 : 21, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(accent)
             }
             .padding(compact ? 11 : 18)
         }
-        .frame(width: compact ? 136 : 250, height: compact ? 78 : 132)
+        .frame(width: compact ? 136 : 272, height: compact ? 78 : 142)
         .overlay(
             RoundedRectangle(cornerRadius: compact ? 14 : 20, style: .continuous)
                 .strokeBorder(accent.opacity(0.45), lineWidth: compact ? 1 : 1.5)
@@ -224,7 +224,7 @@ struct SmartHubBrowserSheet: View {
                         closeHub()
                     } label: {
                         Label(L10n.t("Back", language: lang), systemImage: "chevron.left")
-                            .font(.system(size: 24, weight: .semibold))
+                            .font(.system(size: 30, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 22)
                             .padding(.vertical, 12)
@@ -238,18 +238,18 @@ struct SmartHubBrowserSheet: View {
                                 .fill(accent.opacity(0.24))
                                 .frame(width: 56, height: 56)
                             Image(systemName: match.hub.icon)
-                                .font(.system(size: 28, weight: .bold))
+                                .font(.system(size: 34, weight: .bold))
                                 .foregroundStyle(accent)
                         }
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 12) {
                                 Text(match.hub.title)
-                                    .font(.system(size: 40, weight: .bold, design: .rounded))
+                                    .font(.system(size: 46, weight: .bold, design: .rounded))
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
                                 Text(L10n.format("{1} titles", filteredItems.count.formatted(), language: lang))
-                                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                                    .font(.system(size: 23, weight: .bold, design: .rounded))
                                     .foregroundStyle(accent)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 4)
@@ -259,22 +259,22 @@ struct SmartHubBrowserSheet: View {
                             if let featured {
                                 HStack(spacing: 10) {
                                     Text(TopShelfEntry.cleanDisplayTitle(featured.item.name))
-                                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                                        .font(.system(size: 25, weight: .semibold, design: .rounded))
                                         .foregroundStyle(.white.opacity(0.90))
                                         .lineLimit(1)
                                     if let year = TopShelfEntry.inferReleaseYear(from: featured.item.name) {
                                         Text("· \(String(year))")
-                                            .font(.system(size: 18, weight: .medium))
+                                            .font(.system(size: 23, weight: .medium))
                                             .foregroundStyle(.white.opacity(0.68))
                                     }
                                     if let rating = TopShelfEntry.formatRating(featured.item.rating) {
                                         Text("· ★ \(rating)")
-                                            .font(.system(size: 18, weight: .bold))
+                                            .font(.system(size: 23, weight: .bold))
                                             .foregroundStyle(.yellow)
                                     }
                                     if let quality = TopShelfEntry.inferQualityTags(from: featured.item.name).first {
                                         Text(quality)
-                                            .font(.system(size: 13, weight: .heavy))
+                                            .font(.system(size: 17, weight: .heavy))
                                             .foregroundStyle(.black)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 2)
@@ -347,7 +347,7 @@ struct SmartHubBrowserSheet: View {
 
                                         if let qualityTag {
                                             Text(qualityTag)
-                                                .font(.system(size: 14, weight: .heavy, design: .rounded))
+                                                .font(.system(size: 18, weight: .heavy, design: .rounded))
                                                 .foregroundStyle(.black)
                                                 .padding(.horizontal, 9)
                                                 .padding(.vertical, 4)
@@ -358,7 +358,7 @@ struct SmartHubBrowserSheet: View {
                                     .overlay(alignment: .topTrailing) {
                                         if let ratingText {
                                             Text("★ \(ratingText)")
-                                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                                .font(.system(size: 19, weight: .bold, design: .rounded))
                                                 .foregroundStyle(.yellow)
                                                 .padding(.horizontal, 9)
                                                 .padding(.vertical, 4)
@@ -368,11 +368,11 @@ struct SmartHubBrowserSheet: View {
                                     }
 
                                     Text(TopShelfEntry.cleanDisplayTitle(entry.item.name))
-                                        .font(.system(size: 21, weight: .semibold, design: .rounded))
+                                        .font(.system(size: 26, weight: .semibold, design: .rounded))
                                         .foregroundStyle(.white.opacity(0.94))
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, minHeight: 52, alignment: .topLeading)
+                                        .frame(maxWidth: .infinity, minHeight: 66, alignment: .topLeading)
                                         .padding(.horizontal, 8)
                                         .padding(.bottom, 8)
                                 }
@@ -468,7 +468,7 @@ struct SmartHubBrowserSheet: View {
     private func hubFilterButton(title: String, isSelected: Bool, accent: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 19, weight: .bold, design: .rounded))
+                .font(.system(size: 24, weight: .bold, design: .rounded))
                 .foregroundStyle(isSelected ? .black : .white)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
@@ -582,9 +582,9 @@ struct OzTVCloseIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.system(size: 17, weight: .bold, design: .rounded))
+                .font(.system(size: 22, weight: .bold, design: .rounded))
                 .foregroundStyle(.white.opacity(0.92))
-                .frame(width: 42, height: 42)
+                .frame(width: 48, height: 48)
                 .background(Color.white.opacity(0.12), in: Circle())
         }
         .buttonStyle(OzPillButtonStyle())
@@ -594,8 +594,8 @@ struct OzTVCloseIconButton: View {
 
 enum OzTVModalPresentationStyle {
     case fullScreen
-    case inspector(width: CGFloat = 600)
-    case dialog(width: CGFloat = 620)
+    case inspector(width: CGFloat = 680)
+    case dialog(width: CGFloat = 700)
 }
 
 /// Deterministic tvOS modal shell with explicit point typography and compact header chrome.
@@ -652,7 +652,7 @@ struct OzTVModalShell<TrailingHeader: View, Content: View>: View {
                 ZStack {
                     canvasFill.ignoresSafeArea()
                     VStack(alignment: .leading, spacing: 18) {
-                        headerBar(titleSize: 28, subtitleSize: 16)
+                        headerBar(titleSize: 34, subtitleSize: 21)
                             .padding(.horizontal, 54)
                             .padding(.top, 34)
                             .focusSection()
@@ -674,7 +674,7 @@ struct OzTVModalShell<TrailingHeader: View, Content: View>: View {
                         .ignoresSafeArea()
 
                     VStack(alignment: .leading, spacing: 14) {
-                        headerBar(titleSize: 24, subtitleSize: 15)
+                        headerBar(titleSize: 30, subtitleSize: 20)
                             .focusSection()
 
                         Rectangle()
@@ -708,7 +708,7 @@ struct OzTVModalShell<TrailingHeader: View, Content: View>: View {
                         .ignoresSafeArea()
 
                     VStack(alignment: .leading, spacing: 18) {
-                        headerBar(titleSize: 25, subtitleSize: 15)
+                        headerBar(titleSize: 31, subtitleSize: 20)
                             .focusSection()
 
                         Rectangle()
@@ -833,8 +833,8 @@ struct TVFloatingGlassNavBar: View {
     var body: some View {
         let barHasFocus = focusedItem != nil
         let isDense = showSmartRecommendations
-        let tabFontSize: CGFloat = isDense ? 23 : 26
-        let tabIconSize: CGFloat = isDense ? 21 : 24
+        let tabFontSize: CGFloat = isDense ? 24 : 28
+        let tabIconSize: CGFloat = isDense ? 22 : 26
         let tabHPad: CGFloat = isDense ? 18 : 24
         let searchHPad: CGFloat = isDense ? 16 : 20
 
@@ -842,10 +842,10 @@ struct TVFloatingGlassNavBar: View {
             // Frameless sleek brand mark (saves width in Arabic / German / French)
             HStack(spacing: 10) {
                 Image(systemName: "sparkles.tv.fill")
-                    .font(.system(size: 27, weight: .bold))
+                    .font(.system(size: 29, weight: .bold))
                     .foregroundStyle(theme.accent)
                 Text("OzOTV")
-                    .font(.system(size: 28, weight: .black, design: .rounded))
+                    .font(.system(size: 30, weight: .black, design: .rounded))
                     .tracking(1.1)
                     .foregroundStyle(.white)
             }
@@ -881,7 +881,7 @@ struct TVFloatingGlassNavBar: View {
                             }
                             if item == .myStuff && badgeCountMyStuff > 0 {
                                 Text("\(badgeCountMyStuff)")
-                                    .font(.system(size: 16, weight: .heavy).monospacedDigit())
+                                    .font(.system(size: 18, weight: .heavy).monospacedDigit())
                                     .foregroundStyle(isFocused ? .white : .black)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
@@ -934,10 +934,10 @@ struct TVFloatingGlassNavBar: View {
                 } label: {
                     HStack(spacing: 9) {
                         Image(systemName: isKidsProfile ? "figure.and.child.holdinghands" : "person.crop.circle.fill")
-                            .font(.system(size: 23, weight: .bold))
+                            .font(.system(size: 25, weight: .bold))
                             .foregroundStyle(profileFocused ? .black : (isKidsProfile ? .orange : theme.accent))
                         Text(activeProfileName)
-                            .font(.system(size: 23, weight: .bold, design: .rounded))
+                            .font(.system(size: 25, weight: .bold, design: .rounded))
                             .foregroundStyle(profileFocused ? .black : .white)
                             .lineLimit(1)
                     }
@@ -962,9 +962,9 @@ struct TVFloatingGlassNavBar: View {
                     onSelect(.settings)
                 } label: {
                     Image(systemName: "gearshape.fill")
-                        .font(.system(size: 23, weight: .bold))
+                        .font(.system(size: 25, weight: .bold))
                         .foregroundStyle(settingsFocused ? .black : (settingsSelected ? theme.accent : .white.opacity(0.90)))
-                        .frame(width: 54, height: 54)
+                        .frame(width: 56, height: 56)
                         .background(
                             Circle()
                                 .fill(settingsFocused ? Color.white : Color.black.opacity(0.54))
@@ -1126,11 +1126,11 @@ struct TVLivingFocusStage: View {
                                 .fill(Color.white.opacity(0.08))
                                 .overlay(
                                     Image(systemName: focused.section.icon)
-                                        .font(.system(size: 36, weight: .light))
+                                        .font(.system(size: 42, weight: .light))
                                         .foregroundStyle(.white.opacity(0.65))
                                 )
                         }
-                        .frame(width: 130, height: 192)
+                        .frame(width: 138, height: 204)
                         .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -1142,7 +1142,7 @@ struct TVLivingFocusStage: View {
                     VStack(alignment: .leading, spacing: richDetailsMode ? 8 : 10) {
                         HStack(spacing: 10) {
                             Text(focused.section.localizedName(in: lang).uppercased())
-                                .font(.system(size: 14, weight: .heavy, design: .rounded))
+                                .font(.system(size: 18, weight: .heavy, design: .rounded))
                                 .foregroundStyle(.black)
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 4)
@@ -1150,7 +1150,7 @@ struct TVLivingFocusStage: View {
 
                             if let matchPct {
                                 Text("\(matchPct)% \(L10n.t("Match", language: lang))")
-                                    .font(.system(size: 16, weight: .heavy, design: .rounded))
+                                    .font(.system(size: 21, weight: .heavy, design: .rounded))
                                     .foregroundStyle(Color(red: 0.24, green: 0.94, blue: 0.56))
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 4)
@@ -1160,7 +1160,7 @@ struct TVLivingFocusStage: View {
 
                             if focused.hasNewEpisode {
                                 Text(L10n.t("NEW EPISODE", language: lang))
-                                    .font(.system(size: 14, weight: .heavy, design: .rounded))
+                                    .font(.system(size: 18, weight: .heavy, design: .rounded))
                                     .foregroundStyle(.black)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 4)
@@ -1171,19 +1171,19 @@ struct TVLivingFocusStage: View {
                                 ?? focused.item.releaseYear.map(String.init)
                                 ?? TopShelfEntry.inferReleaseYear(from: focused.item.name).map(String.init) {
                                 Text(year)
-                                    .font(.system(size: 18, weight: .semibold))
+                                    .font(.system(size: 23, weight: .semibold))
                                     .foregroundStyle(.white.opacity(0.88))
                             }
 
                             if let rating = cleanedRating {
                                 Text("★ \(rating)")
-                                    .font(.system(size: 18, weight: .bold))
+                                    .font(.system(size: 23, weight: .bold))
                                     .foregroundStyle(.yellow)
                             }
 
                             if let ageCert = details?.parentsGuide?.ageRating, !ageCert.isEmpty {
                                 Text(ageCert)
-                                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                                    .font(.system(size: 18, weight: .bold, design: .rounded))
                                     .foregroundStyle(.white.opacity(0.92))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
@@ -1192,20 +1192,20 @@ struct TVLivingFocusStage: View {
 
                             if let dur = details?.duration, !dur.isEmpty {
                                 Text(dur)
-                                    .font(.system(size: 17, weight: .medium))
+                                    .font(.system(size: 22, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.80))
                             }
 
                             if richDetailsMode, let countryLabel, !countryLabel.isEmpty {
                                 Text(countryLabel)
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(size: 19, weight: .semibold))
                                     .foregroundStyle(.white.opacity(0.82))
                                     .lineLimit(1)
                             }
 
                             if let endsAt {
                                 Label("\(L10n.t("Ends", language: lang)) \(endsAt)", systemImage: "clock")
-                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 19, weight: .semibold, design: .rounded))
                                     .foregroundStyle(.white.opacity(0.88))
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 3)
@@ -1214,7 +1214,7 @@ struct TVLivingFocusStage: View {
 
                             ForEach(TopShelfEntry.inferQualityTags(from: focused.item.name).prefix(2), id: \.self) { tag in
                                 Text(tag)
-                                    .font(.system(size: 14, weight: .heavy))
+                                    .font(.system(size: 18, weight: .heavy))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 3)
@@ -1223,7 +1223,7 @@ struct TVLivingFocusStage: View {
 
                             if focused.sourceCount > 1 {
                                 Text("\(focused.sourceCount) \(L10n.t("Sources", language: lang))")
-                                    .font(.system(size: 14, weight: .bold))
+                                    .font(.system(size: 18, weight: .bold))
                                     .foregroundStyle(theme.accent)
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 3)
@@ -1232,27 +1232,27 @@ struct TVLivingFocusStage: View {
                         }
 
                         Text(details?.title ?? TopShelfEntry.cleanDisplayTitle(focused.item.name))
-                            .font(.system(size: richDetailsMode ? 40 : 44, weight: .bold, design: .rounded))
+                            .font(.system(size: richDetailsMode ? 44 : 48, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                             .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
 
                         if richDetailsMode, let genreLabel, !genreLabel.isEmpty {
                             Text(genreLabel)
-                                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                                .font(.system(size: 22, weight: .semibold, design: .rounded))
                                 .foregroundStyle(theme.accent.opacity(0.95))
                                 .lineLimit(1)
                         }
 
                         if let plot = details?.plot, !plot.isEmpty {
                             Text(plot)
-                                .font(.system(size: richDetailsMode ? 20 : 21, weight: .regular))
+                                .font(.system(size: richDetailsMode ? 24 : 26, weight: .regular))
                                 .foregroundStyle(.white.opacity(0.88))
-                                .lineLimit(richDetailsMode ? 3 : 2)
+                                .lineLimit(2)
                                 .frame(maxWidth: richDetailsMode ? 1140 : 1040, alignment: .leading)
                         } else if let subtitle = focused.subtitle, !subtitle.isEmpty {
                             Text(subtitle)
-                                .font(.system(size: 21, weight: .medium))
+                                .font(.system(size: 26, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.78))
                                 .lineLimit(2)
                         }
@@ -1277,7 +1277,7 @@ struct TVLivingFocusStage: View {
                             }()
                             if let creditsLine {
                                 Text(creditsLine)
-                                    .font(.system(size: 16, weight: .medium))
+                                    .font(.system(size: 21, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.68))
                                     .lineLimit(1)
                             }
@@ -1301,10 +1301,10 @@ struct TVLivingFocusStage: View {
                         .foregroundStyle(theme.accent)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("OzOTV")
-                            .font(.system(size: 38, weight: .black, design: .rounded))
+                            .font(.system(size: 44, weight: .black, design: .rounded))
                             .foregroundStyle(.white)
                         Text(L10n.t("Select a category or title to inspect details and start watching.", language: lang))
-                            .font(.system(size: 22, weight: .medium))
+                            .font(.system(size: 28, weight: .medium))
                             .foregroundStyle(.white.opacity(0.72))
                     }
                 }
@@ -1312,7 +1312,7 @@ struct TVLivingFocusStage: View {
                 .padding(.bottom, 22)
             }
         }
-        .frame(height: richDetailsMode ? 315 : (compact ? 255 : 335))
+        .frame(height: richDetailsMode ? 350 : (compact ? 280 : 365))
         .clipped()
         .animation(.easeInOut(duration: 0.22), value: compact)
         .onChange(of: focused?.item.id) { _, _ in
@@ -1398,7 +1398,7 @@ struct TVWideUpNextCard: View {
                     endPoint: .bottomTrailing
                 )
             }
-            .frame(width: 384, height: 216)
+            .frame(width: 410, height: 230)
             .clipped()
 
             LinearGradient(
@@ -1411,7 +1411,7 @@ struct TVWideUpNextCard: View {
             VStack {
                 HStack {
                     Text(entry.section.localizedName(in: lang).uppercased())
-                        .font(.system(size: 13, weight: .heavy, design: .rounded))
+                        .font(.system(size: 17, weight: .heavy, design: .rounded))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3)
@@ -1419,7 +1419,7 @@ struct TVWideUpNextCard: View {
                     Spacer()
                     if isFavourite {
                         Image(systemName: "heart.fill")
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.system(size: 21, weight: .bold))
                             .foregroundStyle(.pink)
                             .padding(7)
                             .background(.black.opacity(0.62), in: Circle())
@@ -1434,23 +1434,23 @@ struct TVWideUpNextCard: View {
                 HStack(alignment: .bottom, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(TopShelfEntry.cleanDisplayTitle(entry.item.name))
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .font(.system(size: 28, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .lineLimit(1)
 
                         HStack(spacing: 8) {
                             Text(entry.subtitle)
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 21, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.84))
                                 .lineLimit(1)
                             if let remainingMins {
                                 Text("· \(remainingMins)")
-                                    .font(.system(size: 15, weight: .medium))
+                                    .font(.system(size: 19, weight: .medium))
                                     .foregroundStyle(theme.accent)
                             }
                             if let endsAt {
                                 Text("· \(L10n.t("Ends", language: lang)) \(endsAt)")
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(.system(size: 18, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.64))
                             }
                         }
@@ -1458,7 +1458,7 @@ struct TVWideUpNextCard: View {
                     }
                     Spacer(minLength: 4)
                     Image(systemName: "play.circle.fill")
-                        .font(.system(size: 34, weight: .semibold))
+                        .font(.system(size: 40, weight: .semibold))
                         .foregroundStyle(.white)
                 }
 
@@ -1474,7 +1474,7 @@ struct TVWideUpNextCard: View {
             }
             .padding(16)
         }
-        .frame(width: 384, height: 216)
+        .frame(width: 410, height: 230)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }
@@ -1516,7 +1516,7 @@ struct TVTopTenCard: View {
                     )
                     .overlay(
                         Image(systemName: entry.section.icon)
-                            .font(.system(size: 40, weight: .light))
+                            .font(.system(size: 46, weight: .light))
                             .foregroundStyle(.white.opacity(0.7))
                     )
                 }
@@ -1530,7 +1530,7 @@ struct TVTopTenCard: View {
                 HStack(spacing: 5) {
                     if let ratingText {
                         Text("★ \(ratingText)")
-                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
                             .foregroundStyle(.yellow)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
@@ -1538,7 +1538,7 @@ struct TVTopTenCard: View {
                     }
                     if isFavourite {
                         Image(systemName: "heart.fill")
-                            .font(.system(size: 14, weight: .bold))
+                            .font(.system(size: 18, weight: .bold))
                             .foregroundStyle(.pink)
                             .padding(6)
                             .background(.black.opacity(0.70), in: Circle())
@@ -1570,9 +1570,9 @@ struct TVConciergeVibeBar: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "dice.fill")
-                            .font(.system(size: 18, weight: .bold))
+                            .font(.system(size: 23, weight: .bold))
                         Text(L10n.t("Another Pick", language: lang))
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .font(.system(size: 23, weight: .bold, design: .rounded))
                     }
                     .foregroundStyle(.black)
                     .padding(.horizontal, 20)
@@ -1588,9 +1588,9 @@ struct TVConciergeVibeBar: View {
                     } label: {
                         HStack(spacing: 7) {
                             Image(systemName: vibe.icon)
-                                .font(.system(size: 16, weight: .bold))
+                                .font(.system(size: 21, weight: .bold))
                             Text(L10n.t(vibe.title, language: lang))
-                                .font(.system(size: 18, weight: .bold, design: .rounded))
+                                .font(.system(size: 23, weight: .bold, design: .rounded))
                         }
                         .foregroundStyle(selected ? theme.accent : .white.opacity(0.88))
                         .padding(.horizontal, 16)
@@ -1609,7 +1609,7 @@ struct TVConciergeVibeBar: View {
 
                 if !currentReason.isEmpty {
                     Text(currentReason)
-                        .font(.system(size: 16, weight: .medium, design: .rounded))
+                        .font(.system(size: 21, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.68))
                         .padding(.leading, 8)
                 }
@@ -1787,7 +1787,7 @@ struct TVMediaStorefrontView: View {
                         selectedFolderID = nil
                     } label: {
                         Label(t("Categories"), systemImage: "chevron.left")
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .font(.system(size: 23, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18)
                             .padding(.vertical, 9)
@@ -1796,12 +1796,12 @@ struct TVMediaStorefrontView: View {
                     .buttonStyle(OzPillButtonStyle())
 
                     Text(folderName)
-                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .font(.system(size: 30, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                         .lineLimit(1)
 
                     Text(tf("{1} titles", folderItems.count.formatted()))
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 21, weight: .semibold))
                         .foregroundStyle(theme.accent)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
@@ -1813,7 +1813,7 @@ struct TVMediaStorefrontView: View {
                         folderSortOrder = folderSortOrder.next()
                     } label: {
                         Label(t(folderSortOrder.rawValue), systemImage: folderSortOrder.icon)
-                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
@@ -1829,10 +1829,10 @@ struct TVMediaStorefrontView: View {
                     VStack(spacing: 10) {
                         Spacer()
                         Image(systemName: section.icon)
-                            .font(.system(size: 36))
+                            .font(.system(size: 42))
                             .foregroundStyle(.white.opacity(0.45))
                         Text(t("This category is empty"))
-                            .font(.system(size: 22, weight: .semibold, design: .rounded))
+                            .font(.system(size: 28, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white.opacity(0.75))
                         Spacer()
                     }
@@ -1889,10 +1889,10 @@ struct TVMediaStorefrontView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 14) {
                             Text(t("Categories"))
-                                .font(.system(size: 26, weight: .bold, design: .rounded))
+                                .font(.system(size: 32, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                             Text(tf("{1} categories", categories.count.formatted()))
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 21, weight: .semibold))
                                 .foregroundStyle(theme.accent)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 5)
@@ -1912,7 +1912,7 @@ struct TVMediaStorefrontView: View {
                                         showHiddenCategories ? t("Hide Hidden") : tf("Hidden ({1})", "\(hiddenCount)"),
                                         systemImage: showHiddenCategories ? "eye.slash" : "eye"
                                     )
-                                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                                    .font(.system(size: 22, weight: .bold, design: .rounded))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 8)
@@ -1944,7 +1944,7 @@ struct TVMediaStorefrontView: View {
                                                 .fill(Color.white.opacity(0.08))
                                             OzResilientImage(urls: [preview?.artworkURLs.first], contentMode: .fill) {
                                                 Image(systemName: isHidden ? "eye.slash.fill" : section.icon)
-                                                    .font(.system(size: 22, weight: .semibold))
+                                                    .font(.system(size: 28, weight: .semibold))
                                                     .foregroundStyle(isHidden ? .orange : theme.accent)
                                             }
                                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1953,18 +1953,18 @@ struct TVMediaStorefrontView: View {
 
                                         VStack(alignment: .leading, spacing: 5) {
                                             Text(isPinned ? "📌 \(category.name)" : category.name)
-                                                .font(.system(size: 21, weight: .bold, design: .rounded))
+                                                .font(.system(size: 26, weight: .bold, design: .rounded))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(2)
                                             Text(isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()))
-                                                .font(.system(size: 16, weight: .medium))
+                                                .font(.system(size: 21, weight: .medium))
                                                 .foregroundStyle(isHidden ? .orange : .white.opacity(0.58))
                                                 .lineLimit(1)
                                         }
                                         .frame(maxWidth: .infinity, alignment: .leading)
 
                                         Image(systemName: "chevron.right")
-                                            .font(.system(size: 16, weight: .bold))
+                                            .font(.system(size: 21, weight: .bold))
                                             .foregroundStyle(.white.opacity(0.45))
                                     }
                                     .padding(.horizontal, 18)
@@ -2051,7 +2051,7 @@ struct TVMediaStorefrontView: View {
                             .fill(theme.primaryIdle)
                             .overlay(
                                 Image(systemName: section.icon)
-                                    .font(.system(size: 42, weight: .light))
+                                    .font(.system(size: 48, weight: .light))
                                     .foregroundStyle(.white.opacity(0.7))
                             )
                     }
@@ -2073,7 +2073,7 @@ struct TVMediaStorefrontView: View {
                 .overlay(alignment: .topLeading) {
                     if let quality {
                         Text(quality)
-                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .font(.system(size: 17, weight: .heavy, design: .rounded))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
@@ -2085,7 +2085,7 @@ struct TVMediaStorefrontView: View {
                     HStack(spacing: 5) {
                         if let ratingText {
                             Text("★ \(ratingText)")
-                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                .font(.system(size: 18, weight: .bold, design: .rounded))
                                 .foregroundStyle(.yellow)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
@@ -2093,7 +2093,7 @@ struct TVMediaStorefrontView: View {
                         }
                         if fav {
                             Image(systemName: "heart.fill")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 18, weight: .bold))
                                 .foregroundStyle(.pink)
                                 .padding(6)
                                 .background(.black.opacity(0.70), in: Circle())
@@ -2103,11 +2103,11 @@ struct TVMediaStorefrontView: View {
                 }
 
                 Text(TopShelfEntry.cleanDisplayTitle(item.name))
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                    .font(.system(size: 25, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.94))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
                     .padding(.horizontal, 6)
                     .padding(.bottom, 6)
             }
@@ -2366,12 +2366,12 @@ struct TVLiveBroadcastDeskView: View {
                                     VStack(spacing: 10) {
                                         OzResilientImage(urls: [stageChannel.artwork], contentMode: .fit) {
                                             Image(systemName: "dot.radiowaves.left.and.right")
-                                                .font(.system(size: 40))
+                                                .font(.system(size: 46))
                                                 .foregroundStyle(theme.accent)
                                         }
                                         .frame(width: 120, height: 72)
                                         Text(appSettings.livePreviewEnabled && !isLowDataActive ? t("Tuning live broadcast…") : t("Click to Watch Live"))
-                                            .font(.system(size: 17, weight: .semibold))
+                                            .font(.system(size: 22, weight: .semibold))
                                             .foregroundStyle(.white.opacity(0.75))
                                     }
                                 }
@@ -2383,7 +2383,7 @@ struct TVLiveBroadcastDeskView: View {
                                     .fill(Color.red)
                                     .frame(width: 9, height: 9)
                                 Text(previewAudioLevel.badgeText)
-                                    .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                    .font(.system(size: 16, weight: .heavy, design: .rounded))
                                     .foregroundStyle(.white)
                             }
                             .padding(.horizontal, 11)
@@ -2401,7 +2401,7 @@ struct TVLiveBroadcastDeskView: View {
                         HStack(spacing: 12) {
                             if let catName = store.categoryName(for: stageChannel, in: .live) {
                                 Text(catName.uppercased())
-                                    .font(.system(size: 14, weight: .heavy, design: .rounded))
+                                    .font(.system(size: 18, weight: .heavy, design: .rounded))
                                     .foregroundStyle(.black)
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 4)
@@ -2410,7 +2410,7 @@ struct TVLiveBroadcastDeskView: View {
                             }
                             ForEach(TopShelfEntry.inferQualityTags(from: stageChannel.name).prefix(2), id: \.self) { tag in
                                 Text(tag)
-                                    .font(.system(size: 13, weight: .heavy))
+                                    .font(.system(size: 17, weight: .heavy))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 3)
@@ -2419,7 +2419,7 @@ struct TVLiveBroadcastDeskView: View {
                         }
 
                         Text(stageChannel.name)
-                            .font(.system(size: 38, weight: .bold, design: .rounded))
+                            .font(.system(size: 44, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .lineLimit(1)
 
@@ -2427,17 +2427,17 @@ struct TVLiveBroadcastDeskView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 10) {
                                     Text(t("ON NOW"))
-                                        .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                        .font(.system(size: 17, weight: .heavy, design: .rounded))
                                         .foregroundStyle(.black)
                                         .padding(.horizontal, 9)
                                         .padding(.vertical, 3)
                                         .background(Color.green, in: Capsule())
                                     Text(current.title)
-                                        .font(.system(size: 22, weight: .bold))
+                                        .font(.system(size: 28, weight: .bold))
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                     Text("\(Self.timeFormatter.string(from: current.start))–\(Self.timeFormatter.string(from: current.end))")
-                                        .font(.system(size: 17, weight: .medium))
+                                        .font(.system(size: 22, weight: .medium))
                                         .foregroundStyle(.white.opacity(0.65))
                                 }
                                 ProgressView(value: current.progress(at: .now))
@@ -2445,14 +2445,14 @@ struct TVLiveBroadcastDeskView: View {
                                     .frame(maxWidth: 520)
                                 if let next = nowNext.next {
                                     Text("\(t("UP NEXT")): \(next.title) (\(Self.timeFormatter.string(from: next.start)))")
-                                        .font(.system(size: 17, weight: .medium))
+                                        .font(.system(size: 22, weight: .medium))
                                         .foregroundStyle(.white.opacity(0.68))
                                         .lineLimit(1)
                                 }
                             }
                         } else {
                             Text(t("Live broadcast ready · Select any channel below to preview or watch full-screen."))
-                                .font(.system(size: 20, weight: .medium))
+                                .font(.system(size: 25, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.68))
                                 .lineLimit(2)
                         }
@@ -2463,7 +2463,7 @@ struct TVLiveBroadcastDeskView: View {
                                 onPlayFullscreen(stageChannel, fullscreenQueue)
                             } label: {
                                 Label(t("Watch Fullscreen"), systemImage: "play.fill")
-                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .font(.system(size: 25, weight: .bold, design: .rounded))
                                     .foregroundStyle(.black)
                                     .padding(.horizontal, 22)
                                     .padding(.vertical, 12)
@@ -2483,7 +2483,7 @@ struct TVLiveBroadcastDeskView: View {
                                     onSelectVODMovie(vodHit)
                                 } label: {
                                     Label("On-Demand", systemImage: "film.fill")
-                                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                                        .font(.system(size: 24, weight: .bold, design: .rounded))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 18)
                                         .padding(.vertical, 12)
@@ -2504,7 +2504,7 @@ struct TVLiveBroadcastDeskView: View {
                                 }
                             } label: {
                                 Image(systemName: previewAudioLevel.icon)
-                                    .font(.system(size: 20, weight: .bold))
+                                    .font(.system(size: 25, weight: .bold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 18)
                                     .padding(.vertical, 12)
@@ -2517,7 +2517,7 @@ struct TVLiveBroadcastDeskView: View {
                                 onOpenMultiView([stageChannel])
                             } label: {
                                 Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
-                                    .font(.system(size: 19, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 24, weight: .semibold, design: .rounded))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 18)
                                     .padding(.vertical, 12)
@@ -2530,7 +2530,7 @@ struct TVLiveBroadcastDeskView: View {
                                 onOpenTVGuide()
                             } label: {
                                 Label(t("TV Guide"), systemImage: "calendar.day.timeline.left")
-                                    .font(.system(size: 19, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 24, weight: .semibold, design: .rounded))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 18)
                                     .padding(.vertical, 12)
@@ -2543,7 +2543,7 @@ struct TVLiveBroadcastDeskView: View {
                                 onOpenCustomLists()
                             } label: {
                                 Image(systemName: "list.star")
-                                    .font(.system(size: 20, weight: .semibold))
+                                    .font(.system(size: 25, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 12)
@@ -2579,9 +2579,9 @@ struct TVLiveBroadcastDeskView: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: pill.icon)
-                                    .font(.system(size: 16, weight: .bold))
+                                    .font(.system(size: 21, weight: .bold))
                                 Text(t(pill.title))
-                                    .font(.system(size: 19, weight: .bold, design: .rounded))
+                                    .font(.system(size: 24, weight: .bold, design: .rounded))
                             }
                             .foregroundStyle(isSelected ? .black : .white.opacity(0.90))
                             .padding(.horizontal, 20)
@@ -2700,7 +2700,7 @@ struct TVLiveBroadcastDeskView: View {
                             selectedFolderID = nil
                         } label: {
                             Label(t("Categories"), systemImage: "chevron.left")
-                                .font(.system(size: 18, weight: .bold, design: .rounded))
+                                .font(.system(size: 23, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 9)
@@ -2709,12 +2709,12 @@ struct TVLiveBroadcastDeskView: View {
                         .buttonStyle(OzPillButtonStyle())
 
                         Text(folderName)
-                            .font(.system(size: 24, weight: .bold, design: .rounded))
+                            .font(.system(size: 30, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .lineLimit(1)
 
                         Text(tf("{1} titles", channels.count.formatted()))
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 21, weight: .semibold))
                             .foregroundStyle(theme.accent)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
@@ -2729,10 +2729,10 @@ struct TVLiveBroadcastDeskView: View {
                         VStack(spacing: 10) {
                             Spacer()
                             Image(systemName: "tv.slash")
-                                .font(.system(size: 36))
+                                .font(.system(size: 42))
                                 .foregroundStyle(.white.opacity(0.45))
                             Text(t("This category is empty"))
-                                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                .font(.system(size: 28, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.75))
                             Spacer()
                         }
@@ -2776,7 +2776,7 @@ struct TVLiveBroadcastDeskView: View {
                                     showHiddenCategories ? t("Hide Hidden") : tf("Hidden ({1})", "\(hiddenCount)"),
                                     systemImage: showHiddenCategories ? "eye.slash" : "eye"
                                 )
-                                .font(.system(size: 17, weight: .bold, design: .rounded))
+                                .font(.system(size: 22, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 8)
@@ -2806,7 +2806,7 @@ struct TVLiveBroadcastDeskView: View {
                                                 .fill(Color.white.opacity(0.08))
                                             OzResilientImage(urls: [preview?.artworkURLs.first], contentMode: .fit) {
                                                 Image(systemName: isHidden ? "eye.slash.fill" : "square.grid.2x2.fill")
-                                                    .font(.system(size: 22, weight: .semibold))
+                                                    .font(.system(size: 28, weight: .semibold))
                                                     .foregroundStyle(isHidden ? .orange : theme.accent)
                                             }
                                             .padding(8)
@@ -2815,18 +2815,18 @@ struct TVLiveBroadcastDeskView: View {
 
                                     VStack(alignment: .leading, spacing: 4) {
                                             Text(isPinned ? "📌 \(category.name)" : category.name)
-                                                .font(.system(size: 21, weight: .bold, design: .rounded))
+                                                .font(.system(size: 26, weight: .bold, design: .rounded))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(1)
                                             Text(isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()))
-                                                .font(.system(size: 16, weight: .medium))
+                                                .font(.system(size: 21, weight: .medium))
                                                 .foregroundStyle(isHidden ? .orange : .white.opacity(0.58))
                                                 .lineLimit(1)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
 
                                     Image(systemName: "chevron.right")
-                                            .font(.system(size: 16, weight: .bold))
+                                            .font(.system(size: 21, weight: .bold))
                                             .foregroundStyle(.white.opacity(0.45))
                                 }
                                 .padding(.horizontal, 18)
@@ -2912,7 +2912,7 @@ struct TVLiveBroadcastDeskView: View {
                                         .fill(Color.white.opacity(0.08))
                                     OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
                                         Image(systemName: "dot.radiowaves.left.and.right")
-                                                .font(.system(size: 24))
+                                                .font(.system(size: 30))
                                                 .foregroundStyle(theme.accent)
                                     }
                                     .padding(8)
@@ -2922,19 +2922,19 @@ struct TVLiveBroadcastDeskView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 6) {
                                         Text(String(format: "CH %02d", idx + 1))
-                                                .font(.system(size: 14, weight: .heavy, design: .monospaced))
+                                                .font(.system(size: 18, weight: .heavy, design: .monospaced))
                                                 .foregroundStyle(isStage ? theme.accent : .white.opacity(0.50))
                                         if isStage {
                                                 Circle().fill(Color.green).frame(width: 8, height: 8)
                                         }
                                     }
                                     Text(channel.name)
-                                        .font(.system(size: 21, weight: .bold, design: .rounded))
+                                        .font(.system(size: 26, weight: .bold, design: .rounded))
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                     if let cachedNow {
                                         Text(cachedNow.title)
-                                                .font(.system(size: 16, weight: .medium))
+                                                .font(.system(size: 21, weight: .medium))
                                                 .foregroundStyle(theme.accent.opacity(0.92))
                                                 .lineLimit(1)
                                     }
@@ -2943,7 +2943,7 @@ struct TVLiveBroadcastDeskView: View {
 
                                 if fav {
                                     Image(systemName: "heart.fill")
-                                        .font(.system(size: 18, weight: .bold))
+                                        .font(.system(size: 23, weight: .bold))
                                         .foregroundStyle(.pink)
                                 }
                             }
@@ -3030,7 +3030,7 @@ struct TVLiveBroadcastMatchCard: View {
                         .fill(Color.white.opacity(0.09))
                     OzResilientImage(urls: [progURL, match.channel.artwork], contentMode: .fit) {
                         Image(systemName: match.program.isSportsProgram ? "sportscourt.fill" : "tv.fill")
-                            .font(.system(size: 24))
+                            .font(.system(size: 30))
                             .foregroundStyle(theme.accent)
                     }
                     .padding(6)
@@ -3040,26 +3040,26 @@ struct TVLiveBroadcastMatchCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(match.isAiringNow ? "LIVE NOW" : match.program.start.formatted(date: .omitted, time: .shortened))
-                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .font(.system(size: 17, weight: .heavy, design: .rounded))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 3)
                             .background(match.isAiringNow ? Color.green : theme.accent, in: Capsule())
                         if match.matchedVODMovie != nil {
                             Text("ON-DEMAND")
-                                .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                .font(.system(size: 16, weight: .heavy, design: .rounded))
                                 .foregroundStyle(theme.accent)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
                                 .background(theme.accent.opacity(0.18), in: Capsule())
                         } else if !match.isAiringNow && hasAlert {
                             Image(systemName: "bell.fill")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 18, weight: .bold))
                                 .foregroundStyle(.yellow)
                         }
                     }
                     Text(match.channel.name)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 21, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.70))
                         .lineLimit(1)
                 }
@@ -3067,18 +3067,18 @@ struct TVLiveBroadcastMatchCard: View {
             }
 
             Text(match.program.title)
-                .font(.system(size: 21, weight: .bold, design: .rounded))
+                .font(.system(size: 26, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
                 .lineLimit(1)
 
             if let sub = match.program.subtitle, !sub.isEmpty {
                 Text(sub)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 21, weight: .medium))
                     .foregroundStyle(theme.accent.opacity(0.92))
                     .lineLimit(1)
             } else {
                 Text("\(match.program.start.formatted(date: .omitted, time: .shortened)) – \(match.program.end.formatted(date: .omitted, time: .shortened))")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 19, weight: .medium))
                     .foregroundStyle(.white.opacity(0.55))
                     .lineLimit(1)
             }
@@ -3143,7 +3143,7 @@ struct InSightPersonCatalogSheet: View {
                     HStack(spacing: 8) {
                         ProgressView().tint(theme.accent)
                         Text("Finding more…")
-                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .font(.system(size: 19, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white.opacity(0.72))
                     }
                 }
@@ -3154,7 +3154,7 @@ struct InSightPersonCatalogSheet: View {
                     Spacer()
                     ProgressView().tint(theme.accent)
                     Text("Searching your library for \(person.name)…")
-                        .font(.system(size: 19, weight: .medium, design: .rounded))
+                        .font(.system(size: 24, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.75))
                     Spacer()
                 }
@@ -3163,10 +3163,10 @@ struct InSightPersonCatalogSheet: View {
                 VStack(spacing: 14) {
                     Spacer()
                     Image(systemName: "film.stack")
-                        .font(.system(size: 44))
+                        .font(.system(size: 50))
                         .foregroundStyle(.white.opacity(0.38))
                     Text("No other titles featuring \(person.name) were found in your library.")
-                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .font(.system(size: 25, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.72))
                         .multilineTextAlignment(.center)
                     Spacer()
@@ -3202,7 +3202,7 @@ struct InSightPersonCatalogSheet: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                                         Text(entry.section.localizedName(in: lang).uppercased())
-                                            .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                            .font(.system(size: 16, weight: .heavy, design: .rounded))
                                             .foregroundStyle(.black)
                                             .padding(.horizontal, 9)
                                             .padding(.vertical, 4)
@@ -3211,7 +3211,7 @@ struct InSightPersonCatalogSheet: View {
                                     }
 
                                     Text(TopShelfEntry.cleanDisplayTitle(entry.item.name))
-                                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                                        .font(.system(size: 24, weight: .bold, design: .rounded))
                                         .foregroundStyle(.white.opacity(0.94))
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)

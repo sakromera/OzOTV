@@ -814,10 +814,10 @@ struct ContentView: View {
                 VStack {
                     HStack(spacing: 12) {
                         Image(systemName: "text.badge.plus")
-                            .font(.system(size: 22, weight: .bold))
+                            .font(.system(size: 28, weight: .bold))
                             .foregroundStyle(activeTheme.accent)
                         Text(queueNotice)
-                            .font(.system(size: 21, weight: .semibold, design: .rounded))
+                            .font(.system(size: 26, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white)
                     }
                     .padding(.horizontal, 24)
@@ -836,15 +836,15 @@ struct ContentView: View {
                 VStack {
                     HStack(spacing: 18) {
                         Image(systemName: "bell.badge.fill")
-                            .font(.system(size: 26, weight: .bold))
+                            .font(.system(size: 32, weight: .bold))
                             .foregroundStyle(.yellow)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("STARTING NOW · \(kickoff.channelName)")
-                                .font(.system(size: 16, weight: .heavy, design: .rounded))
+                                .font(.system(size: 21, weight: .heavy, design: .rounded))
                                 .foregroundStyle(activeTheme.accent)
                                 .lineLimit(1)
                             Text(kickoff.programTitle)
-                                .font(.system(size: 22, weight: .bold, design: .rounded))
+                                .font(.system(size: 28, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                         }
@@ -858,7 +858,7 @@ struct ContentView: View {
                             }
                         } label: {
                             Label("Tune Now", systemImage: "play.fill")
-                                .font(.system(size: 19, weight: .bold, design: .rounded))
+                                .font(.system(size: 24, weight: .bold, design: .rounded))
                                 .foregroundStyle(.black)
                                 .padding(.horizontal, 20)
                                 .padding(.vertical, 10)
@@ -870,7 +870,7 @@ struct ContentView: View {
                             withAnimation(.easeOut(duration: 0.2)) { activeKickoffReminder = nil }
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 18, weight: .bold))
+                                .font(.system(size: 23, weight: .bold))
                                 .foregroundStyle(.white)
                                 .frame(width: 44, height: 44)
                                 .background(Color.white.opacity(0.14), in: Circle())
@@ -900,7 +900,7 @@ struct ContentView: View {
             if selectedItem == nil, let prompt = postWatchPrompt {
                 AnyView(
                 OzTVModalShell(
-                    style: .dialog(width: 780),
+                    style: .dialog(width: 860),
                     title: t("How was it?"),
                     subtitle: TopShelfEntry.cleanDisplayTitle(prompt.item.name),
                     onClose: {
@@ -910,7 +910,7 @@ struct ContentView: View {
                 ) {
                     VStack(alignment: .leading, spacing: 18) {
                         Text(t("Your rating sharpens future recommendations on all your devices."))
-                            .font(.system(size: 17, weight: .medium, design: .rounded))
+                            .font(.system(size: 22, weight: .medium, design: .rounded))
                             .foregroundStyle(.white.opacity(0.68))
 
                         HStack(spacing: 16) {
@@ -918,7 +918,7 @@ struct ContentView: View {
                                 submitPostWatchReaction(.loved, for: prompt)
                             } label: {
                                 Label(t("Loved it"), systemImage: "heart.fill")
-                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .font(.system(size: 25, weight: .bold, design: .rounded))
                                     .foregroundStyle(.pink)
                                     .frame(maxWidth: .infinity)
                             }
@@ -929,7 +929,7 @@ struct ContentView: View {
                                 submitPostWatchReaction(.liked, for: prompt)
                             } label: {
                                 Label(t("Liked it"), systemImage: "hand.thumbsup.fill")
-                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .font(.system(size: 25, weight: .bold, design: .rounded))
                                     .foregroundStyle(activeTheme.accent)
                                     .frame(maxWidth: .infinity)
                             }
@@ -940,7 +940,7 @@ struct ContentView: View {
                                 submitPostWatchReaction(.notForMe, for: prompt)
                             } label: {
                                 Label(t("Not for me"), systemImage: "hand.thumbsdown.fill")
-                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .font(.system(size: 25, weight: .bold, design: .rounded))
                                     .foregroundStyle(.orange)
                                     .frame(maxWidth: .infinity)
                             }
@@ -1451,17 +1451,17 @@ struct ContentView: View {
                     if let job = activeJob {
                         HStack(spacing: 16) {
                             Image(systemName: job.state == .paused ? "pause.circle.fill" : "arrow.down.circle.fill")
-                                .font(.system(size: 30, weight: .bold))
+                                .font(.system(size: 36, weight: .bold))
                                 .foregroundStyle(job.state == .paused ? .orange : activeTheme.accent)
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 10) {
                                     Text(job.displayTitle)
-                                        .font(.system(size: 20, weight: .bold))
+                                        .font(.system(size: 25, weight: .bold))
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                     Spacer(minLength: 8)
                                     Text(job.state == .paused ? t("Paused") : "\(Int(job.progress * 100))%")
-                                        .font(.system(size: 19, weight: .heavy, design: .rounded))
+                                        .font(.system(size: 24, weight: .heavy, design: .rounded))
                                         .monospacedDigit()
                                         .foregroundStyle(job.state == .paused ? .orange : activeTheme.accent)
                                 }
@@ -1469,7 +1469,7 @@ struct ContentView: View {
                                     .tint(job.state == .paused ? .orange : activeTheme.accent)
                                 if !job.formattedTransferStats.isEmpty {
                                     Text(job.formattedTransferStats)
-                                        .font(.system(size: 16, weight: .medium, design: .rounded))
+                                        .font(.system(size: 21, weight: .medium, design: .rounded))
                                         .monospacedDigit()
                                         .foregroundStyle(.white.opacity(0.68))
                                         .lineLimit(1)
@@ -1491,10 +1491,10 @@ struct ContentView: View {
                     } else if let completedTitle {
                         HStack(spacing: 12) {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 26, weight: .bold))
+                                .font(.system(size: 32, weight: .bold))
                                 .foregroundStyle(.green)
                             Text("\(t("Downloaded")) · \(completedTitle)")
-                                .font(.system(size: 20, weight: .bold))
+                                .font(.system(size: 25, weight: .bold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
                         }
@@ -1740,10 +1740,10 @@ struct ContentView: View {
                 Color.black.overlay {
                     VStack(spacing: 24) {
                         Text(t("This stream does not have a playable URL."))
-                            .font(.system(size: 26, weight: .semibold))
+                            .font(.system(size: 32, weight: .semibold))
                             .foregroundStyle(.white)
                         Button(t("Back")) { selectedItem = nil }
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(.system(size: 28, weight: .semibold))
                             .buttonStyle(OzButtonStyle(variant: .secondary))
                     }
                 }
@@ -2145,7 +2145,7 @@ struct ContentView: View {
                     asyncSearchResults = []
                 } label: {
                     Label(t("Back"), systemImage: "chevron.left")
-                        .font(.system(size: 25, weight: .semibold))
+                        .font(.system(size: 31, weight: .semibold))
                 }
                 .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
 
@@ -2158,7 +2158,7 @@ struct ContentView: View {
 
                 HStack(spacing: 12) {
                     Text(scopeBadge)
-                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .font(.system(size: 25, weight: .bold, design: .rounded))
                         .foregroundStyle(activeTheme.accent)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
@@ -2169,7 +2169,7 @@ struct ContentView: View {
                             ProgressView().tint(activeTheme.accent)
                         } else {
                             Text(tf("{1} titles", titles.count.formatted()))
-                                .font(.system(size: 22, weight: .medium))
+                                .font(.system(size: 28, weight: .medium))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -2194,7 +2194,7 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 28) {
                         VStack(alignment: .leading, spacing: 14) {
                             Text(t("Instant Vibes & Studios"))
-                                .font(.system(size: 26, weight: .bold, design: .rounded))
+                                .font(.system(size: 32, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.88))
 
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -2206,10 +2206,10 @@ struct ContentView: View {
                                         } label: {
                                             HStack(spacing: 10) {
                                                 Image(systemName: tile.icon)
-                                                    .font(.system(size: 20, weight: .bold))
+                                                    .font(.system(size: 25, weight: .bold))
                                                     .foregroundStyle(accent)
                                                 Text(t(tile.label))
-                                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                                    .font(.system(size: 25, weight: .bold, design: .rounded))
                                                     .foregroundStyle(.white)
                                             }
                                             .padding(.horizontal, 22)
@@ -2230,7 +2230,7 @@ struct ContentView: View {
                         if !discoveryTop.isEmpty {
                             VStack(alignment: .leading, spacing: 14) {
                                 Text(t("Trending Across Your Library"))
-                                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                                    .font(.system(size: 34, weight: .bold, design: .rounded))
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 210, maximum: 255), spacing: 24)], spacing: 26) {
                                     ForEach(discoveryTop) { entry in
                                         Button {
@@ -2264,7 +2264,7 @@ struct ContentView: View {
                     : []
                 if titles.isEmpty && liveProgramHits.isEmpty && (store.isLoading || isSearchInFlight) {
                     ProgressView(isSearchInFlight ? t("Searching…") : t("Loading titles…"))
-                        .font(.system(size: 25, weight: .medium))
+                        .font(.system(size: 31, weight: .medium))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if store.items.values.allSatisfy(\.isEmpty) {
                     ContentUnavailableView(
@@ -2296,7 +2296,7 @@ struct ContentView: View {
                                         searchSectionFilter = nil
                                     } label: {
                                         Text("\(t("All")) (\(titles.count))")
-                                            .font(.system(size: 21, weight: .bold))
+                                            .font(.system(size: 26, weight: .bold))
                                     }
                                     .buttonStyle(OzButtonStyle(variant: effectiveSearchFilter == nil ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
 
@@ -2307,7 +2307,7 @@ struct ContentView: View {
                                                 searchSectionFilter = sec
                                             } label: {
                                                 Text("\(sec.localizedName(in: activeLanguage)) (\(count))")
-                                                    .font(.system(size: 21, weight: .semibold))
+                                                    .font(.system(size: 26, weight: .semibold))
                                             }
                                             .buttonStyle(OzButtonStyle(variant: effectiveSearchFilter == sec ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
                                         }
@@ -2326,7 +2326,7 @@ struct ContentView: View {
                                             Image(systemName: "dot.radiowaves.left.and.right")
                                                 .foregroundStyle(.green)
                                             Text("Airing Live & Upcoming (\(liveProgramHits.count))")
-                                                .font(.system(size: 30, weight: .bold, design: .rounded))
+                                                .font(.system(size: 36, weight: .bold, design: .rounded))
                                         }
                                         ScrollView(.horizontal, showsIndicators: false) {
                                             LazyHStack(spacing: 22) {
@@ -2383,7 +2383,7 @@ struct ContentView: View {
                             if !sectionResults.isEmpty {
                                 VStack(alignment: .leading, spacing: 18) {
                                     Text(section.localizedName(in: activeLanguage))
-                                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                                        .font(.system(size: 38, weight: .bold, design: .rounded))
                                     LazyVGrid(columns: columns(for: section), spacing: 22) {
                                         ForEach(sectionResults) { result in
                                             let sectionQueue = sectionResults.map(\.item)
@@ -2402,7 +2402,7 @@ struct ContentView: View {
                                                     )
                                                     if let category = store.categories[section]?.first(where: { $0.id == result.item.categoryID }) {
                                                         Text(category.name)
-                                                            .font(.system(size: 22, weight: .medium))
+                                                            .font(.system(size: 28, weight: .medium))
                                                             .foregroundStyle(.secondary)
                                                             .lineLimit(1)
                                                             .frame(maxWidth: .infinity)
@@ -2561,7 +2561,7 @@ struct ContentView: View {
                                     .scaleEffect(1.2)
                                     .tint(activeTheme.accent)
                                 Text(t("Loading your library…"))
-                                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 28, weight: .semibold, design: .rounded))
                                     .foregroundStyle(.white.opacity(0.78))
                             }
                             .padding(.horizontal, 26)
@@ -2577,10 +2577,10 @@ struct ContentView: View {
                         } else if !hasAnyActivity {
                             VStack(alignment: .leading, spacing: 18) {
                                 Text(t("Your Home is Ready"))
-                                    .font(.system(size: 36, weight: .bold, design: .rounded))
+                                    .font(.system(size: 42, weight: .bold, design: .rounded))
                                     .foregroundStyle(.white)
                                 Text(t("Start watching Live TV, Movies, or Series — your Up Next, Live Now, My List, and downloads will appear right here."))
-                                    .font(.system(size: 22, weight: .medium))
+                                    .font(.system(size: 28, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.72))
                                     .frame(maxWidth: 960, alignment: .leading)
                                 HStack(spacing: 18) {
@@ -2588,21 +2588,21 @@ struct ContentView: View {
                                         handleSidebarSelection(.liveTV)
                                     } label: {
                                         Label(t("Live TV"), systemImage: "dot.radiowaves.left.and.right")
-                                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                                            .font(.system(size: 28, weight: .bold, design: .rounded))
                                     }
                                     .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 14))
                                     Button {
                                         handleSidebarSelection(.movies)
                                     } label: {
                                         Label(t("Movies"), systemImage: "film.fill")
-                                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                                            .font(.system(size: 28, weight: .bold, design: .rounded))
                                     }
                                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 14))
                                     Button {
                                         handleSidebarSelection(.series)
                                     } label: {
                                         Label(t("Series"), systemImage: "tv.fill")
-                                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                                            .font(.system(size: 28, weight: .bold, design: .rounded))
                                     }
                                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 14))
                                 }
@@ -2616,10 +2616,10 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(t("Up Next"))
-                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                        .font(.system(size: 36, weight: .bold, design: .rounded))
                                     Spacer()
                                     Text(tf(upNextCount == 1 ? "{1} title" : "{1} titles", upNextCount.formatted()))
-                                        .font(.system(size: 20, weight: .medium))
+                                        .font(.system(size: 25, weight: .medium))
                                         .foregroundStyle(.white.opacity(0.65))
                                 }
 
@@ -2653,17 +2653,17 @@ struct ContentView: View {
 
                                                             VStack(alignment: .leading, spacing: 6) {
                                                                 Text("+\(alert.newCount) \(t("NEW EPISODE"))")
-                                                                    .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                                                    .font(.system(size: 17, weight: .heavy, design: .rounded))
                                                                     .foregroundStyle(.black)
                                                                     .padding(.horizontal, 10)
                                                                     .padding(.vertical, 4)
                                                                     .background(Color.green, in: Capsule())
                                                                 Text(TopShelfEntry.cleanDisplayTitle(alert.seriesName))
-                                                                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                                                                    .font(.system(size: 28, weight: .bold, design: .rounded))
                                                                     .foregroundStyle(.white)
                                                                     .lineLimit(1)
                                                                 Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
-                                                                    .font(.system(size: 15, weight: .semibold))
+                                                                    .font(.system(size: 19, weight: .semibold))
                                                                     .foregroundStyle(.white.opacity(0.75))
                                                             }
                                                             .padding(16)
@@ -2705,7 +2705,7 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Label(t("Live Now"), systemImage: "dot.radiowaves.left.and.right")
-                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                        .font(.system(size: 36, weight: .bold, design: .rounded))
                                     Spacer()
                                 }
 
@@ -2724,7 +2724,7 @@ struct ContentView: View {
                                                                 .fill(Color.white.opacity(0.08))
                                                             OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
                                                                 Image(systemName: "dot.radiowaves.left.and.right")
-                                                                    .font(.system(size: 24))
+                                                                    .font(.system(size: 30))
                                                                     .foregroundStyle(activeTheme.accent)
                                                             }
                                                             .padding(8)
@@ -2733,17 +2733,17 @@ struct ContentView: View {
 
                                                         VStack(alignment: .leading, spacing: 4) {
                                                             Text(channel.name)
-                                                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                                                                .font(.system(size: 25, weight: .bold, design: .rounded))
                                                                 .foregroundStyle(.white)
                                                                 .lineLimit(1)
                                                             if let nowProg = store.currentProgram(for: channel) {
                                                                 Text(nowProg.title)
-                                                                    .font(.system(size: 15, weight: .medium))
+                                                                    .font(.system(size: 19, weight: .medium))
                                                                     .foregroundStyle(activeTheme.accent)
                                                                     .lineLimit(1)
                                                             } else {
                                                                 Text(t("Live TV"))
-                                                                    .font(.system(size: 15, weight: .medium))
+                                                                    .font(.system(size: 19, weight: .medium))
                                                                     .foregroundStyle(.white.opacity(0.6))
                                                             }
                                                         }
@@ -2751,13 +2751,13 @@ struct ContentView: View {
 
                                                         if fav {
                                                             Image(systemName: "bookmark.fill")
-                                                                .font(.system(size: 16, weight: .bold))
+                                                                .font(.system(size: 21, weight: .bold))
                                                                 .foregroundStyle(activeTheme.accent)
                                                         }
                                                     }
                                                     .padding(.horizontal, 16)
                                                     .padding(.vertical, 14)
-                                                    .frame(width: 340, alignment: .leading)
+                                                    .frame(width: 396, alignment: .leading)
                                                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                                                 }
                                                 .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.04, fillOnFocus: true))
@@ -2792,10 +2792,10 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Label(t("My List"), systemImage: "bookmark.fill")
-                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                        .font(.system(size: 36, weight: .bold, design: .rounded))
                                     Spacer()
                                     Text(tf(myListEntries.count == 1 ? "{1} title" : "{1} titles", myListEntries.count.formatted()))
-                                        .font(.system(size: 20, weight: .medium))
+                                        .font(.system(size: 25, weight: .medium))
                                         .foregroundStyle(.white.opacity(0.65))
                                 }
 
@@ -2815,9 +2815,9 @@ struct ContentView: View {
                                                         progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress,
                                                         downloadProgress: downloadManager.activeJob(section: entry.section, itemID: entry.item.id)?.progress,
                                                         isDownloaded: downloadManager.isDownloaded(section: entry.section, itemID: entry.item.id),
-                                                        posterHeight: 270
+                                                        posterHeight: 285
                                                     )
-                                                    .frame(width: 205)
+                                                    .frame(width: 226)
                                                 }
                                                 .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
                                                 .focused($focusedHomeTarget, equals: .favourite(entry.id))
@@ -2863,10 +2863,10 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(alignment: .center) {
                                     Label(t("Downloads"), systemImage: "arrow.down.circle.fill")
-                                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                                        .font(.system(size: 36, weight: .bold, design: .rounded))
                                     if downloadManager.totalStorageBytes > 0 {
                                         Text(downloadManager.formattedTotalStorage)
-                                            .font(.system(size: 19, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 24, weight: .semibold, design: .rounded))
                                             .foregroundStyle(activeTheme.accent)
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 5)
@@ -2876,7 +2876,7 @@ struct ContentView: View {
                                     Button(t("Downloads")) {
                                         showingDownloads = true
                                     }
-                                    .font(.system(size: 20, weight: .semibold))
+                                    .font(.system(size: 25, weight: .semibold))
                                     .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 8))
                                 }
 
@@ -2894,7 +2894,7 @@ struct ContentView: View {
                                                             isFavourite: false,
                                                             progress: nil,
                                                             downloadProgress: job.progress,
-                                                            posterHeight: 270
+                                                            posterHeight: 285
                                                         )
                                                         let statusLabel: String = switch job.state {
                                                         case .queued: t("Queued")
@@ -2903,13 +2903,13 @@ struct ContentView: View {
                                                         case .failed: t("Download Failed")
                                                         }
                                                         Text(statusLabel)
-                                                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                                                            .font(.system(size: 22, weight: .bold, design: .rounded))
                                                             .foregroundStyle(job.state == .paused ? .orange : activeTheme.accent)
                                                             .lineLimit(1)
                                                             .padding(.horizontal, 8)
                                                             .padding(.bottom, 6)
                                                     }
-                                                    .frame(width: 205)
+                                                    .frame(width: 226)
                                                 }
                                                 .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
                                                 .focused($focusedHomeTarget, equals: .downloadItem("job-\(job.id)"))
@@ -2935,16 +2935,16 @@ struct ContentView: View {
                                                             section: entry.section,
                                                             isFavourite: false,
                                                             progress: userStore.historyEntry(for: (entry.parentSeries ?? entry.item).id, in: entry.section)?.progress,
-                                                            posterHeight: 270
+                                                            posterHeight: 285
                                                         )
                                                         Text("\(t("Offline")) · \(entry.formattedSize)")
-                                                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                                                            .font(.system(size: 22, weight: .bold, design: .rounded))
                                                             .foregroundStyle(.green)
                                                             .lineLimit(1)
                                                             .padding(.horizontal, 8)
                                                             .padding(.bottom, 6)
                                                     }
-                                                    .frame(width: 205)
+                                                    .frame(width: 226)
                                                 }
                                                 .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
                                                 .focused($focusedHomeTarget, equals: .downloadItem(entry.id))
@@ -3058,14 +3058,14 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     HStack {
                         Label(t("Discover"), systemImage: "sparkles")
-                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                            .font(.system(size: 38, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                         Spacer()
                         Button {
                             showingTasteOnboarding = true
                         } label: {
                             Label(t("Taste Studio"), systemImage: "wand.and.stars")
-                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                                .font(.system(size: 25, weight: .bold, design: .rounded))
                         }
                         .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
                     }
@@ -3077,7 +3077,7 @@ struct ContentView: View {
                                 .scaleEffect(1.2)
                                 .tint(activeTheme.accent)
                             Text(t("Curating your picks…"))
-                                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                .font(.system(size: 28, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.78))
                         }
                         .padding(.horizontal, 26)
@@ -3102,7 +3102,7 @@ struct ContentView: View {
                     if !homeTopTen.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(t("Top 10 in Your Library"))
-                                .font(.system(size: 30, weight: .bold, design: .rounded))
+                                .font(.system(size: 36, weight: .bold, design: .rounded))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 26) {
                                     ForEach(homeTopTen) { entry in
@@ -3143,7 +3143,7 @@ struct ContentView: View {
                     if !hubs.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(t("Browse by Hub"))
-                                .font(.system(size: 30, weight: .bold, design: .rounded))
+                                .font(.system(size: 36, weight: .bold, design: .rounded))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 22) {
                                     ForEach(hubs) { match in
@@ -3168,10 +3168,10 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(alignment: .firstTextBaseline, spacing: 12) {
                                 Label(t(shelf.title), systemImage: shelf.icon)
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    .font(.system(size: 36, weight: .bold, design: .rounded))
                                 if let sub = shelf.subtitle {
                                     Text(t(sub))
-                                        .font(.system(size: 19, weight: .medium))
+                                        .font(.system(size: 24, weight: .medium))
                                         .foregroundStyle(.white.opacity(0.58))
                                 }
                                 Spacer()
@@ -3432,14 +3432,14 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 32) {
                 HStack(spacing: 18) {
                     Text(t("My Stuff"))
-                        .font(.system(size: 42, weight: .bold, design: .rounded))
+                        .font(.system(size: 48, weight: .bold, design: .rounded))
                     Spacer()
                     Button {
                         showingMyStuff = false
                         showingFavourites = true
                     } label: {
                         Label("\(t("My List")) (\(userStore.favourites.count))", systemImage: "bookmark.fill")
-                            .font(.system(size: 21, weight: .semibold))
+                            .font(.system(size: 26, weight: .semibold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
                     .focused($focusedMyStuffPrimary)
@@ -3449,7 +3449,7 @@ struct ContentView: View {
                         showingDownloads = true
                     } label: {
                         Label("\(t("Downloads")) (\(downloadManager.downloads.count))", systemImage: "arrow.down.circle.fill")
-                            .font(.system(size: 21, weight: .semibold))
+                            .font(.system(size: 26, weight: .semibold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
 
@@ -3458,7 +3458,7 @@ struct ContentView: View {
                         showingWatchHistory = true
                     } label: {
                         Label("\(t("Watch History")) (\(userStore.watchHistory.count))", systemImage: "clock.arrow.circlepath")
-                            .font(.system(size: 21, weight: .semibold))
+                            .font(.system(size: 26, weight: .semibold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
                 }
@@ -3476,13 +3476,13 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(alignment: .center, spacing: 16) {
                                 Label(t("Watch History"), systemImage: "clock.arrow.circlepath")
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    .font(.system(size: 36, weight: .bold, design: .rounded))
                                 Spacer()
                                 Button(t("See All")) {
                                     showingMyStuff = false
                                     showingWatchHistory = true
                                 }
-                                .font(.system(size: 20, weight: .semibold))
+                                .font(.system(size: 25, weight: .semibold))
                                 .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 8))
                             }
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -3500,7 +3500,7 @@ struct ContentView: View {
                                                     posterHeight: 270
                                                 )
                                                 Text(entry.subtitle)
-                                                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                                                    .font(.system(size: 21, weight: .semibold, design: .rounded))
                                                     .foregroundStyle(entry.isCompleted ? .green : activeTheme.accent)
                                                     .lineLimit(1)
                                                     .padding(.horizontal, 8)
@@ -3539,7 +3539,7 @@ struct ContentView: View {
                     if !userStore.favourites.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(t("My List"), systemImage: "bookmark.fill")
-                                .font(.system(size: 30, weight: .bold, design: .rounded))
+                                .font(.system(size: 36, weight: .bold, design: .rounded))
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 24) {
                                     ForEach(userStore.favourites.prefix(24)) { fav in
@@ -3577,10 +3577,10 @@ struct ContentView: View {
                     if !downloadManager.downloads.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
-                                Text(t("Downloads")).font(.system(size: 30, weight: .bold, design: .rounded))
+                                Text(t("Downloads")).font(.system(size: 36, weight: .bold, design: .rounded))
                                 Spacer()
                                 Text(downloadManager.formattedTotalStorage)
-                                    .font(.system(size: 20, weight: .bold))
+                                    .font(.system(size: 25, weight: .bold))
                                     .foregroundStyle(activeTheme.accent)
                             }
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -3635,15 +3635,15 @@ struct ContentView: View {
                         showingMyStuff = true
                     } label: {
                         Label(t("My Stuff"), systemImage: "chevron.left")
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(.system(size: 28, weight: .semibold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 10))
 
                     Label(t("Watch History"), systemImage: "clock.arrow.circlepath")
-                        .font(.system(size: 38, weight: .bold, design: .rounded))
+                        .font(.system(size: 44, weight: .bold, design: .rounded))
 
                     Text("\(userStore.watchHistory.count)")
-                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .font(.system(size: 25, weight: .bold, design: .rounded))
                         .foregroundStyle(activeTheme.accent)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
@@ -3656,7 +3656,7 @@ struct ContentView: View {
                             confirmClearHistoryAlert = true
                         } label: {
                             Label(t("Clear All"), systemImage: "trash")
-                                .font(.system(size: 21, weight: .semibold))
+                                .font(.system(size: 26, weight: .semibold))
                                 .foregroundStyle(.red)
                         }
                         .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
@@ -3692,7 +3692,7 @@ struct ContentView: View {
                                                 .fill(Color.white.opacity(0.08))
                                                 .overlay(
                                                     Image(systemName: entry.section.icon)
-                                                        .font(.system(size: 26))
+                                                        .font(.system(size: 32))
                                                         .foregroundStyle(activeTheme.accent)
                                                 )
                                         }
@@ -3701,12 +3701,12 @@ struct ContentView: View {
 
                                         VStack(alignment: .leading, spacing: 6) {
                                             Text(TopShelfEntry.cleanDisplayTitle(entry.item.name))
-                                                .font(.system(size: 23, weight: .bold, design: .rounded))
+                                                .font(.system(size: 29, weight: .bold, design: .rounded))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(2)
 
                                             Text(entry.subtitle)
-                                                .font(.system(size: 18, weight: .semibold))
+                                                .font(.system(size: 23, weight: .semibold))
                                                 .foregroundStyle(entry.isCompleted ? .green : activeTheme.accent)
                                                 .lineLimit(1)
 
@@ -3717,7 +3717,7 @@ struct ContentView: View {
                                             }
 
                                             Text(relativeFormatter.localizedString(for: entry.watchedAt, relativeTo: .now))
-                                                .font(.system(size: 16, weight: .medium))
+                                                .font(.system(size: 21, weight: .medium))
                                                 .foregroundStyle(.white.opacity(0.55))
                                         }
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3748,7 +3748,7 @@ struct ContentView: View {
                                     userStore.removeFromHistory(entry, playbackURLProvider: resolvePlaybackURL)
                                 } label: {
                                     Image(systemName: "trash.fill")
-                                        .font(.system(size: 20, weight: .bold))
+                                        .font(.system(size: 25, weight: .bold))
                                         .foregroundStyle(.red.opacity(0.9))
                                         .frame(width: 58, height: 118)
                                         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -3784,11 +3784,11 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
                 Text(title)
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .font(.system(size: 36, weight: .bold, design: .rounded))
                     .lineLimit(1)
                 Spacer()
                 Text(tf(items.count == 1 ? "{1} title" : "{1} titles", items.count.formatted()))
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.system(size: 25, weight: .medium))
                     .foregroundStyle(.white.opacity(0.65))
             }
 
@@ -3814,12 +3814,12 @@ struct ContentView: View {
                                 )
                                 HStack(spacing: 6) {
                                     Text(t(rec.reason))
-                                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                                        .font(.system(size: 21, weight: .bold, design: .rounded))
                                         .foregroundStyle(activeTheme.accent)
                                         .lineLimit(1)
                                     if let rating = TopShelfEntry.formatRating(rec.item.rating) {
                                         Text("· ★ \(rating)")
-                                            .font(.system(size: 16, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 21, weight: .semibold, design: .rounded))
                                             .foregroundStyle(.yellow.opacity(0.9))
                                     }
                                 }
@@ -3932,18 +3932,18 @@ struct ContentView: View {
                     showingMyStuff = true
                 } label: {
                     Label(t("My Stuff"), systemImage: "chevron.left")
-                        .font(.system(size: 26, weight: .semibold))
+                        .font(.system(size: 32, weight: .semibold))
                 }
                 .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
 
                 Label(t("My List"), systemImage: "bookmark.fill")
-                    .font(.system(size: 40, weight: .bold, design: .rounded))
+                    .font(.system(size: 46, weight: .bold, design: .rounded))
                     .lineLimit(1)
 
                 Spacer()
 
                 Text(tf(favouriteEntries.count == 1 ? "{1} title" : "{1} titles", favouriteEntries.count.formatted()))
-                    .font(.system(size: 25, weight: .medium))
+                    .font(.system(size: 31, weight: .medium))
                     .foregroundStyle(.white.opacity(0.72))
             }
             .focusSection()
@@ -3969,7 +3969,7 @@ struct ContentView: View {
                                 favouritesSectionFilter = nil
                             } label: {
                                 Text("\(t("All")) (\(favouriteEntries.count))")
-                                    .font(.system(size: 21, weight: .bold))
+                                    .font(.system(size: 26, weight: .bold))
                             }
                             .buttonStyle(OzButtonStyle(variant: effectiveFavFilter == nil ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
 
@@ -3980,7 +3980,7 @@ struct ContentView: View {
                                         favouritesSectionFilter = sec
                                     } label: {
                                         Text("\(sec.localizedName(in: activeLanguage)) (\(count))")
-                                            .font(.system(size: 21, weight: .semibold))
+                                            .font(.system(size: 26, weight: .semibold))
                                     }
                                     .buttonStyle(OzButtonStyle(variant: effectiveFavFilter == sec ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
                                 }
@@ -3999,7 +3999,7 @@ struct ContentView: View {
                                 if !sectionFavs.isEmpty {
                                     VStack(alignment: .leading, spacing: 18) {
                                         Text(section.localizedName(in: activeLanguage))
-                                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                                            .font(.system(size: 38, weight: .bold, design: .rounded))
                                         LazyVGrid(columns: columns(for: section), spacing: 22) {
                                             ForEach(sectionFavs) { fav in
                                                 let queue = sectionFavs.map(\.item)
@@ -4064,17 +4064,17 @@ struct ContentView: View {
                     showingMyStuff = true
                 } label: {
                     Label(t("My Stuff"), systemImage: "chevron.left")
-                        .font(.system(size: 26, weight: .semibold))
+                        .font(.system(size: 32, weight: .semibold))
                 }
                 .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
 
                 Text(t("Downloads"))
-                    .font(.system(size: 40, weight: .bold, design: .rounded))
+                    .font(.system(size: 46, weight: .bold, design: .rounded))
                     .lineLimit(1)
 
                 if downloadManager.totalStorageBytes > 0 {
                     Text(downloadManager.formattedTotalStorage)
-                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .font(.system(size: 25, weight: .bold, design: .rounded))
                         .foregroundStyle(activeTheme.accent)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
@@ -4088,7 +4088,7 @@ struct ContentView: View {
                         downloadManager.deleteAllDownloads()
                     } label: {
                         Label(t("Delete All Downloads"), systemImage: "trash")
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(.system(size: 28, weight: .semibold))
                             .foregroundStyle(.orange)
                     }
                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
@@ -4097,12 +4097,12 @@ struct ContentView: View {
             .focusSection()
 
             Text(t("Apple TV may clear cached downloads when storage is low."))
-                .font(.system(size: 19, weight: .medium))
+                .font(.system(size: 24, weight: .medium))
                 .foregroundStyle(.white.opacity(0.55))
 
             if let notice = downloadManager.statusNotice {
                 Text(t(notice))
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 25, weight: .semibold))
                     .foregroundStyle(.orange)
             }
 
@@ -4119,18 +4119,18 @@ struct ContentView: View {
                         if !downloadManager.activeJobs.isEmpty {
                             VStack(alignment: .leading, spacing: 14) {
                                 Text(t("Downloading"))
-                                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                                    .font(.system(size: 36, weight: .bold, design: .rounded))
                                 ForEach(downloadManager.activeJobs) { job in
                                     HStack(spacing: 20) {
                                         VStack(alignment: .leading, spacing: 8) {
                                             Text(job.displayTitle)
-                                                .font(.system(size: 24, weight: .bold))
+                                                .font(.system(size: 30, weight: .bold))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(1)
                                             switch job.state {
                                             case .queued:
                                                 Text(t("Queued"))
-                                                    .font(.system(size: 19, weight: .medium))
+                                                    .font(.system(size: 24, weight: .medium))
                                                     .foregroundStyle(.white.opacity(0.65))
                                             case .downloading:
                                                 VStack(alignment: .leading, spacing: 6) {
@@ -4139,13 +4139,13 @@ struct ContentView: View {
                                                             .tint(activeTheme.accent)
                                                             .frame(maxWidth: 420)
                                                         Text("\(Int(job.progress * 100))%")
-                                                            .font(.system(size: 19, weight: .bold, design: .rounded))
+                                                            .font(.system(size: 24, weight: .bold, design: .rounded))
                                                             .monospacedDigit()
                                                             .foregroundStyle(activeTheme.accent)
                                                     }
                                                     if !job.formattedTransferStats.isEmpty {
                                                         Text(job.formattedTransferStats)
-                                                            .font(.system(size: 17, weight: .medium, design: .rounded))
+                                                            .font(.system(size: 22, weight: .medium, design: .rounded))
                                                             .monospacedDigit()
                                                             .foregroundStyle(.white.opacity(0.66))
                                                     }
@@ -4157,20 +4157,20 @@ struct ContentView: View {
                                                             .tint(.orange)
                                                             .frame(maxWidth: 420)
                                                         Text("\(t("Paused")) · \(Int(job.progress * 100))%")
-                                                            .font(.system(size: 19, weight: .bold, design: .rounded))
+                                                            .font(.system(size: 24, weight: .bold, design: .rounded))
                                                             .monospacedDigit()
                                                             .foregroundStyle(.orange)
                                                     }
                                                     if !job.formattedTransferStats.isEmpty {
                                                         Text(job.formattedTransferStats)
-                                                            .font(.system(size: 17, weight: .medium, design: .rounded))
+                                                            .font(.system(size: 22, weight: .medium, design: .rounded))
                                                             .monospacedDigit()
                                                             .foregroundStyle(.white.opacity(0.58))
                                                     }
                                                 }
                                             case .failed(let err):
                                                 Text("\(t("Download Failed")): \(err)")
-                                                    .font(.system(size: 19, weight: .medium))
+                                                    .font(.system(size: 24, weight: .medium))
                                                     .foregroundStyle(.orange)
                                                     .lineLimit(1)
                                             }
@@ -4180,25 +4180,25 @@ struct ContentView: View {
                                             Button(t("Pause")) {
                                                 downloadManager.pauseDownload(id: job.id)
                                             }
-                                            .font(.system(size: 21, weight: .bold))
+                                            .font(.system(size: 26, weight: .bold))
                                             .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 12, horizontalPadding: 22, verticalPadding: 10))
                                         } else if job.state == .paused {
                                             Button(t("Resume")) {
                                                 downloadManager.resumeDownload(id: job.id)
                                             }
-                                            .font(.system(size: 21, weight: .bold))
+                                            .font(.system(size: 26, weight: .bold))
                                             .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 12, horizontalPadding: 22, verticalPadding: 10))
                                         } else if case .failed = job.state {
                                             Button(t("Retry")) {
                                                 downloadManager.retryDownload(id: job.id)
                                             }
-                                            .font(.system(size: 21, weight: .bold))
+                                            .font(.system(size: 26, weight: .bold))
                                             .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 12, horizontalPadding: 22, verticalPadding: 10))
                                         }
                                         Button(t("Cancel")) {
                                             downloadManager.cancelDownload(id: job.id)
                                         }
-                                        .font(.system(size: 21, weight: .semibold))
+                                        .font(.system(size: 26, weight: .semibold))
                                         .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 12, horizontalPadding: 22, verticalPadding: 10))
                                     }
                                     .padding(22)
@@ -4218,10 +4218,10 @@ struct ContentView: View {
                                 VStack(alignment: .leading, spacing: 18) {
                                     HStack {
                                         Text(t("Movies"))
-                                            .font(.system(size: 30, weight: .bold, design: .rounded))
+                                            .font(.system(size: 36, weight: .bold, design: .rounded))
                                         Spacer()
                                         Text("\(grouped.movies.count)")
-                                            .font(.system(size: 22, weight: .semibold))
+                                            .font(.system(size: 28, weight: .semibold))
                                             .foregroundStyle(.white.opacity(0.65))
                                     }
                                     LazyVGrid(columns: columns(for: .movies), spacing: 22) {
@@ -4242,7 +4242,7 @@ struct ContentView: View {
                                                         isDownloaded: true
                                                     )
                                                     Text("\(t("Offline")) · \(entry.formattedSize)")
-                                                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                                                        .font(.system(size: 22, weight: .bold, design: .rounded))
                                                         .foregroundStyle(.green)
                                                         .padding(.horizontal, 6)
                                                 }
@@ -4266,10 +4266,10 @@ struct ContentView: View {
                                 VStack(alignment: .leading, spacing: 16) {
                                     HStack(spacing: 16) {
                                         Text(seriesGroup.title)
-                                            .font(.system(size: 30, weight: .bold, design: .rounded))
+                                            .font(.system(size: 36, weight: .bold, design: .rounded))
                                             .lineLimit(1)
                                         Text("\(seriesGroup.episodes.count) \(t("Episodes")) · \(seriesGroup.formattedSize)")
-                                            .font(.system(size: 20, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 25, weight: .semibold, design: .rounded))
                                             .foregroundStyle(activeTheme.accent)
                                             .padding(.horizontal, 14)
                                             .padding(.vertical, 6)
@@ -4281,7 +4281,7 @@ struct ContentView: View {
                                             }
                                         } label: {
                                             Label(t("Remove Series"), systemImage: "trash")
-                                                .font(.system(size: 20, weight: .semibold))
+                                                .font(.system(size: 25, weight: .semibold))
                                                 .foregroundStyle(.orange)
                                         }
                                         .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 10))
@@ -4310,7 +4310,7 @@ struct ContentView: View {
                                                         )
                                                         .frame(width: 215)
                                                         Text("\(t("Offline")) · \(entry.formattedSize)")
-                                                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                                                            .font(.system(size: 22, weight: .bold, design: .rounded))
                                                             .foregroundStyle(.green)
                                                             .padding(.horizontal, 6)
                                                     }
@@ -4354,10 +4354,10 @@ private struct LibrarySearchField: View {
     var body: some View {
         HStack(spacing: 14) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 23, weight: .semibold))
+                .font(.system(size: 29, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.75))
             TextField(prompt, text: $text)
-                .font(.system(size: 25, weight: .medium))
+                .font(.system(size: 31, weight: .medium))
                 .textFieldStyle(.plain)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -4371,7 +4371,7 @@ private struct LibrarySearchField: View {
                     text = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 24))
+                        .font(.system(size: 30))
                 }
                 .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 18, horizontalPadding: 10, verticalPadding: 6))
                 .accessibilityLabel("Clear search")
@@ -4491,14 +4491,14 @@ private struct StreamCard: View {
             VStack(spacing: 14) {
                 artwork(size: 74)
                 Text(item.name)
-                    .font(.system(size: 27, weight: .semibold))
+                    .font(.system(size: 33, weight: .semibold))
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                     .minimumScaleFactor(0.80)
                     .frame(maxWidth: .infinity)
             }
             .padding(18)
-            .frame(maxWidth: .infinity, minHeight: 164)
+            .frame(maxWidth: .infinity, minHeight: 178)
             .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18))
             .overlay(alignment: .topTrailing) {
                 if isFavourite {
@@ -4569,7 +4569,7 @@ private struct StreamCard: View {
                             }
                             .frame(width: 18, height: 18)
                             Text("\(Int(downloadProgress * 100))%")
-                                .font(.system(size: 16, weight: .heavy, design: .rounded))
+                                .font(.system(size: 21, weight: .heavy, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(.white)
                         }
@@ -4579,14 +4579,14 @@ private struct StreamCard: View {
                         .padding(10)
                     } else if isDownloaded {
                         Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.system(size: 25, weight: .bold))
                             .foregroundStyle(.green)
                             .padding(8)
                             .background(.black.opacity(0.74), in: Circle())
                             .padding(10)
                     } else if let qualityTag {
                         Text(qualityTag)
-                            .font(.system(size: 14, weight: .heavy, design: .rounded))
+                            .font(.system(size: 18, weight: .heavy, design: .rounded))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
@@ -4598,7 +4598,7 @@ private struct StreamCard: View {
                     HStack(spacing: 6) {
                         if let ratingText {
                             Text("★ \(ratingText)")
-                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                .font(.system(size: 19, weight: .bold, design: .rounded))
                                 .foregroundStyle(.yellow)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
@@ -4615,11 +4615,11 @@ private struct StreamCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
                 Text(item.name)
-                    .font(.system(size: 21, weight: .semibold, design: .rounded))
+                    .font(.system(size: 26, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.94))
                     .multilineTextAlignment(.leading)
                     .lineLimit(2)
-                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, minHeight: 66, alignment: .topLeading)
                     .padding(.horizontal, 6)
                     .padding(.bottom, 6)
             }
@@ -4628,7 +4628,7 @@ private struct StreamCard: View {
 
     private var favouriteBadge: some View {
         Image(systemName: "heart.fill")
-            .font(.system(size: 20, weight: .bold))
+            .font(.system(size: 25, weight: .bold))
             .foregroundStyle(.pink)
             .padding(9)
             .background(.black.opacity(0.68), in: Circle())
@@ -4737,7 +4737,7 @@ private struct SeriesDetailsView: View {
                             onBack()
                         } label: {
                             Label(L10n.t("Back", language: lang), systemImage: "chevron.left")
-                                .font(.system(size: 26, weight: .semibold))
+                                .font(.system(size: 32, weight: .semibold))
                         }
                         .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
                         Spacer()
@@ -4770,7 +4770,7 @@ private struct SeriesDetailsView: View {
                                         catalogTitle: series.name
                                     )
                             )
-                                .font(.system(size: 44, weight: .bold, design: .rounded))
+                                .font(.system(size: 50, weight: .bold, design: .rounded))
 
                             if let mediaInfo {
                                 MediaMetadataChipsBar(info: mediaInfo)
@@ -4778,7 +4778,7 @@ private struct SeriesDetailsView: View {
 
                             if let plot = mediaInfo?.plot ?? details?.info?.plot, !plot.isEmpty {
                                 Text(plot)
-                                    .font(.system(size: 24))
+                                    .font(.system(size: 30))
                                     .foregroundStyle(.white.opacity(0.82))
                                     .lineLimit(3)
                             }
@@ -4798,7 +4798,7 @@ private struct SeriesDetailsView: View {
                                                     : L10n.format("Continue {1}", episode.episodeTitle(), language: lang)),
                                             systemImage: isRestricted ? "lock.fill" : "play.fill"
                                         )
-                                        .font(.system(size: 24, weight: .bold))
+                                        .font(.system(size: 30, weight: .bold))
                                     }
                                     .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 15, horizontalPadding: 24, verticalPadding: 14))
                                 }
@@ -4810,7 +4810,7 @@ private struct SeriesDetailsView: View {
                                         L10n.t(isFavourite ? "In My List" : "Add to My List", language: lang),
                                         systemImage: isFavourite ? "bookmark.fill" : "bookmark"
                                     )
-                                    .font(.system(size: 24, weight: .semibold))
+                                    .font(.system(size: 30, weight: .semibold))
                                     .foregroundStyle(isFavourite ? theme.accent : .white)
                                 }
                                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 24, verticalPadding: 14))
@@ -4830,7 +4830,7 @@ private struct SeriesDetailsView: View {
                                         "\(L10n.t("Parents Guide", language: lang))\(badgeSuffix)",
                                         systemImage: "shield.lefthalf.filled"
                                     )
-                                    .font(.system(size: 24, weight: .semibold))
+                                    .font(.system(size: 30, weight: .semibold))
                                     .foregroundStyle(showingParentsGuide ? theme.accent : .white)
                                 }
                                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 24, verticalPadding: 14))
@@ -4838,12 +4838,12 @@ private struct SeriesDetailsView: View {
 
                             if details == nil && errorMessage == nil {
                                 ProgressView(L10n.t("Loading episodes…", language: lang))
-                                    .font(.system(size: 25, weight: .medium))
+                                    .font(.system(size: 31, weight: .medium))
                                     .tint(theme.accent)
                             }
                             if let errorMessage {
                                 Text(errorMessage)
-                                    .font(.system(size: 24, weight: .medium))
+                                    .font(.system(size: 30, weight: .medium))
                                     .foregroundStyle(.orange)
                             }
                         }
@@ -4863,10 +4863,10 @@ private struct SeriesDetailsView: View {
 
                         HStack(alignment: .firstTextBaseline) {
                             Text(L10n.t("Episodes", language: lang))
-                                .font(.system(size: 34, weight: .bold, design: .rounded))
+                                .font(.system(size: 40, weight: .bold, design: .rounded))
                             Spacer()
                             Text(L10n.format("{1} episodes", seasonEpisodes.count.formatted(), language: lang))
-                                .font(.system(size: 25, weight: .medium))
+                                .font(.system(size: 31, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.70))
                         }
 
@@ -4874,7 +4874,7 @@ private struct SeriesDetailsView: View {
                             HStack(spacing: 16) {
                                 ForEach(details.seasons, id: \.self) { season in
                                     Button(L10n.format("Season {1}", season, language: lang)) { selectedSeason = season }
-                                        .font(.system(size: 25, weight: activeSeason == season ? .bold : .semibold))
+                                        .font(.system(size: 31, weight: activeSeason == season ? .bold : .semibold))
                                         .buttonStyle(OzButtonStyle(variant: activeSeason == season ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 24, verticalPadding: 12))
                                 }
                             }
@@ -4922,7 +4922,7 @@ private struct SeriesDetailsView: View {
                                             VStack(alignment: .leading, spacing: 8) {
                                                 HStack(spacing: 8) {
                                                     Text(String(format: "E%02d", number))
-                                                        .font(.system(size: 17, weight: .heavy, design: .rounded))
+                                                        .font(.system(size: 22, weight: .heavy, design: .rounded))
                                                         .foregroundStyle(isCurrentEpisode ? .black : .white)
                                                         .padding(.horizontal, 10)
                                                         .padding(.vertical, 4)
@@ -4934,7 +4934,7 @@ private struct SeriesDetailsView: View {
                                                         )
                                                     if let epDLJob {
                                                         Text("\(Int(epDLJob.progress * 100))%")
-                                                            .font(.system(size: 15, weight: .heavy, design: .rounded))
+                                                            .font(.system(size: 19, weight: .heavy, design: .rounded))
                                                             .monospacedDigit()
                                                             .foregroundStyle(.black)
                                                             .padding(.horizontal, 8)
@@ -4942,19 +4942,19 @@ private struct SeriesDetailsView: View {
                                                             .background((epDLJob.state == .paused ? Color.orange : theme.accent).opacity(0.92), in: Capsule())
                                                     } else if epIsDownloaded {
                                                         Image(systemName: "arrow.down.circle.fill")
-                                                            .font(.system(size: 18, weight: .bold))
+                                                            .font(.system(size: 23, weight: .bold))
                                                             .foregroundStyle(.green)
                                                     }
                                                     Spacer()
                                                     Image(systemName: isCurrentEpisode ? "play.circle.fill" : "play.circle")
-                                                        .font(.system(size: 28, weight: .semibold))
+                                                        .font(.system(size: 34, weight: .semibold))
                                                         .foregroundStyle(isCurrentEpisode ? theme.accent : .white.opacity(0.88))
                                                 }
 
                                                 Spacer(minLength: 0)
 
                                                 Text(episode.episodeTitle(fallbackNumber: number))
-                                                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                                                    .font(.system(size: 28, weight: .bold, design: .rounded))
                                                     .foregroundStyle(.white)
                                                     .multilineTextAlignment(.leading)
                                                     .lineLimit(2)
@@ -4998,7 +4998,7 @@ private struct SeriesDetailsView: View {
                                         VStack(alignment: .leading, spacing: 10) {
                                             HStack(spacing: 8) {
                                                 Text(String(format: "E%02d", number))
-                                                    .font(.system(size: 18, weight: .heavy, design: .rounded))
+                                                    .font(.system(size: 23, weight: .heavy, design: .rounded))
                                                     .foregroundStyle(isCurrentEpisode ? .black : .white)
                                                     .padding(.horizontal, 11)
                                                     .padding(.vertical, 4)
@@ -5010,12 +5010,12 @@ private struct SeriesDetailsView: View {
                                                     )
                                                 Spacer()
                                                 Image(systemName: isCurrentEpisode ? "play.circle.fill" : "play.circle")
-                                                    .font(.system(size: 26, weight: .semibold))
+                                                    .font(.system(size: 32, weight: .semibold))
                                                     .foregroundStyle(isCurrentEpisode ? theme.accent : theme.accent.opacity(0.82))
                                             }
 
                                             Text(episode.episodeTitle(fallbackNumber: number))
-                                                .font(.system(size: 21, weight: .semibold))
+                                                .font(.system(size: 26, weight: .semibold))
                                                 .foregroundStyle(.white.opacity(0.94))
                                                 .multilineTextAlignment(.leading)
                                                 .lineLimit(2)
@@ -5093,7 +5093,7 @@ private struct SeriesDetailsView: View {
                     if !creditedPeople.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Cast & Crew")
-                                .font(.system(size: 26, weight: .bold, design: .rounded))
+                                .font(.system(size: 32, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
@@ -5103,14 +5103,14 @@ private struct SeriesDetailsView: View {
                                         } label: {
                                             HStack(spacing: 8) {
                                                 Image(systemName: person.role == .director ? "megaphone.fill" : "person.fill")
-                                                    .font(.system(size: 15, weight: .bold))
+                                                    .font(.system(size: 19, weight: .bold))
                                                     .foregroundStyle(theme.accent)
                                                 VStack(alignment: .leading, spacing: 1) {
                                                     Text(person.name)
-                                                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                                                        .font(.system(size: 23, weight: .bold, design: .rounded))
                                                         .foregroundStyle(.white)
                                                     Text(person.role.rawValue)
-                                                        .font(.system(size: 13, weight: .semibold))
+                                                        .font(.system(size: 17, weight: .semibold))
                                                         .foregroundStyle(.white.opacity(0.58))
                                                 }
                                             }
@@ -5131,7 +5131,7 @@ private struct SeriesDetailsView: View {
                     if !relatedItems.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("More Like This")
-                                .font(.system(size: 28, weight: .bold, design: .rounded))
+                                .font(.system(size: 34, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 22) {
@@ -5139,8 +5139,8 @@ private struct SeriesDetailsView: View {
                                         Button {
                                             onSelectRelated(related)
                                         } label: {
-                                            StreamCard(item: related, section: .series, posterHeight: 270)
-                                                .frame(width: 195)
+                                            StreamCard(item: related, section: .series, posterHeight: 285)
+                                                .frame(width: 220)
                                         }
                                         .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
                                     }
@@ -5210,7 +5210,7 @@ private struct MediaMetadataChipsBar: View {
     @ViewBuilder
     private func chip(_ text: String, tint: Color, filled: Bool = false) -> some View {
         Text(text)
-            .font(.system(size: 20, weight: .bold, design: .rounded))
+            .font(.system(size: 25, weight: .bold, design: .rounded))
             .foregroundStyle(filled ? .black : tint)
             .padding(.horizontal, 13)
             .padding(.vertical, 6)
@@ -5239,7 +5239,7 @@ private struct MediaMetadataChipsBar: View {
                     Text("\(rating) IMDb\(voteSuffix)")
                         .foregroundStyle(.white)
                 }
-                .font(.system(size: 21, weight: .bold, design: .rounded))
+                .font(.system(size: 26, weight: .bold, design: .rounded))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(.yellow.opacity(0.16), in: Capsule())
@@ -5269,7 +5269,7 @@ private struct ParentsGuideCardView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
                 Label(L10n.t("Parents Guide & Content Advisory", language: lang), systemImage: "shield.lefthalf.filled")
-                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
 
                 Spacer()
@@ -5277,7 +5277,7 @@ private struct ParentsGuideCardView: View {
                 if let score = info?.parentsGuide?.safetyScore {
                     let badgeColor = safetyBadgeColor(for: score)
                     Text(L10n.format("Family Safety {1}/100", "\(score)", language: lang))
-                        .font(.system(size: 19, weight: .heavy, design: .rounded))
+                        .font(.system(size: 24, weight: .heavy, design: .rounded))
                         .foregroundStyle(badgeColor)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
@@ -5286,7 +5286,7 @@ private struct ParentsGuideCardView: View {
 
                 if let imdbID = info?.imdbID {
                     Text("IMDb · \(imdbID)")
-                        .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 23, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.yellow.opacity(0.88))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
@@ -5296,17 +5296,17 @@ private struct ParentsGuideCardView: View {
 
             if isLoading {
                 Text(L10n.t("Checking certification and content advisories…", language: lang))
-                    .font(.system(size: 22))
+                    .font(.system(size: 28))
                     .foregroundStyle(.white.opacity(0.60))
             } else if let guide = info?.parentsGuide, guide.hasContent {
                 if let watchFor = guide.watchFor {
                     HStack(alignment: .top, spacing: 12) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 22))
+                            .font(.system(size: 28))
                             .foregroundStyle(.orange)
                             .padding(.top, 2)
                         Text(watchFor)
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(.system(size: 28, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.92))
                     }
                     .padding(16)
@@ -5317,11 +5317,11 @@ private struct ParentsGuideCardView: View {
                 if let safetySummary = guide.safetySummary {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(L10n.t("VIOLENCE, MATURE CONTENT & SAFETY", language: lang))
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .font(.system(size: 21, weight: .heavy, design: .rounded))
                             .tracking(lang.isRTL ? 0 : 1.1)
                             .foregroundStyle(.cyan)
                         Text(safetySummary)
-                            .font(.system(size: 22))
+                            .font(.system(size: 28))
                             .foregroundStyle(.white.opacity(0.84))
                     }
                 }
@@ -5329,17 +5329,17 @@ private struct ParentsGuideCardView: View {
                 if let themesSummary = guide.themesSummary {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(L10n.t("THEMES & TONE", language: lang))
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .font(.system(size: 21, weight: .heavy, design: .rounded))
                             .tracking(lang.isRTL ? 0 : 1.1)
                             .foregroundStyle(.white.opacity(0.62))
                         Text(themesSummary)
-                            .font(.system(size: 21))
+                            .font(.system(size: 26))
                             .foregroundStyle(.white.opacity(0.76))
                     }
                 }
             } else {
                 Text(L10n.t("No detailed Parents Guide advisory found for this title.", language: lang))
-                    .font(.system(size: 22))
+                    .font(.system(size: 28))
                     .foregroundStyle(.white.opacity(0.58))
             }
         }
@@ -5422,7 +5422,7 @@ private struct MovieDetailsView: View {
                             onBack()
                         } label: {
                             Label(L10n.t("Back", language: lang), systemImage: "chevron.left")
-                                .font(.system(size: 26, weight: .semibold))
+                                .font(.system(size: 32, weight: .semibold))
                         }
                         .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
                         Spacer()
@@ -5452,7 +5452,7 @@ private struct MovieDetailsView: View {
 
                         VStack(alignment: .leading, spacing: 18) {
                             Text(info?.title ?? movie.name)
-                                .font(.system(size: 44, weight: .bold, design: .rounded))
+                                .font(.system(size: 50, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                                 .lineLimit(2)
 
@@ -5462,7 +5462,7 @@ private struct MovieDetailsView: View {
 
                             if let genre = info?.genre {
                                 Text(genre)
-                                    .font(.system(size: 22, weight: .semibold))
+                                    .font(.system(size: 28, weight: .semibold))
                                     .foregroundStyle(theme.accent)
                                     .lineLimit(1)
                             }
@@ -5471,12 +5471,12 @@ private struct MovieDetailsView: View {
                                 HStack(spacing: 14) {
                                     ProgressView().tint(theme.accent)
                                     Text(L10n.t("Loading IMDb details & Parents Guide…", language: lang))
-                                        .font(.system(size: 23, weight: .medium))
+                                        .font(.system(size: 29, weight: .medium))
                                         .foregroundStyle(.white.opacity(0.75))
                                 }
                             } else if let plot = info?.plot {
                                 Text(plot)
-                                    .font(.system(size: 24))
+                                    .font(.system(size: 30))
                                     .foregroundStyle(.white.opacity(0.88))
                                     .lineLimit(5)
                             }
@@ -5491,14 +5491,14 @@ private struct MovieDetailsView: View {
                                             } label: {
                                                 HStack(spacing: 8) {
                                                     Image(systemName: person.role == .director ? "megaphone.fill" : "person.fill")
-                                                        .font(.system(size: 14, weight: .bold))
+                                                        .font(.system(size: 18, weight: .bold))
                                                         .foregroundStyle(theme.accent)
                                                     VStack(alignment: .leading, spacing: 1) {
                                                         Text(person.name)
-                                                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                                                            .font(.system(size: 23, weight: .bold, design: .rounded))
                                                             .foregroundStyle(.white)
                                                         Text(person.role.rawValue)
-                                                            .font(.system(size: 13, weight: .semibold))
+                                                            .font(.system(size: 17, weight: .semibold))
                                                             .foregroundStyle(.white.opacity(0.58))
                                                     }
                                                 }
@@ -5527,7 +5527,7 @@ private struct MovieDetailsView: View {
                                         ),
                                         systemImage: isRestricted ? "lock.fill" : "play.fill"
                                     )
-                                    .font(.system(size: 24, weight: .bold))
+                                    .font(.system(size: 30, weight: .bold))
                                     .lineLimit(1)
                                 }
                                 .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 15, horizontalPadding: 26, verticalPadding: 14))
@@ -5538,7 +5538,7 @@ private struct MovieDetailsView: View {
                                         onPlay(true, isRestricted)
                                     } label: {
                                         Label(L10n.t("Start from Beginning", language: lang), systemImage: "gobackward")
-                                            .font(.system(size: 21, weight: .semibold))
+                                            .font(.system(size: 26, weight: .semibold))
                                             .lineLimit(1)
                                     }
                                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 18, verticalPadding: 14))
@@ -5548,7 +5548,7 @@ private struct MovieDetailsView: View {
                                     onToggleFavourite()
                                 } label: {
                                     Image(systemName: isFavourite ? "bookmark.fill" : "bookmark")
-                                        .font(.system(size: 24, weight: .semibold))
+                                        .font(.system(size: 30, weight: .semibold))
                                         .foregroundStyle(isFavourite ? theme.accent : .white)
                                 }
                                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 18, verticalPadding: 14))
@@ -5561,7 +5561,7 @@ private struct MovieDetailsView: View {
                                         downloadManager.deleteDownload(id: downloadedMovie.id)
                                     } label: {
                                         Label(downloadedMovie.formattedSize, systemImage: "checkmark.circle.fill")
-                                            .font(.system(size: 21, weight: .semibold))
+                                            .font(.system(size: 26, weight: .semibold))
                                             .foregroundStyle(.green)
                                             .lineLimit(1)
                                     }
@@ -5588,7 +5588,7 @@ private struct MovieDetailsView: View {
                                             jobLabel,
                                             systemImage: movieDownloadJob.state == .paused ? "play.circle.fill" : "pause.circle.fill"
                                         )
-                                        .font(.system(size: 21, weight: .semibold))
+                                        .font(.system(size: 26, weight: .semibold))
                                         .foregroundStyle(movieDownloadJob.state == .paused ? .orange : theme.accent)
                                         .lineLimit(1)
                                     }
@@ -5598,7 +5598,7 @@ private struct MovieDetailsView: View {
                                         onStartDownload()
                                     } label: {
                                         Label(L10n.t("Download", language: lang), systemImage: "arrow.down.circle")
-                                            .font(.system(size: 21, weight: .semibold))
+                                            .font(.system(size: 26, weight: .semibold))
                                             .lineLimit(1)
                                     }
                                     .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 15, horizontalPadding: 18, verticalPadding: 14))
@@ -5608,7 +5608,7 @@ private struct MovieDetailsView: View {
 
                             if let notice = downloadManager.statusNotice {
                                 Text(L10n.t(notice, language: lang))
-                                    .font(.system(size: 19, weight: .semibold))
+                                    .font(.system(size: 24, weight: .semibold))
                                     .foregroundStyle(.orange)
                             }
                         }
@@ -5622,7 +5622,7 @@ private struct MovieDetailsView: View {
                     if !relatedItems.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("More Like This")
-                                .font(.system(size: 28, weight: .bold, design: .rounded))
+                                .font(.system(size: 34, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 22) {
@@ -5630,8 +5630,8 @@ private struct MovieDetailsView: View {
                                         Button {
                                             onSelectRelated(related)
                                         } label: {
-                                            StreamCard(item: related, section: .movies, posterHeight: 270)
-                                                .frame(width: 195)
+                                            StreamCard(item: related, section: .movies, posterHeight: 285)
+                                                .frame(width: 220)
                                         }
                                         .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
                                     }
@@ -5875,7 +5875,7 @@ private struct ProviderSettingsView: View {
                         sourceType = .xtream
                     } label: {
                         Text("Xtream Codes")
-                            .font(.system(size: 19, weight: .bold, design: .rounded))
+                            .font(.system(size: 24, weight: .bold, design: .rounded))
                     }
                     .buttonStyle(OzButtonStyle(variant: sourceType == .xtream ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
 
@@ -5883,7 +5883,7 @@ private struct ProviderSettingsView: View {
                         sourceType = .m3u
                     } label: {
                         Text("M3U / M3U8 Playlist")
-                            .font(.system(size: 19, weight: .bold, design: .rounded))
+                            .font(.system(size: 24, weight: .bold, design: .rounded))
                     }
                     .buttonStyle(OzButtonStyle(variant: sourceType == .m3u ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
                 }
@@ -5895,28 +5895,28 @@ private struct ProviderSettingsView: View {
                         language: lang
                     )
                 )
-                .font(.system(size: 18))
+                .font(.system(size: 23))
                 .foregroundStyle(.secondary)
                 TextField(
                     L10n.t(sourceType == .m3u ? "M3U Playlist URL (https://example.com/playlist.m3u)" : "Server URL (https://example.com:8080)", language: lang),
                     text: $server
                 )
-                    .font(.system(size: 21))
+                    .font(.system(size: 26))
 #if !os(macOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
 #endif
                 if sourceType == .xtream {
                     TextField(L10n.t("Username", language: lang), text: $username)
-                        .font(.system(size: 21))
+                        .font(.system(size: 26))
 #if !os(macOS)
                         .textInputAutocapitalization(.never)
 #endif
                     SecureField(L10n.t("Password", language: lang), text: $password)
-                        .font(.system(size: 21))
+                        .font(.system(size: 26))
                 }
                 TextField(L10n.t("Optional XMLTV EPG URL (.xml / .xml.gz)", language: lang), text: $xmltvURL)
-                    .font(.system(size: 19))
+                    .font(.system(size: 24))
 #if !os(macOS)
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
@@ -5928,24 +5928,24 @@ private struct ProviderSettingsView: View {
                 } label: {
                     HStack {
                         Text("EPG Time Shift")
-                            .font(.system(size: 19, weight: .semibold))
+                            .font(.system(size: 24, weight: .semibold))
                         Spacer()
                         Text(EPGOffsetFormatter.label(forMinutes: epgOffsetMinutes))
-                            .font(.system(size: 19, weight: .bold))
+                            .font(.system(size: 24, weight: .bold))
                             .foregroundStyle(theme.accent)
                     }
                 }
                 .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
                 Toggle(isOn: $syncWithICloud) {
                     Text(L10n.t("Sync with iCloud", language: lang))
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 25, weight: .semibold))
                 }
                 .tint(theme.accent)
 
                 if !nearbySync.discoveredPeers.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(L10n.t("NEARBY APPLE TV ON WI-FI", language: lang))
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .font(.system(size: 21, weight: .heavy, design: .rounded))
                             .tracking(lang.isRTL ? 0 : 1.1)
                             .foregroundStyle(theme.accent)
                         HStack(spacing: 14) {
@@ -5966,7 +5966,7 @@ private struct ProviderSettingsView: View {
                                     }
                                 } label: {
                                     Label(L10n.format("Import from {1}", peer.name, language: lang), systemImage: "appletv.fill")
-                                        .font(.system(size: 22, weight: .bold))
+                                        .font(.system(size: 28, weight: .bold))
                                 }
                                 .buttonStyle(OzButtonStyle(variant: .primary))
                             }
@@ -5976,14 +5976,14 @@ private struct ProviderSettingsView: View {
 
                 if let status = nearbySync.statusMessage ?? phoneServer.statusMessage {
                     Text(status)
-                        .font(.system(size: 20, weight: .medium))
+                        .font(.system(size: 25, weight: .medium))
                         .foregroundStyle(theme.accent.opacity(0.9))
                 }
 
                 if !savedProviders.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(L10n.t("Saved Providers", language: lang).uppercased())
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .font(.system(size: 21, weight: .heavy, design: .rounded))
                             .tracking(lang.isRTL ? 0 : 1.1)
                             .foregroundStyle(theme.accent)
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -6006,10 +6006,10 @@ private struct ProviderSettingsView: View {
                                                     .foregroundStyle(isCurrent ? .cyan : .white.opacity(0.8))
                                                 VStack(alignment: .leading, spacing: 2) {
                                                     Text(profile.name)
-                                                        .font(.system(size: 19, weight: .bold))
+                                                        .font(.system(size: 24, weight: .bold))
                                                         .lineLimit(1)
                                                     Text(profile.credentials.isM3U ? "M3U Playlist" : profile.credentials.username)
-                                                        .font(.system(size: 15))
+                                                        .font(.system(size: 19))
                                                         .foregroundStyle(.secondary)
                                                         .lineLimit(1)
                                                 }
@@ -6022,7 +6022,7 @@ private struct ProviderSettingsView: View {
                                                 savedProviders = SavedProvidersStore.remove(id: profile.id, syncToICloud: syncWithICloud)
                                             } label: {
                                                 Image(systemName: "trash")
-                                                    .font(.system(size: 18, weight: .semibold))
+                                                    .font(.system(size: 23, weight: .semibold))
                                             }
                                             .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 14, verticalPadding: 12))
                                             .accessibilityLabel(L10n.t("Remove", language: lang))
@@ -6046,7 +6046,7 @@ private struct ProviderSettingsView: View {
                                 L10n.t(isDemoMode ? "Exit Demo" : "Try Demo Streams", language: lang),
                                 systemImage: isDemoMode ? "xmark.circle" : "play.rectangle.on.rectangle"
                             )
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(.system(size: 28, weight: .semibold))
                         }
                         .buttonStyle(OzButtonStyle(variant: .secondary))
                     }
@@ -6062,7 +6062,7 @@ private struct ProviderSettingsView: View {
                                 L10n.t(nearbySync.isSharing ? "Stop Sharing" : "Share on Wi-Fi", language: lang),
                                 systemImage: nearbySync.isSharing ? "wifi.slash" : "wifi"
                             )
-                            .font(.system(size: 23, weight: .semibold))
+                            .font(.system(size: 29, weight: .semibold))
                         }
                         .buttonStyle(OzButtonStyle(variant: .secondary))
                     }
@@ -6072,14 +6072,14 @@ private struct ProviderSettingsView: View {
                             dismiss()
                         }
                     }
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(.system(size: 30, weight: .semibold))
                     .buttonStyle(OzButtonStyle(variant: .primary))
                     .disabled(!draft.isComplete)
                 }
                 .focusSection()
 
                 Text(L10n.t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions.", language: lang))
-                    .font(.system(size: 17))
+                    .font(.system(size: 22))
                     .foregroundStyle(.white.opacity(0.48))
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -6087,20 +6087,20 @@ private struct ProviderSettingsView: View {
 
             VStack(spacing: 16) {
                 Label(L10n.t("iPhone Quick Setup", language: lang), systemImage: "iphone.radiowaves.left.and.right")
-                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.accent)
 
                 VStack(spacing: 4) {
                     Text(L10n.t("IPHONE APP SETUP CODE", language: lang))
-                        .font(.system(size: 13, weight: .heavy, design: .rounded))
+                        .font(.system(size: 17, weight: .heavy, design: .rounded))
                         .tracking(1.2)
                         .foregroundStyle(.white.opacity(0.58))
                     Text(setupPairingCode)
-                        .font(.system(size: 38, weight: .black, design: .monospaced))
+                        .font(.system(size: 44, weight: .black, design: .monospaced))
                         .tracking(6)
                         .foregroundStyle(theme.accent)
                     Text(L10n.t("Open OzOTV on iPhone → Settings → Sync & Devices to transfer provider, profiles & tastes", language: lang))
-                        .font(.system(size: 15, weight: .medium, design: .rounded))
+                        .font(.system(size: 19, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.68))
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 300)
@@ -6125,14 +6125,14 @@ private struct ProviderSettingsView: View {
                 }
 
                 Text(L10n.t("Or scan with iPhone camera to type credentials.", language: lang))
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 21, weight: .medium))
                     .foregroundStyle(.white.opacity(0.68))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 290)
 
                 if let urlText = phoneServer.setupURL {
                     Text(urlText)
-                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 19, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.46))
                 }
             }
@@ -6207,20 +6207,20 @@ private struct PINPromptSheet: View {
 
     var body: some View {
         OzTVModalShell(
-            style: .dialog(width: 600),
+            style: .dialog(width: 680),
             title: L10n.t(isConfiguring ? "Set 4-Digit PIN" : "Enter 4-Digit PIN", language: lang),
             onClose: { dismiss() }
         ) {
             VStack(alignment: .leading, spacing: 18) {
                 SecureField(L10n.t("4-digit PIN", language: lang), text: $pinInput)
-                    .font(.system(size: 24, weight: .bold, design: .monospaced))
+                    .font(.system(size: 30, weight: .bold, design: .monospaced))
 #if !os(macOS)
                     .keyboardType(.numberPad)
 #endif
 
                 if let errorText {
                     Text(errorText)
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 22, weight: .semibold))
                         .foregroundStyle(.orange)
                 }
 
@@ -6230,7 +6230,7 @@ private struct PINPromptSheet: View {
                             onRemovePIN()
                             dismiss()
                         }
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: 23, weight: .semibold))
                         .foregroundStyle(.orange)
                         .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
                     }
@@ -6250,7 +6250,7 @@ private struct PINPromptSheet: View {
                             pinInput = ""
                         }
                     }
-                    .font(.system(size: 19, weight: .bold))
+                    .font(.system(size: 24, weight: .bold))
                     .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 14, horizontalPadding: 26, verticalPadding: 11))
                     .disabled(sanitizedPIN.count != 4)
                 }
@@ -6513,13 +6513,13 @@ private struct TasteOnboardingView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 14) {
                             Text(t("Personalize OzOTV"))
-                                .font(.system(size: 40, weight: .bold, design: .rounded))
+                                .font(.system(size: 46, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                             Label(
                                 isKidsProfile ? "\(t("Kids")) · \(profileName)" : profileName,
                                 systemImage: isKidsProfile ? "figure.and.child.holdinghands" : "person.crop.circle.fill"
                             )
-                            .font(.system(size: 20, weight: .bold, design: .rounded))
+                            .font(.system(size: 25, weight: .bold, design: .rounded))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 6)
@@ -6533,7 +6533,7 @@ private struct TasteOnboardingView: View {
                                     .animation(.easeOut(duration: 0.2), value: step)
                             }
                             Text("\(step) / \(totalSteps)")
-                                .font(.system(size: 20, weight: .semibold, design: .rounded))
+                                .font(.system(size: 25, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.68))
                                 .padding(.leading, 8)
                         }
@@ -6545,14 +6545,14 @@ private struct TasteOnboardingView: View {
                         Button(t("Save & Close")) {
                             finishAndSave()
                         }
-                        .font(.system(size: 22, weight: .bold))
+                        .font(.system(size: 28, weight: .bold))
                         .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 24, verticalPadding: 12))
                     }
 
                     Button(t("Cancel")) {
                         dismiss()
                     }
-                    .font(.system(size: 22, weight: .semibold))
+                    .font(.system(size: 28, weight: .semibold))
                     .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 22, verticalPadding: 12))
                 }
                 .focusSection()
@@ -6591,7 +6591,7 @@ private struct TasteOnboardingView: View {
                             }
                         } label: {
                             Label(t("Back"), systemImage: "chevron.left")
-                                .font(.system(size: 24, weight: .semibold))
+                                .font(.system(size: 30, weight: .semibold))
                         }
                         .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 28, verticalPadding: 14))
                     }
@@ -6603,7 +6603,7 @@ private struct TasteOnboardingView: View {
                             finishAndSave()
                         } label: {
                             Text(t("Skip & Approve"))
-                                .font(.system(size: 23, weight: .semibold))
+                                .font(.system(size: 29, weight: .semibold))
                         }
                         .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 28, verticalPadding: 14))
                         .disabled(isLoadingCalibrationRound)
@@ -6629,7 +6629,7 @@ private struct TasteOnboardingView: View {
                                 }
                             }
                         }
-                        .font(.system(size: 25, weight: .bold))
+                        .font(.system(size: 31, weight: .bold))
                     }
                     .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 14, horizontalPadding: 40, verticalPadding: 14))
                     .disabled(isLoadingCalibrationRound)
@@ -6658,7 +6658,7 @@ private struct TasteOnboardingView: View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(t("Content Languages"))
-                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .font(.system(size: 32, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: 4), spacing: 12) {
                     ForEach(RecommendationEngine.languageOptions) { opt in
@@ -6668,9 +6668,9 @@ private struct TasteOnboardingView: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 20))
+                                    .font(.system(size: 25))
                                 Text(t(opt.titleKey))
-                                    .font(.system(size: 20, weight: .semibold))
+                                    .font(.system(size: 25, weight: .semibold))
                                     .lineLimit(1)
                                 Spacer(minLength: 0)
                             }
@@ -6685,10 +6685,10 @@ private struct TasteOnboardingView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(t("Countries & Regions"))
-                        .font(.system(size: 24, weight: .bold, design: .rounded))
+                        .font(.system(size: 30, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     Text(t("Optional · prioritizes matching countries & hides others when tagged"))
-                        .font(.system(size: 16, weight: .medium, design: .rounded))
+                        .font(.system(size: 21, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.58))
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 5), spacing: 11) {
@@ -6699,9 +6699,9 @@ private struct TasteOnboardingView: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: selected ? "checkmark.circle.fill" : "mappin.and.ellipse")
-                                    .font(.system(size: 17))
+                                    .font(.system(size: 22))
                                 Text(t(opt.titleKey))
-                                    .font(.system(size: 18, weight: .semibold))
+                                    .font(.system(size: 23, weight: .semibold))
                                     .lineLimit(1)
                                 Spacer(minLength: 0)
                             }
@@ -6716,13 +6716,13 @@ private struct TasteOnboardingView: View {
             HStack(alignment: .top, spacing: 36) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(t("Movies vs. TV Series"))
-                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     HStack(spacing: 12) {
                         ForEach([("balanced", "Balanced"), ("movies", "Mostly Movies"), ("series", "Mostly Series")], id: \.0) { code, label in
                             let selected = draft.contentMix == code
                             Button(t(label)) { draft.contentMix = code }
-                                .font(.system(size: 19, weight: .semibold))
+                                .font(.system(size: 24, weight: .semibold))
                                 .buttonStyle(OzButtonStyle(variant: selected ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 10))
                         }
                     }
@@ -6730,13 +6730,13 @@ private struct TasteOnboardingView: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text(t("Audio & Subtitles Style"))
-                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     HStack(spacing: 12) {
                         ForEach([("any", "No Preference"), ("subtitled", "Subtitled"), ("dubbed", "Dubbed")], id: \.0) { code, label in
                             let selected = draft.dubSubPreference == code
                             Button(t(label)) { draft.dubSubPreference = code }
-                                .font(.system(size: 19, weight: .semibold))
+                                .font(.system(size: 24, weight: .semibold))
                                 .buttonStyle(OzButtonStyle(variant: selected ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 10))
                         }
                     }
@@ -6753,17 +6753,17 @@ private struct TasteOnboardingView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(t("Love It or Never Show"))
-                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                        .font(.system(size: 38, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     Text(t("Click once to Love ❤️ · Click again to Never Show 🚫 · Click a third time to reset"))
-                        .font(.system(size: 20))
+                        .font(.system(size: 25))
                         .foregroundStyle(.white.opacity(0.70))
                 }
                 Spacer()
                 HStack(spacing: 12) {
                     if !draft.genres.isEmpty {
                         Text("❤️ \(draft.genres.count)")
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.system(size: 25, weight: .bold))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
@@ -6771,7 +6771,7 @@ private struct TasteOnboardingView: View {
                     }
                     if !draft.excludedGenres.isEmpty {
                         Text("🚫 \(draft.excludedGenres.count)")
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.system(size: 25, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
@@ -6789,14 +6789,14 @@ private struct TasteOnboardingView: View {
                     } label: {
                         VStack(spacing: 10) {
                             Image(systemName: isLoved ? "heart.fill" : (isBlocked ? "nosign" : opt.icon))
-                                .font(.system(size: 30, weight: .semibold))
+                                .font(.system(size: 36, weight: .semibold))
                                 .foregroundStyle(isLoved ? .black : (isBlocked ? .red : .white))
                             Text(t(opt.titleKey))
-                                .font(.system(size: 21, weight: .semibold))
+                                .font(.system(size: 26, weight: .semibold))
                                 .multilineTextAlignment(.center)
                                 .lineLimit(2)
                             Text(isLoved ? t("Love") : (isBlocked ? t("Never") : " "))
-                                .font(.system(size: 15, weight: .heavy))
+                                .font(.system(size: 19, weight: .heavy))
                                 .foregroundStyle(isLoved ? .black.opacity(0.75) : (isBlocked ? .red : .clear))
                         }
                         .frame(maxWidth: .infinity, minHeight: 126)
@@ -6819,13 +6819,13 @@ private struct TasteOnboardingView: View {
             HStack(alignment: .top, spacing: 36) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(t("Minimum IMDb Rating"))
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .font(.system(size: 32, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     HStack(spacing: 12) {
                         ForEach([(0.0, "Anything"), (6.5, "★ 6.5+ Solid"), (7.5, "★ 7.5+ Acclaimed")], id: \.0) { val, label in
                             let selected = abs(draft.minRating - val) < 0.05
                             Button(t(label)) { draft.minRating = val }
-                                .font(.system(size: 20, weight: .semibold))
+                                .font(.system(size: 25, weight: .semibold))
                                 .buttonStyle(OzButtonStyle(variant: selected ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 13))
                         }
                     }
@@ -6833,7 +6833,7 @@ private struct TasteOnboardingView: View {
 
                 VStack(alignment: .leading, spacing: 12) {
                     Text(t("Release Era"))
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .font(.system(size: 32, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     HStack(spacing: 12) {
                         ForEach([("all", "All Eras"), ("recent", "2021+ Latest"), ("modern", "2010s+"), ("classics", "Classics")], id: \.0) { code, label in
@@ -6842,7 +6842,7 @@ private struct TasteOnboardingView: View {
                                 draft.preferredEra = code
                                 draft.recency = (code == "recent") ? "new" : "all"
                             }
-                            .font(.system(size: 20, weight: .semibold))
+                            .font(.system(size: 25, weight: .semibold))
                             .buttonStyle(OzButtonStyle(variant: selected ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 13))
                         }
                     }
@@ -6852,7 +6852,7 @@ private struct TasteOnboardingView: View {
 
             VStack(alignment: .leading, spacing: 14) {
                 Text(t("Mood & Vibe"))
-                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 18), count: 3), spacing: 16) {
                     ForEach(RecommendationEngine.moodOptions) { opt in
@@ -6862,9 +6862,9 @@ private struct TasteOnboardingView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: selected ? "checkmark.circle.fill" : opt.icon)
-                                    .font(.system(size: 24, weight: .semibold))
+                                    .font(.system(size: 30, weight: .semibold))
                                 Text(t(opt.titleKey))
-                                    .font(.system(size: 22, weight: .semibold))
+                                    .font(.system(size: 28, weight: .semibold))
                                     .lineLimit(1)
                                 Spacer(minLength: 0)
                             }
@@ -6887,10 +6887,10 @@ private struct TasteOnboardingView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(t("Your Provider's Top Studios & Categories"))
-                                .font(.system(size: 28, weight: .bold, design: .rounded))
+                                .font(.system(size: 34, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
                             Text(t("Click once to Boost ⭐ · Click again to Mute 🚫 · Third click resets"))
-                                .font(.system(size: 19))
+                                .font(.system(size: 24))
                                 .foregroundStyle(.white.opacity(0.68))
                         }
                         Spacer()
@@ -6904,14 +6904,14 @@ private struct TasteOnboardingView: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: isBoosted ? "star.fill" : (isMuted ? "nosign" : bucket.section.icon))
-                                        .font(.system(size: 20, weight: .bold))
+                                        .font(.system(size: 25, weight: .bold))
                                         .foregroundStyle(isBoosted ? .black : (isMuted ? .red : theme.accent))
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(bucket.category.name)
-                                            .font(.system(size: 19, weight: .semibold))
+                                            .font(.system(size: 24, weight: .semibold))
                                             .lineLimit(1)
                                         Text("\(bucket.itemCount) \(t(bucket.section.rawValue))")
-                                            .font(.system(size: 14, weight: .medium))
+                                            .font(.system(size: 18, weight: .medium))
                                             .opacity(0.70)
                                     }
                                     Spacer(minLength: 0)
@@ -6931,7 +6931,7 @@ private struct TasteOnboardingView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 Text(t("Sports Interests"))
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 HStack(spacing: 14) {
                     ForEach(RecommendationEngine.sportOptions) { opt in
@@ -6943,7 +6943,7 @@ private struct TasteOnboardingView: View {
                                 Image(systemName: selected ? "checkmark.circle.fill" : opt.icon)
                                 Text(t(opt.titleKey)).lineLimit(1)
                             }
-                            .font(.system(size: 19, weight: .semibold))
+                            .font(.system(size: 24, weight: .semibold))
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(OzButtonStyle(variant: selected ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 14, verticalPadding: 12))
@@ -6965,17 +6965,17 @@ private struct TasteOnboardingView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 12) {
                         Text(t(round?.title ?? "Calibrate Your Taste"))
-                            .font(.system(size: 30, weight: .bold, design: .rounded))
+                            .font(.system(size: 36, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                         Text(roundLabel)
-                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .font(.system(size: 21, weight: .heavy, design: .rounded))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 4)
                             .background(theme.accent, in: Capsule())
                         if let note = calibrationTouchupNote, !note.isEmpty {
                             Text(note)
-                                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                .font(.system(size: 19, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.green)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 4)
@@ -6983,7 +6983,7 @@ private struct TasteOnboardingView: View {
                         }
                     }
                     Text("\(t(round?.subtitle ?? "Check if these picks match your taste")) · \(t("❤️ Love · 👎 Not for Me · Skip = Approve"))")
-                        .font(.system(size: 18))
+                        .font(.system(size: 23))
                         .foregroundStyle(.white.opacity(0.68))
                         .lineLimit(1)
                 }
@@ -6991,7 +6991,7 @@ private struct TasteOnboardingView: View {
                 HStack(spacing: 10) {
                     if !draft.lovedItemIDs.isEmpty {
                         Text("❤️ \(draft.lovedItemIDs.count)")
-                            .font(.system(size: 19, weight: .bold))
+                            .font(.system(size: 24, weight: .bold))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
@@ -6999,7 +6999,7 @@ private struct TasteOnboardingView: View {
                     }
                     if !draft.dislikedItemIDs.isEmpty {
                         Text("👎 \(draft.dislikedItemIDs.count)")
-                            .font(.system(size: 19, weight: .bold))
+                            .font(.system(size: 24, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
@@ -7012,7 +7012,7 @@ private struct TasteOnboardingView: View {
                 VStack(spacing: 14) {
                     ProgressView().scaleEffect(1.3).tint(theme.accent)
                     Text(t("Tuning next mix from your feedback…"))
-                        .font(.system(size: 20, weight: .semibold, design: .rounded))
+                        .font(.system(size: 25, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.75))
                 }
                 .frame(maxWidth: .infinity, minHeight: 420)
@@ -7035,14 +7035,14 @@ private struct TasteOnboardingView: View {
                                 .opacity(isDisliked ? 0.45 : 1.0)
                                 if isLoved {
                                     Image(systemName: "heart.fill")
-                                        .font(.system(size: 26, weight: .bold))
+                                        .font(.system(size: 32, weight: .bold))
                                         .foregroundStyle(.white)
                                         .padding(10)
                                         .background(Color.pink, in: Circle())
                                         .padding(10)
                                 } else if isDisliked {
                                     Image(systemName: "hand.thumbsdown.fill")
-                                        .font(.system(size: 24, weight: .bold))
+                                        .font(.system(size: 30, weight: .bold))
                                         .foregroundStyle(.white)
                                         .padding(10)
                                         .background(Color.red, in: Circle())
@@ -7070,13 +7070,13 @@ private struct TasteOnboardingView: View {
         VStack(alignment: .leading, spacing: 28) {
             VStack(alignment: .leading, spacing: 14) {
                 Text(t("Kids Age Group"))
-                    .font(.system(size: 32, weight: .bold, design: .rounded))
+                    .font(.system(size: 38, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 HStack(spacing: 16) {
                     ForEach([("3-6", "Ages 3–6"), ("7-9", "Ages 7–9"), ("10-12", "Ages 10–12"), ("all", "All Kids")], id: \.0) { code, label in
                         let selected = draft.kidsAgeBand == code
                         Button(t(label)) { draft.kidsAgeBand = code }
-                            .font(.system(size: 23, weight: .bold))
+                            .font(.system(size: 29, weight: .bold))
                             .buttonStyle(OzButtonStyle(variant: selected ? .primary : .secondary, cornerRadius: 16, horizontalPadding: 28, verticalPadding: 18))
                     }
                 }
@@ -7085,7 +7085,7 @@ private struct TasteOnboardingView: View {
 
             VStack(alignment: .leading, spacing: 14) {
                 Text(t("Content Languages"))
-                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 18), count: 4), spacing: 16) {
                     ForEach(RecommendationEngine.languageOptions.prefix(4)) { opt in
@@ -7098,7 +7098,7 @@ private struct TasteOnboardingView: View {
                                 Text(t(opt.titleKey)).lineLimit(1)
                                 Spacer(minLength: 0)
                             }
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(.system(size: 28, weight: .semibold))
                             .frame(maxWidth: .infinity, minHeight: 46)
                         }
                         .buttonStyle(OzButtonStyle(variant: selected ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 14))
@@ -7112,7 +7112,7 @@ private struct TasteOnboardingView: View {
     private var stepKidsWorldsView: some View {
         VStack(alignment: .leading, spacing: 24) {
             Text(t("Favourite Kids Worlds"))
-                .font(.system(size: 34, weight: .bold, design: .rounded))
+                .font(.system(size: 40, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
 
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 20), count: 3), spacing: 20) {
@@ -7123,9 +7123,9 @@ private struct TasteOnboardingView: View {
                     } label: {
                         HStack(spacing: 14) {
                             Image(systemName: selected ? "checkmark.circle.fill" : opt.icon)
-                                .font(.system(size: 28, weight: .bold))
+                                .font(.system(size: 34, weight: .bold))
                             Text(t(opt.titleKey))
-                                .font(.system(size: 24, weight: .bold))
+                                .font(.system(size: 30, weight: .bold))
                                 .lineLimit(1)
                             Spacer(minLength: 0)
                         }
@@ -7299,18 +7299,18 @@ private struct SettingsView: View {
                             onBack()
                         } label: {
                             Label(t("Home"), systemImage: "chevron.left")
-                                .font(.system(size: 26, weight: .semibold))
+                                .font(.system(size: 32, weight: .semibold))
                         }
                         .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
 
                         Text(t("Settings"))
-                            .font(.system(size: 42, weight: .bold, design: .rounded))
+                            .font(.system(size: 48, weight: .bold, design: .rounded))
 
                         Spacer()
 
                         if let feedbackMessage {
                             Text(feedbackMessage)
-                                .font(.system(size: 21, weight: .semibold))
+                                .font(.system(size: 26, weight: .semibold))
                                 .foregroundStyle(.cyan)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 8)
@@ -7324,7 +7324,7 @@ private struct SettingsView: View {
                         HStack(spacing: 24) {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(credentials.server.isEmpty ? t("No provider configured") : credentials.server)
-                                    .font(.system(size: 25, weight: .bold))
+                                    .font(.system(size: 31, weight: .bold))
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
                                 Text(
@@ -7332,7 +7332,7 @@ private struct SettingsView: View {
                                         ? t("Add your Xtream Codes account")
                                         : tf("Account: {1} · {2}", credentials.username, t(syncWithICloud ? "iCloud / Wi-Fi Sync" : "Local Device Only"))
                                 )
-                                .font(.system(size: 20, weight: .medium))
+                                .font(.system(size: 25, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.68))
                             }
                             Spacer()
@@ -7340,7 +7340,7 @@ private struct SettingsView: View {
                                 onEditProvider()
                             } label: {
                                 Label(t("Edit / iPhone QR"), systemImage: "qrcode")
-                                    .font(.system(size: 22, weight: .bold))
+                                    .font(.system(size: 28, weight: .bold))
                             }
                             .buttonStyle(OzButtonStyle(variant: .primary))
                             .focused($focusedPrimaryButton)
@@ -7349,7 +7349,7 @@ private struct SettingsView: View {
                                 onSignOutProvider()
                             } label: {
                                 Label(t("Sign Out"), systemImage: "rectangle.portrait.and.arrow.right")
-                                    .font(.system(size: 22, weight: .semibold))
+                                    .font(.system(size: 28, weight: .semibold))
                                     .foregroundStyle(.orange)
                             }
                             .buttonStyle(OzButtonStyle(variant: .secondary))
@@ -7512,13 +7512,13 @@ private struct SettingsView: View {
                                         } label: {
                                             HStack(spacing: 10) {
                                                 Image(systemName: profile.isKids ? "figure.and.child.holdinghands" : "person.crop.circle.fill")
-                                                    .font(.system(size: 22, weight: .semibold))
+                                                    .font(.system(size: 28, weight: .semibold))
                                                     .foregroundStyle(isActive ? .black : (profile.isKids ? .orange : theme.accent))
                                                 Text(profile.name)
-                                                    .font(.system(size: 21, weight: .bold, design: .rounded))
+                                                    .font(.system(size: 26, weight: .bold, design: .rounded))
                                                 if isActive {
                                                     Image(systemName: "checkmark.circle.fill")
-                                                        .font(.system(size: 18, weight: .bold))
+                                                        .font(.system(size: 23, weight: .bold))
                                                 }
                                             }
                                         }
@@ -7529,7 +7529,7 @@ private struct SettingsView: View {
                                         onManageProfiles()
                                     } label: {
                                         Label(t("Add Profile"), systemImage: "person.badge.plus")
-                                            .font(.system(size: 21, weight: .semibold))
+                                            .font(.system(size: 26, weight: .semibold))
                                     }
                                     .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
                                 }
@@ -7797,13 +7797,13 @@ private struct SettingsView: View {
                         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
                         VStack(alignment: .leading, spacing: 8) {
                             Text("OzOTV  •  \(tf("Version {1} ({2})", version, build))")
-                                .font(.system(size: 22, weight: .semibold))
+                                .font(.system(size: 28, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.88))
                             Text(t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions."))
-                                .font(.system(size: 19))
+                                .font(.system(size: 24))
                                 .foregroundStyle(.white.opacity(0.62))
                             Text(t("Powered by VLCKit (LGPLv2.1+)"))
-                                .font(.system(size: 18, weight: .medium))
+                                .font(.system(size: 23, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.48))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -7852,7 +7852,7 @@ private struct SettingsView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Label(title, systemImage: icon)
-                .font(.system(size: 19, weight: .heavy, design: .rounded))
+                .font(.system(size: 24, weight: .heavy, design: .rounded))
                 .tracking(lang.isRTL ? 0 : 1.3)
                 .foregroundStyle(theme.accent)
             VStack(spacing: 12) {
@@ -7882,15 +7882,15 @@ private struct SettingsView: View {
             HStack(spacing: 24) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title)
-                        .font(.system(size: 24, weight: .semibold))
+                        .font(.system(size: 30, weight: .semibold))
                         .foregroundStyle(disabled ? .white.opacity(0.42) : .white)
                     Text(subtitle)
-                        .font(.system(size: 19))
+                        .font(.system(size: 24))
                         .foregroundStyle(.white.opacity(disabled ? 0.32 : 0.62))
                 }
                 Spacer(minLength: 16)
                 Text(value)
-                    .font(.system(size: 22, weight: .bold, design: .rounded))
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(disabled ? .white.opacity(0.38) : theme.accent)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 9)
@@ -9202,7 +9202,7 @@ private struct PlayerView: View {
         action: @escaping () -> Void
     ) -> some View {
         let isFocused = focusedControl == control
-        let size: CGFloat = prominent ? 68 : 54
+        let size: CGFloat = prominent ? 74 : 60
         let iconColor: Color = if disabled {
             .white.opacity(0.26)
         } else if isFocused {
@@ -9216,7 +9216,7 @@ private struct PlayerView: View {
             action()
         } label: {
             Image(systemName: systemImage)
-                .font(.system(size: prominent ? 28 : 22, weight: .bold))
+                .font(.system(size: prominent ? 32 : 26, weight: .bold))
                 .foregroundStyle(iconColor)
                 .frame(width: size, height: size)
                 .background(
@@ -9262,7 +9262,7 @@ private struct PlayerView: View {
                 .fill(dotColor)
                 .frame(width: 10, height: 10)
             Text(labelText)
-                .font(.system(size: 21, weight: .heavy, design: .rounded))
+                .font(.system(size: 26, weight: .heavy, design: .rounded))
                 .monospacedDigit()
                 .tracking(1.0)
                 .foregroundStyle(.white)
@@ -9287,14 +9287,14 @@ private struct PlayerView: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "text.alignleft")
-                    .font(.system(size: 20, weight: .bold))
+                    .font(.system(size: 25, weight: .bold))
                 Text(label)
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
             }
             .environment(\.layoutDirection, lang.isRTL ? .rightToLeft : .leftToRight)
             .foregroundStyle(isFocused ? .black : (infoOverlayVisible ? .cyan : .white))
             .padding(.horizontal, 22)
-            .frame(height: 54)
+            .frame(height: 60)
             .background(
                 Capsule()
                     .fill(isFocused ? Color.white : Color.white.opacity(infoOverlayVisible ? 0.24 : 0.12))
@@ -9321,14 +9321,14 @@ private struct PlayerView: View {
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: isOpen ? "chevron.down" : drawerIcon)
-                    .font(.system(size: 19, weight: .bold))
+                    .font(.system(size: 24, weight: .bold))
                 Text(drawerTitle)
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
             }
             .environment(\.layoutDirection, lang.isRTL ? .rightToLeft : .leftToRight)
             .foregroundStyle(isFocused ? .black : (isOpen ? .cyan : .white))
             .padding(.horizontal, 22)
-            .frame(height: 54)
+            .frame(height: 60)
             .background(
                 Capsule()
                     .fill(isFocused ? Color.white : Color.white.opacity(isOpen ? 0.24 : 0.12))
@@ -9355,11 +9355,11 @@ private struct PlayerView: View {
                     .fill(behind ? Color.orange : accentRed)
                     .frame(width: 10, height: 10)
                 Text(isPlayingCatchUpStartOver ? "Back to Live" : L10n.t(behind ? "Go Live" : "Reset Live", language: lang))
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
                     .foregroundStyle(isFocused ? .black : .white)
             }
             .padding(.horizontal, 20)
-            .frame(height: 54)
+            .frame(height: 60)
             .background(
                 Capsule()
                     .fill(isFocused ? Color.white : Color.white.opacity(behind ? 0.22 : 0.12))
@@ -9385,13 +9385,13 @@ private struct PlayerView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 18, weight: .bold))
+                        .font(.system(size: 23, weight: .bold))
                     Text("Start Over")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
                 }
                 .foregroundStyle(isFocused ? .black : .white)
                 .padding(.horizontal, 20)
-                .frame(height: 54)
+                .frame(height: 60)
                 .background(
                     Capsule()
                         .fill(isFocused ? Color.white : Color.white.opacity(0.14))
@@ -9418,7 +9418,7 @@ private struct PlayerView: View {
             info?.duration
         ].compactMap { $0 }
         return OzTVModalShell(
-            style: .inspector(width: 620),
+            style: .inspector(width: 700),
             title: info?.title ?? title,
             subtitle: metaBits.isEmpty ? info?.genre : metaBits.joined(separator: "  ·  "),
             onClose: { infoOverlayVisible = false }
@@ -9433,7 +9433,7 @@ private struct PlayerView: View {
                                 .fill(.white.opacity(0.08))
                                 .overlay(
                                     Image(systemName: isSeriesPlayback ? "tv" : "film")
-                                        .font(.system(size: 36))
+                                        .font(.system(size: 42))
                                         .foregroundStyle(.white.opacity(0.45))
                                 )
                         }
@@ -9443,19 +9443,19 @@ private struct PlayerView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             if let genre = info?.genre, !genre.isEmpty {
                                 Text(genre)
-                                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                                    .font(.system(size: 21, weight: .semibold, design: .rounded))
                                     .foregroundStyle(theme.accent)
                                     .lineLimit(2)
                             }
                             if let director = info?.director, !director.isEmpty {
                                 Text(L10n.format("Director: {1}", director, language: lang))
-                                    .font(.system(size: 16, weight: .medium, design: .rounded))
+                                    .font(.system(size: 21, weight: .medium, design: .rounded))
                                     .foregroundStyle(.white.opacity(0.76))
                                     .lineLimit(2)
                             }
                             if let imdbID = info?.imdbID {
                                 Text("IMDb: \(imdbID)")
-                                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 18, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(.yellow.opacity(0.92))
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4)
@@ -9468,37 +9468,37 @@ private struct PlayerView: View {
                         HStack(spacing: 12) {
                             ProgressView().tint(theme.accent)
                             Text(L10n.t("Loading details from provider & IMDb…", language: lang))
-                                .font(.system(size: 17, weight: .medium, design: .rounded))
+                                .font(.system(size: 22, weight: .medium, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.78))
                         }
                         .padding(.vertical, 8)
                     } else {
                         if let plot = info?.plot {
                             Text(plot)
-                                .font(.system(size: 18, weight: .regular, design: .rounded))
+                                .font(.system(size: 23, weight: .regular, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.88))
                                 .lineSpacing(4)
                         } else {
                             Text(L10n.t("No synopsis available for this title.", language: lang))
-                                .font(.system(size: 17, weight: .medium, design: .rounded))
+                                .font(.system(size: 22, weight: .medium, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.60))
                         }
 
                         if let cast = info?.cast {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(L10n.t("Cast", language: lang).uppercased())
-                                    .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                    .font(.system(size: 17, weight: .heavy, design: .rounded))
                                     .tracking(1.1)
                                     .foregroundStyle(theme.accent)
                                 Text(cast)
-                                    .font(.system(size: 16, weight: .medium, design: .rounded))
+                                    .font(.system(size: 21, weight: .medium, design: .rounded))
                                     .foregroundStyle(.white.opacity(0.80))
                             }
                         }
 
                         if let sources = info?.sources, !sources.isEmpty {
                             Text(L10n.format("Source: {1}", sources.joined(separator: " · "), language: lang))
-                                .font(.system(size: 14, weight: .medium, design: .rounded))
+                                .font(.system(size: 18, weight: .medium, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.48))
                                 .padding(.top, 4)
                         }
@@ -9572,7 +9572,7 @@ private struct PlayerView: View {
                         HStack(alignment: .top, spacing: 24) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(title)
-                                    .font(.system(size: 38, weight: .bold, design: .rounded))
+                                    .font(.system(size: 44, weight: .bold, design: .rounded))
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
                                     .shadow(color: .black.opacity(0.6), radius: 6, y: 2)
@@ -9582,17 +9582,17 @@ private struct PlayerView: View {
                                         if let current = epgNowNext.current {
                                             HStack(spacing: 8) {
                                                 Text(L10n.t("NOW", language: lang))
-                                                    .font(.system(size: 15, weight: .heavy, design: .rounded))
+                                                    .font(.system(size: 19, weight: .heavy, design: .rounded))
                                                     .foregroundStyle(.black)
                                                     .padding(.horizontal, 9)
                                                     .padding(.vertical, 3)
                                                     .background(.white, in: Capsule())
                                                 Text(current.title)
-                                                    .font(.system(size: 22, weight: .semibold))
+                                                    .font(.system(size: 28, weight: .semibold))
                                                     .foregroundStyle(.white.opacity(0.92))
                                                     .lineLimit(1)
                                                 Text(formatEPGRange(current))
-                                                    .font(.system(size: 19, weight: .medium, design: .rounded))
+                                                    .font(.system(size: 24, weight: .medium, design: .rounded))
                                                     .foregroundStyle(.white.opacity(0.65))
                                                     .lineLimit(1)
                                             }
@@ -9600,13 +9600,13 @@ private struct PlayerView: View {
                                         if let next = epgNowNext.next {
                                             HStack(spacing: 8) {
                                                 Text(L10n.t("NEXT", language: lang))
-                                                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                                                    .font(.system(size: 19, weight: .bold, design: .rounded))
                                                     .foregroundStyle(.white.opacity(0.80))
                                                     .padding(.horizontal, 9)
                                                     .padding(.vertical, 3)
                                                     .background(.white.opacity(0.16), in: Capsule())
                                                 Text(next.title)
-                                                    .font(.system(size: 20, weight: .medium))
+                                                    .font(.system(size: 25, weight: .medium))
                                                     .foregroundStyle(.white.opacity(0.75))
                                                     .lineLimit(1)
                                             }
@@ -9620,7 +9620,7 @@ private struct PlayerView: View {
                             HStack(spacing: 12) {
                                 if effectivePlaybackURL.isFileURL {
                                     Label(L10n.t("Offline", language: lang), systemImage: "checkmark.circle.fill")
-                                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                                        .font(.system(size: 23, weight: .bold, design: .rounded))
                                         .foregroundStyle(.green)
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 6)
@@ -9630,7 +9630,7 @@ private struct PlayerView: View {
                                         ? "\(L10n.t("Paused", language: lang)) · \(Int(activeDL.progress * 100))%"
                                         : "\(L10n.t("Downloading", language: lang)) \(Int(activeDL.progress * 100))%"
                                     Label(dlText, systemImage: "arrow.down.circle.fill")
-                                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                                        .font(.system(size: 23, weight: .bold, design: .rounded))
                                         .monospacedDigit()
                                         .foregroundStyle(activeDL.state == .paused ? .orange : .cyan)
                                         .padding(.horizontal, 14)
@@ -9641,14 +9641,14 @@ private struct PlayerView: View {
                                 if isUsingLowData {
                                     if let quality = lowDataQualityLabel {
                                         Label(L10n.format("Low Data · Playing {1}", quality, language: lang), systemImage: "leaf.fill")
-                                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                                            .font(.system(size: 23, weight: .bold, design: .rounded))
                                             .foregroundStyle(.green)
                                             .padding(.horizontal, 14)
                                             .padding(.vertical, 6)
                                             .background(.green.opacity(0.18), in: Capsule())
                                     } else if isHighBandwidthSource {
                                         Label(L10n.t("Low Data · 4K Stream", language: lang), systemImage: "exclamationmark.triangle.fill")
-                                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                                            .font(.system(size: 23, weight: .bold, design: .rounded))
                                             .foregroundStyle(.orange)
                                             .padding(.horizontal, 14)
                                             .padding(.vertical, 6)
@@ -9658,7 +9658,7 @@ private struct PlayerView: View {
 
                                 if activeAudioDelayMs != 0 {
                                     Text("\(activeAudioDelayMs > 0 ? "+" : "")\(activeAudioDelayMs) ms")
-                                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                                        .font(.system(size: 23, weight: .bold, design: .rounded))
                                         .monospacedDigit()
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 13)
@@ -9669,14 +9669,14 @@ private struct PlayerView: View {
                                 if let sleepRemainingSeconds, sleepRemainingSeconds > 0 {
                                     let mins = max(1, (sleepRemainingSeconds + 59) / 60)
                                     Label(L10n.format("Sleep in {1}m", "\(mins)", language: lang), systemImage: "moon.zzz.fill")
-                                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                                        .font(.system(size: 24, weight: .bold, design: .rounded))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 6)
                                         .background(.white.opacity(0.16), in: Capsule())
                                 } else if appSettings.sleepTimerMinutes < 0 && allowsSeeking {
                                     Label(L10n.t("Sleep after episode", language: lang), systemImage: "moon.zzz.fill")
-                                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                                        .font(.system(size: 24, weight: .bold, design: .rounded))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 6)
@@ -9707,19 +9707,19 @@ private struct PlayerView: View {
                                 if allowsSeeking && durationSeconds > 0 {
                                     HStack(spacing: 8) {
                                         Text(Self.formatClock(currentSeconds))
-                                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                                            .font(.system(size: 32, weight: .bold, design: .rounded))
                                             .monospacedDigit()
                                             .foregroundStyle(.white)
                                         Text("/")
-                                            .font(.system(size: 24, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 30, weight: .semibold, design: .rounded))
                                             .foregroundStyle(.white.opacity(0.45))
                                         Text(Self.formatClock(durationSeconds))
-                                            .font(.system(size: 25, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 31, weight: .semibold, design: .rounded))
                                             .monospacedDigit()
                                             .foregroundStyle(.white.opacity(0.72))
                                         if let chapterTitle = currentChapter?.name.trimmingCharacters(in: .whitespacesAndNewlines), !chapterTitle.isEmpty {
                                             Text("·  \(chapterTitle)")
-                                                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                                .font(.system(size: 28, weight: .semibold, design: .rounded))
                                                 .foregroundStyle(.white.opacity(0.86))
                                                 .lineLimit(1)
                                         }
@@ -9736,7 +9736,7 @@ private struct PlayerView: View {
                                             language: lang
                                         )
                                     )
-                                    .font(.system(size: 21, weight: .medium, design: .rounded))
+                                    .font(.system(size: 26, weight: .medium, design: .rounded))
                                     .foregroundStyle(isBehindLive ? .orange : .white.opacity(0.74))
                                 }
 
@@ -9746,11 +9746,11 @@ private struct PlayerView: View {
                                     HStack(spacing: 12) {
                                         if let endsAt = OzMatchAndClockEngine.endsAtClockString(remainingSeconds: durationSeconds - currentSeconds) {
                                             Label("\(L10n.t("Ends", language: lang)) \(endsAt)", systemImage: "clock")
-                                                .font(.system(size: 19, weight: .semibold, design: .rounded))
+                                                .font(.system(size: 24, weight: .semibold, design: .rounded))
                                                 .foregroundStyle(.white.opacity(0.76))
                                         }
                                         Text("-\(Self.formatClock(durationSeconds - currentSeconds))")
-                                            .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 28, weight: .semibold, design: .rounded))
                                             .monospacedDigit()
                                             .foregroundStyle(.white.opacity(0.68))
                                     }
@@ -10043,7 +10043,7 @@ private struct PlayerView: View {
             if let playbackMessage {
                 VStack(spacing: 18) {
                     Text(playbackMessage)
-                        .font(.system(size: 28, weight: .semibold))
+                        .font(.system(size: 34, weight: .semibold))
                         .multilineTextAlignment(.center)
                     if reconnectFailed {
                         Button {
@@ -10057,7 +10057,7 @@ private struct PlayerView: View {
                             )
                         } label: {
                             Label(L10n.t("Retry", language: lang), systemImage: "arrow.clockwise")
-                                .font(.system(size: 24, weight: .bold, design: .rounded))
+                                .font(.system(size: 30, weight: .bold, design: .rounded))
                         }
                         .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 14, horizontalPadding: 32, verticalPadding: 14))
                         .focused($focusedRetryButton)
@@ -10400,7 +10400,7 @@ private struct PlayerView: View {
         }
 
         return OzTVModalShell(
-            style: .inspector(width: 580),
+            style: .inspector(width: 660),
             title: L10n.t("Player Options", language: lang),
             onClose: { showingAspectOptions = false }
         ) {
@@ -10589,12 +10589,12 @@ private struct PlayerView: View {
         Button(action: action) {
             HStack(spacing: 12) {
                 Label(title, systemImage: icon)
-                    .font(.system(size: 19, weight: .semibold, design: .rounded))
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                 Spacer(minLength: 10)
                 Text(value)
-                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                    .font(.system(size: 23, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(valueColor ?? theme.accent)
                     .lineLimit(1)
@@ -10608,10 +10608,10 @@ private struct PlayerView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Label(drawerTitle, systemImage: drawerIcon)
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.92))
                 Text("\(drawerItems.count)")
-                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+                    .font(.system(size: 22, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.56))
                 Spacer()
             }
@@ -10653,21 +10653,21 @@ private struct PlayerView: View {
                                                 }
                                             } placeholder: {
                                                 Image(systemName: isSeriesPlayback ? "film" : "tv")
-                                                    .font(.system(size: 28, weight: .semibold))
+                                                    .font(.system(size: 34, weight: .semibold))
                                                     .foregroundStyle(.white.opacity(0.32))
                                             }
-                                            .frame(width: 252, height: 142)
+                                            .frame(width: 276, height: 155)
                                             .clipped()
                                         } else {
                                             Image(systemName: isSeriesPlayback ? "film" : "tv")
-                                                .font(.system(size: 28, weight: .semibold))
+                                                .font(.system(size: 34, weight: .semibold))
                                                 .foregroundStyle(.white.opacity(0.32))
-                                                .frame(width: 252, height: 142)
+                                                .frame(width: 276, height: 155)
                                         }
 
                                         HStack(spacing: 6) {
                                             Text(isSeriesPlayback ? String(format: "E%02d", number) : String(format: "%02d", number))
-                                                .font(.system(size: 14, weight: .heavy, design: .rounded))
+                                                .font(.system(size: 18, weight: .heavy, design: .rounded))
                                                 .foregroundStyle(.white)
                                                 .padding(.horizontal, 8)
                                                 .padding(.vertical, 3)
@@ -10679,7 +10679,7 @@ private struct PlayerView: View {
                                                         .fill(isSeriesPlayback ? Color.white : accentRed)
                                                         .frame(width: 7, height: 7)
                                                     Text(L10n.t(isSeriesPlayback ? "PLAYING" : "LIVE", language: lang))
-                                                        .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                                        .font(.system(size: 16, weight: .heavy, design: .rounded))
                                                         .foregroundStyle(.white)
                                                 }
                                                 .padding(.horizontal, 7)
@@ -10689,7 +10689,7 @@ private struct PlayerView: View {
                                         }
                                         .padding(9)
                                     }
-                                    .frame(width: 252, height: 142)
+                                    .frame(width: 276, height: 155)
                                     .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -10700,10 +10700,10 @@ private struct PlayerView: View {
                                     )
 
                                     Text(label)
-                                        .font(.system(size: 18, weight: isCardFocused || isCurrent ? .bold : .medium))
+                                        .font(.system(size: 23, weight: isCardFocused || isCurrent ? .bold : .medium))
                                         .foregroundStyle(isCardFocused ? .white : .white.opacity(0.86))
                                         .lineLimit(1)
-                                        .frame(width: 252, alignment: .leading)
+                                        .frame(width: 276, alignment: .leading)
                                 }
                                 .scaleEffect(isCardFocused ? 1.06 : 1.0)
                                 .animation(.easeOut(duration: 0.12), value: isCardFocused)
@@ -10794,19 +10794,19 @@ private struct PlayerView: View {
                     VStack(spacing: 2) {
                         HStack(spacing: 8) {
                             Text(Self.formatClock(currentSeconds))
-                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                                .font(.system(size: 25, weight: .bold, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(.white)
                             if let deltaSec, abs(deltaSec) >= 1 {
                                 Text("\(deltaSec >= 0 ? "+" : "-")\(Self.formatClock(abs(deltaSec)))")
-                                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                                    .font(.system(size: 21, weight: .bold, design: .rounded))
                                     .monospacedDigit()
                                     .foregroundStyle(accentRed)
                             }
                         }
                         if let activeChapterName, !activeChapterName.isEmpty {
                             Text(activeChapterName)
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: 19, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.80))
                                 .lineLimit(1)
                         }

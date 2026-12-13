@@ -278,7 +278,7 @@ struct ExternalSubtitleSheet: View {
     var body: some View {
         #if os(tvOS)
         OzTVModalShell(
-            style: .inspector(width: 620),
+            style: .inspector(width: 700),
             title: "External Subtitles",
             subtitle: "OpenSubtitles & Direct URL",
             onClose: { closeSheet() }
@@ -287,12 +287,12 @@ struct ExternalSubtitleSheet: View {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("SEARCH OPENSUBTITLES")
-                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .font(.system(size: 17, weight: .heavy, design: .rounded))
                             .tracking(1.1)
                             .foregroundStyle(theme.accent)
 
                         TextField("Movie or Series title", text: $query)
-                            .font(.system(size: 19, weight: .medium))
+                            .font(.system(size: 24, weight: .medium))
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -302,7 +302,7 @@ struct ExternalSubtitleSheet: View {
                                         languageCode = item.code
                                     } label: {
                                         Text(item.label)
-                                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                                            .font(.system(size: 19, weight: .bold, design: .rounded))
                                             .foregroundStyle(active ? .black : .white.opacity(0.88))
                                             .padding(.horizontal, 14)
                                             .padding(.vertical, 7)
@@ -325,7 +325,7 @@ struct ExternalSubtitleSheet: View {
                                     ProgressView().tint(.black)
                                 }
                             }
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .font(.system(size: 23, weight: .bold, design: .rounded))
                             .foregroundStyle(.black)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
@@ -339,7 +339,7 @@ struct ExternalSubtitleSheet: View {
                     if !results.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("RESULTS (\(results.count))")
-                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                .font(.system(size: 17, weight: .heavy, design: .rounded))
                                 .tracking(1.1)
                                 .foregroundStyle(theme.accent)
 
@@ -350,12 +350,12 @@ struct ExternalSubtitleSheet: View {
                                     HStack(spacing: 12) {
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(sub.title)
-                                                .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                                .font(.system(size: 23, weight: .semibold, design: .rounded))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(2)
                                                 .multilineTextAlignment(.leading)
                                             Text("\(sub.language) · .\(sub.format.uppercased())")
-                                                .font(.system(size: 14, weight: .medium, design: .rounded))
+                                                .font(.system(size: 18, weight: .medium, design: .rounded))
                                                 .foregroundStyle(.white.opacity(0.58))
                                         }
                                         Spacer()
@@ -363,7 +363,7 @@ struct ExternalSubtitleSheet: View {
                                             ProgressView().tint(theme.accent)
                                         } else {
                                             Image(systemName: "arrow.down.circle.fill")
-                                                .font(.system(size: 20))
+                                                .font(.system(size: 25))
                                                 .foregroundStyle(theme.accent)
                                         }
                                     }
@@ -378,19 +378,19 @@ struct ExternalSubtitleSheet: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("DIRECT URL (.SRT / .VTT)")
-                            .font(.system(size: 13, weight: .heavy, design: .rounded))
+                            .font(.system(size: 17, weight: .heavy, design: .rounded))
                             .tracking(1.1)
                             .foregroundStyle(.white.opacity(0.65))
 
                         TextField("https://example.com/subtitles.srt", text: $directURLText)
-                            .font(.system(size: 18))
+                            .font(.system(size: 23))
                             .autocorrectionDisabled()
 
                         Button {
                             Task { await loadDirectURL() }
                         } label: {
                             Label("Load Subtitle URL", systemImage: "link")
-                                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                                .font(.system(size: 22, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 11)
@@ -402,7 +402,7 @@ struct ExternalSubtitleSheet: View {
 
                     if let statusMessage {
                         Text(statusMessage)
-                            .font(.system(size: 15, weight: .medium, design: .rounded))
+                            .font(.system(size: 19, weight: .medium, design: .rounded))
                             .foregroundStyle(.white.opacity(0.72))
                     }
                 }
@@ -750,7 +750,7 @@ struct TVGuideView: View {
                         dismiss()
                     } label: {
                         Label(L10n.t("Close", language: lang), systemImage: "xmark")
-                            .font(.system(size: 21, weight: .bold, design: .rounded))
+                            .font(.system(size: 26, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 22)
                             .padding(.vertical, 11)
@@ -760,10 +760,10 @@ struct TVGuideView: View {
 
                     HStack(spacing: 12) {
                         Image(systemName: "calendar.day.timeline.left")
-                            .font(.system(size: 28, weight: .bold))
+                            .font(.system(size: 34, weight: .bold))
                             .foregroundStyle(theme.accent)
                         Text(L10n.t("TV Guide", language: lang))
-                            .font(.system(size: 36, weight: .bold, design: .rounded))
+                            .font(.system(size: 42, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                     }
 
@@ -771,7 +771,7 @@ struct TVGuideView: View {
                         HStack(spacing: 8) {
                             ProgressView().tint(theme.accent)
                             Text("Syncing Guide…")
-                                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                                .font(.system(size: 22, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.72))
                         }
                         .padding(.horizontal, 14)
@@ -782,7 +782,7 @@ struct TVGuideView: View {
                     Spacer()
 
                     Text("\(filteredChannels.count) \(L10n.t("Channels", language: lang))")
-                        .font(.system(size: 19, weight: .semibold, design: .rounded))
+                        .font(.system(size: 24, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.68))
                 }
                 .padding(.horizontal, 54)
@@ -814,7 +814,7 @@ struct TVGuideView: View {
                             .padding(.vertical, 12)
                             .padding(.horizontal, 8)
                         }
-                        .frame(width: 560)
+                        .frame(width: 620)
                         .focusSection()
                         .onChange(of: focusedChannelRowID) { _, newID in
                             if let newID {
@@ -864,7 +864,7 @@ struct TVGuideView: View {
                         .fill(Color.white.opacity(0.09))
                     OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
                         Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 22))
+                            .font(.system(size: 28))
                             .foregroundStyle(theme.accent)
                     }
                     .padding(7)
@@ -874,30 +874,30 @@ struct TVGuideView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
                         Text(channel.name)
-                            .font(.system(size: 21, weight: .bold, design: .rounded))
+                            .font(.system(size: 26, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         if channel.supportsCatchUp {
                             Image(systemName: "clock.arrow.circlepath")
-                                .font(.system(size: 15, weight: .bold))
+                                .font(.system(size: 19, weight: .bold))
                                 .foregroundStyle(theme.accent)
                         }
                     }
 
                     if let current = currentProgram {
                         Text(current.title)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 21, weight: .semibold))
                             .foregroundStyle(theme.accent)
                             .lineLimit(1)
                         ProgressView(value: current.progress(at: .now) ?? 0.5)
                             .tint(theme.accent)
                     } else if loadingIDs.contains(channel.id) {
                         Text("Checking schedule…")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: 19, weight: .medium))
                             .foregroundStyle(.white.opacity(0.45))
                     } else if let cat = store.categoryName(for: channel, in: .live) {
                         Text(cat)
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: 19, weight: .medium))
                             .foregroundStyle(.white.opacity(0.54))
                             .lineLimit(1)
                     }
@@ -939,7 +939,7 @@ struct TVGuideView: View {
                         .fill(Color.white.opacity(0.09))
                     OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
                         Image(systemName: "tv.fill")
-                            .font(.system(size: 36))
+                            .font(.system(size: 42))
                             .foregroundStyle(theme.accent)
                     }
                     .padding(12)
@@ -950,7 +950,7 @@ struct TVGuideView: View {
                     HStack(spacing: 10) {
                         if let cat = store.categoryName(for: channel, in: .live) {
                             Text(cat.uppercased())
-                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                .font(.system(size: 17, weight: .heavy, design: .rounded))
                                 .foregroundStyle(.black)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 3)
@@ -959,12 +959,12 @@ struct TVGuideView: View {
                         }
                         if channel.supportsCatchUp {
                             Label("Catch-Up Archive", systemImage: "clock.arrow.circlepath")
-                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                .font(.system(size: 18, weight: .bold, design: .rounded))
                                 .foregroundStyle(theme.accent)
                         }
                     }
                     Text(channel.name)
-                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                        .font(.system(size: 38, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                         .lineLimit(1)
                 }
@@ -983,7 +983,7 @@ struct TVGuideView: View {
                     onPlayChannel(channel, url)
                 } label: {
                     Label(L10n.t("Watch Fullscreen", language: lang), systemImage: "play.fill")
-                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .font(.system(size: 25, weight: .bold, design: .rounded))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 24)
                         .padding(.vertical, 12)
@@ -995,7 +995,7 @@ struct TVGuideView: View {
                     overridingChannel = channel
                 } label: {
                     Label("Match EPG", systemImage: "wand.and.stars")
-                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                        .font(.system(size: 23, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 12)
@@ -1009,7 +1009,7 @@ struct TVGuideView: View {
                     }
                 } label: {
                     Image(systemName: isFav ? "heart.fill" : "heart")
-                        .font(.system(size: 21, weight: .bold))
+                        .font(.system(size: 26, weight: .bold))
                         .foregroundStyle(isFav ? .pink : .white)
                         .frame(width: 50, height: 50)
                         .background(Color.white.opacity(0.11), in: Circle())
@@ -1029,7 +1029,7 @@ struct TVGuideView: View {
                         showCatchUpTab = false
                     } label: {
                         Text("Live & Upcoming (\(liveAndUpcoming.count))")
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .font(.system(size: 23, weight: .bold, design: .rounded))
                             .foregroundStyle(!showCatchUpTab ? .black : .white)
                             .padding(.horizontal, 20)
                             .padding(.vertical, 10)
@@ -1041,7 +1041,7 @@ struct TVGuideView: View {
                         showCatchUpTab = true
                     } label: {
                         Label("Catch-Up Replay (\(catchUpPrograms.count))", systemImage: "clock.arrow.circlepath")
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .font(.system(size: 23, weight: .bold, design: .rounded))
                             .foregroundStyle(showCatchUpTab ? .black : .white)
                             .padding(.horizontal, 20)
                             .padding(.vertical, 10)
@@ -1056,7 +1056,7 @@ struct TVGuideView: View {
                 VStack(spacing: 16) {
                     ProgressView().tint(theme.accent)
                     Text("Loading broadcast schedule…")
-                        .font(.system(size: 22, weight: .medium, design: .rounded))
+                        .font(.system(size: 28, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.72))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1067,10 +1067,10 @@ struct TVGuideView: View {
                         .font(.system(size: 52, weight: .semibold))
                         .foregroundStyle(theme.accent)
                     Text("Live Stream Ready")
-                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                        .font(.system(size: 34, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                     Text("Your provider hasn't published a program schedule for \(channel.name) yet. Click Watch Fullscreen above or press Select on the channel to start watching immediately.")
-                        .font(.system(size: 20, weight: .regular))
+                        .font(.system(size: 25, weight: .regular))
                         .foregroundStyle(.white.opacity(0.68))
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 680)
@@ -1111,14 +1111,14 @@ struct TVGuideView: View {
                                     HStack(spacing: 12) {
                                         if airing {
                                             Text(prog.isLiveBroadcast ? "LIVE" : "ON NOW")
-                                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                                .font(.system(size: 17, weight: .heavy, design: .rounded))
                                                 .foregroundStyle(.black)
                                                 .padding(.horizontal, 10)
                                                 .padding(.vertical, 3)
                                                 .background(Color.green, in: Capsule())
                                         } else if catchUpURL != nil {
                                             Label("REPLAY", systemImage: "clock.arrow.circlepath")
-                                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                                .font(.system(size: 17, weight: .heavy, design: .rounded))
                                                 .foregroundStyle(.black)
                                                 .padding(.horizontal, 10)
                                                 .padding(.vertical, 3)
@@ -1126,23 +1126,23 @@ struct TVGuideView: View {
                                         }
                                         if let cat = prog.category, !cat.isEmpty {
                                             Text(cat.uppercased())
-                                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                                .font(.system(size: 16, weight: .bold, design: .rounded))
                                                 .foregroundStyle(theme.accent)
                                                 .padding(.horizontal, 8)
                                                 .padding(.vertical, 2)
                                                 .background(theme.accent.opacity(0.16), in: Capsule())
                                         }
                                         Text("\(prog.start.formatted(date: .omitted, time: .shortened)) – \(prog.end.formatted(date: .omitted, time: .shortened))")
-                                            .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 23, weight: .semibold, design: .rounded))
                                             .foregroundStyle(.white.opacity(0.75))
                                         Spacer()
                                         if airing || catchUpURL != nil {
                                             Image(systemName: "play.circle.fill")
-                                                .font(.system(size: 26, weight: .bold))
+                                                .font(.system(size: 32, weight: .bold))
                                                 .foregroundStyle(airing ? .green : theme.accent)
                                         } else if isFuture {
                                             Label(hasAlert ? "Alert Set" : "Alert at Start", systemImage: hasAlert ? "bell.fill" : "bell")
-                                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                                .font(.system(size: 19, weight: .bold, design: .rounded))
                                                 .foregroundStyle(hasAlert ? .black : .white.opacity(0.85))
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 5)
@@ -1151,20 +1151,20 @@ struct TVGuideView: View {
                                     }
 
                                     Text(prog.title)
-                                        .font(.system(size: 23, weight: .bold, design: .rounded))
+                                        .font(.system(size: 29, weight: .bold, design: .rounded))
                                         .foregroundStyle(.white)
                                         .lineLimit(2)
 
                                     if let sub = prog.subtitle, !sub.isEmpty {
                                         Text(sub)
-                                            .font(.system(size: 18, weight: .semibold))
+                                            .font(.system(size: 23, weight: .semibold))
                                             .foregroundStyle(theme.accent.opacity(0.92))
                                             .lineLimit(1)
                                     }
 
                                     if !prog.description.isEmpty {
                                         Text(prog.description)
-                                            .font(.system(size: 18))
+                                            .font(.system(size: 23))
                                             .foregroundStyle(.white.opacity(0.68))
                                             .lineLimit(2)
                                     }
@@ -1342,7 +1342,7 @@ struct TVGuideView: View {
                 Text(title).lineLimit(1)
             }
             #if os(tvOS)
-            .font(.system(size: 18, weight: .bold, design: .rounded))
+            .font(.system(size: 23, weight: .bold, design: .rounded))
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
             .background(active ? theme.accent : Color.white.opacity(0.10), in: Capsule())
@@ -1655,7 +1655,7 @@ struct EPGChannelOverrideSheet: View {
             ? "\(channel.name) · Syncs \(siblingCount) quality streams"
             : channel.name
         OzTVModalShell(
-            style: .inspector(width: 720),
+            style: .inspector(width: 800),
             title: "Match EPG Schedule",
             subtitle: subtitleLine,
             onClose: { dismiss() },
@@ -1667,7 +1667,7 @@ struct EPGChannelOverrideSheet: View {
                         dismiss()
                     } label: {
                         Label("Auto", systemImage: "arrow.counterclockwise")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .font(.system(size: 19, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
@@ -1680,7 +1680,7 @@ struct EPGChannelOverrideSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     Label("Time Shift: \(EPGOffsetFormatter.label(forMinutes: channelOffsetMinutes))", systemImage: "clock.badge.checkmark")
-                        .font(.system(size: 16, weight: .semibold, design: .rounded))
+                        .font(.system(size: 21, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white.opacity(0.88))
                     Spacer()
                     Button {
@@ -1688,7 +1688,7 @@ struct EPGChannelOverrideSheet: View {
                         onApplied()
                     } label: {
                         Text("−30m")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .font(.system(size: 19, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
@@ -1701,7 +1701,7 @@ struct EPGChannelOverrideSheet: View {
                         onApplied()
                     } label: {
                         Text("+30m")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .font(.system(size: 19, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
@@ -1715,7 +1715,7 @@ struct EPGChannelOverrideSheet: View {
                             onApplied()
                         } label: {
                             Text("0m")
-                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                .font(.system(size: 19, weight: .bold, design: .rounded))
                                 .foregroundStyle(.black)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
@@ -1730,10 +1730,10 @@ struct EPGChannelOverrideSheet: View {
 
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 16))
+                        .font(.system(size: 21))
                         .foregroundStyle(.white.opacity(0.60))
                     TextField("Search EPG channels (e.g. beIN Sports 1, Sky Sports)…", text: $searchText)
-                        .font(.system(size: 18))
+                        .font(.system(size: 23))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
@@ -1745,12 +1745,12 @@ struct EPGChannelOverrideSheet: View {
                     VStack(spacing: 10) {
                         Spacer()
                         Image(systemName: "calendar.badge.exclamationmark")
-                            .font(.system(size: 36))
+                            .font(.system(size: 42))
                             .foregroundStyle(.white.opacity(0.45))
                         Text(store.xmltvChannelDescriptors.isEmpty
                              ? "Loading Regional EPG Pack in the background…"
                              : "No EPG channels matched \"\(searchText)\"")
-                            .font(.system(size: 18, weight: .semibold, design: .rounded))
+                            .font(.system(size: 23, weight: .semibold, design: .rounded))
                             .foregroundStyle(.white.opacity(0.75))
                         Spacer()
                     }
@@ -1776,30 +1776,30 @@ struct EPGChannelOverrideSheet: View {
                                         VStack(alignment: .leading, spacing: 3) {
                                             HStack(spacing: 8) {
                                                 Text(primaryName)
-                                                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                                                    .font(.system(size: 23, weight: .bold, design: .rounded))
                                                     .foregroundStyle(.white)
                                                     .lineLimit(1)
                                                 Text(desc.id)
-                                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                                    .font(.system(size: 17, weight: .medium, design: .monospaced))
                                                     .foregroundStyle(.white.opacity(0.48))
                                                     .lineLimit(1)
                                             }
                                             if let liveNow {
                                                 Text("ON NOW: \(liveNow.title)")
-                                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                                    .font(.system(size: 19, weight: .semibold, design: .rounded))
                                                     .foregroundStyle(theme.accent)
                                                     .lineLimit(1)
                                             } else {
                                                 let count = store.xmltvPrograms[key]?.count ?? 0
                                                 Text("\(count) scheduled programs")
-                                                    .font(.system(size: 14, weight: .medium, design: .rounded))
+                                                    .font(.system(size: 18, weight: .medium, design: .rounded))
                                                     .foregroundStyle(.white.opacity(0.50))
                                             }
                                         }
                                         Spacer()
                                         if isSelected {
                                             Image(systemName: "checkmark.circle.fill")
-                                                .font(.system(size: 20))
+                                                .font(.system(size: 25))
                                                 .foregroundStyle(theme.accent)
                                         }
                                     }
@@ -2076,7 +2076,7 @@ struct EPGRegionalPacksSheet: View {
                     )
                 } label: {
                     Label(store.isLoadingXMLTV ? "Syncing…" : "Refresh Now", systemImage: "arrow.clockwise")
-                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                        .font(.system(size: 21, weight: .bold, design: .rounded))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 9)
@@ -2089,7 +2089,7 @@ struct EPGRegionalPacksSheet: View {
             VStack(alignment: .leading, spacing: 14) {
                 if let synced = store.epgLastSyncedAt {
                     Text("Last updated \(synced.formatted(date: .abbreviated, time: .shortened)) · Synced via iCloud")
-                        .font(.system(size: 15, weight: .medium, design: .rounded))
+                        .font(.system(size: 19, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.58))
                         .padding(.horizontal, 54)
                 }
@@ -2106,17 +2106,17 @@ struct EPGRegionalPacksSheet: View {
                             HStack(spacing: 14) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("Automatic (Recommended)")
-                                        .font(.system(size: 19, weight: .bold, design: .rounded))
+                                        .font(.system(size: 24, weight: .bold, design: .rounded))
                                         .foregroundStyle(.white)
                                     Text("Picks regional & sports packs from your Live categories and Taste languages")
-                                        .font(.system(size: 14, weight: .medium, design: .rounded))
+                                        .font(.system(size: 18, weight: .medium, design: .rounded))
                                         .foregroundStyle(.white.opacity(0.62))
                                         .lineLimit(2)
                                 }
                                 Spacer()
                                 if isAuto {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 22))
+                                        .font(.system(size: 28))
                                         .foregroundStyle(theme.accent)
                                 }
                             }
@@ -2152,18 +2152,18 @@ struct EPGRegionalPacksSheet: View {
                                 HStack(spacing: 14) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(pack.title)
-                                            .font(.system(size: 19, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 24, weight: .semibold, design: .rounded))
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
                                         Text(pack.url.host ?? "XMLTV Pack")
-                                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                            .font(.system(size: 17, weight: .medium, design: .monospaced))
                                             .foregroundStyle(.white.opacity(0.48))
                                             .lineLimit(1)
                                     }
                                     Spacer()
                                     if selected || activeInAuto {
                                         Text(isAuto ? "Auto" : "Active")
-                                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                                            .font(.system(size: 17, weight: .bold, design: .rounded))
                                             .foregroundStyle(.black)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 4)
@@ -2417,7 +2417,7 @@ struct MultiViewScreen: View {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
                             Text("Your provider reports 1 max connection — playing multiple feeds at once may buffer or disconnect.")
                                 #if os(tvOS)
-                                .font(.system(size: 17, weight: .medium))
+                                .font(.system(size: 22, weight: .medium))
                                 #else
                                 .font(.caption)
                                 #endif
@@ -2533,7 +2533,7 @@ struct MultiViewScreen: View {
             } label: {
                 Label("Close", systemImage: "xmark")
                     #if os(tvOS)
-                    .font(.system(size: 19, weight: .bold, design: .rounded))
+                    .font(.system(size: 24, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
@@ -2550,7 +2550,7 @@ struct MultiViewScreen: View {
 
             Text("Multi-View")
                 #if os(tvOS)
-                .font(.system(size: 28, weight: .bold, design: .rounded))
+                .font(.system(size: 34, weight: .bold, design: .rounded))
                 #else
                 .font(.headline.weight(.bold))
                 #endif
@@ -2565,7 +2565,7 @@ struct MultiViewScreen: View {
                 } label: {
                     Text(option.rawValue)
                         #if os(tvOS)
-                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                        .font(.system(size: 23, weight: .bold, design: .rounded))
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
                         .background(selected ? theme.accent : Color.white.opacity(0.14), in: Capsule())
@@ -2594,7 +2594,7 @@ struct MultiViewScreen: View {
                 } label: {
                     Label("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right")
                         #if os(tvOS)
-                        .font(.system(size: 18, weight: .bold, design: .rounded))
+                        .font(.system(size: 23, weight: .bold, design: .rounded))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 10)
@@ -2709,14 +2709,14 @@ struct MultiViewScreen: View {
                                 .foregroundStyle(theme.accent)
                             Text("Select Channel · Slot \(index + 1)")
                                 #if os(tvOS)
-                                .font(.system(size: 22, weight: .bold, design: .rounded))
+                                .font(.system(size: 28, weight: .bold, design: .rounded))
                                 #else
                                 .font(.subheadline.weight(.bold))
                                 #endif
                                 .foregroundStyle(.white)
                             Text("Search or browse live channels")
                                 #if os(tvOS)
-                                .font(.system(size: 17, weight: .medium))
+                                .font(.system(size: 22, weight: .medium))
                                 #else
                                 .font(.caption)
                                 #endif
@@ -2744,7 +2744,7 @@ struct MultiViewScreen: View {
                                 .foregroundStyle(isFocused ? theme.accent : .white.opacity(0.68))
                             Text(channel.name)
                                 #if os(tvOS)
-                                .font(.system(size: 18, weight: .bold, design: .rounded))
+                                .font(.system(size: 23, weight: .bold, design: .rounded))
                                 #else
                                 .font(.caption.weight(.semibold))
                                 #endif
@@ -2768,7 +2768,7 @@ struct MultiViewScreen: View {
                     } label: {
                         Label("Change", systemImage: "arrow.triangle.2.circlepath")
                             #if os(tvOS)
-                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                            .font(.system(size: 22, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
@@ -2837,7 +2837,7 @@ struct MultiViewScreen: View {
                         pickingSlotIndex = nil
                     } label: {
                         Label(L10n.t("Cancel", language: lang), systemImage: "xmark")
-                            .font(.system(size: 20, weight: .bold, design: .rounded))
+                            .font(.system(size: 25, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 22)
                             .padding(.vertical, 12)
@@ -2846,7 +2846,7 @@ struct MultiViewScreen: View {
                     .buttonStyle(OzPillButtonStyle())
 
                     Text("Slot \(slotNumber) · Choose Channel")
-                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                        .font(.system(size: 38, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
                         .lineLimit(1)
 
@@ -2854,10 +2854,10 @@ struct MultiViewScreen: View {
 
                     HStack(spacing: 12) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 21, weight: .semibold))
+                            .font(.system(size: 26, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.75))
                         TextField("Search Live Channels…", text: $channelSearchText)
-                            .font(.system(size: 22, weight: .medium))
+                            .font(.system(size: 28, weight: .medium))
                             .textFieldStyle(.plain)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -2867,7 +2867,7 @@ struct MultiViewScreen: View {
                                 channelSearchText = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 21))
+                                    .font(.system(size: 26))
                                     .foregroundStyle(.white.opacity(0.75))
                             }
                             .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
@@ -2933,7 +2933,7 @@ struct MultiViewScreen: View {
                                                 .fill(Color.white.opacity(0.09))
                                             OzResilientImage(urls: [item.artwork], contentMode: .fit) {
                                                 Image(systemName: "dot.radiowaves.left.and.right")
-                                                    .font(.system(size: 22))
+                                                    .font(.system(size: 28))
                                                     .foregroundStyle(theme.accent)
                                             }
                                             .padding(7)
@@ -2942,16 +2942,16 @@ struct MultiViewScreen: View {
 
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(item.name)
-                                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                                                .font(.system(size: 25, weight: .bold, design: .rounded))
                                                 .foregroundStyle(.white)
                                                 .lineLimit(1)
                                             if isAlreadyActive {
                                                 Text("Playing in Split Screen")
-                                                    .font(.system(size: 14, weight: .bold))
+                                                    .font(.system(size: 18, weight: .bold))
                                                     .foregroundStyle(theme.accent)
                                             } else if let cat = store.categoryName(for: item, in: .live) {
                                                 Text(cat)
-                                                    .font(.system(size: 15, weight: .medium))
+                                                    .font(.system(size: 19, weight: .medium))
                                                     .foregroundStyle(.white.opacity(0.55))
                                                     .lineLimit(1)
                                             }
@@ -2989,7 +2989,7 @@ struct MultiViewScreen: View {
                 if let icon { Image(systemName: icon) }
                 Text(title).lineLimit(1)
             }
-            .font(.system(size: 18, weight: .bold, design: .rounded))
+            .font(.system(size: 23, weight: .bold, design: .rounded))
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
             .background(active ? theme.accent : Color.white.opacity(0.10), in: Capsule())
@@ -3129,7 +3129,7 @@ struct CustomChannelListsView: View {
                     VStack(alignment: .leading, spacing: 22) {
                         HStack(spacing: 14) {
                             TextField("New list name (e.g. Match Day, News, Kids)", text: $newListName)
-                                .font(.system(size: 19))
+                                .font(.system(size: 24))
                                 .frame(maxWidth: 560)
                             Button {
                                 let trimmed = newListName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3138,7 +3138,7 @@ struct CustomChannelListsView: View {
                                 newListName = ""
                             } label: {
                                 Label("Add List", systemImage: "plus")
-                                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                                    .font(.system(size: 22, weight: .bold, design: .rounded))
                                     .foregroundStyle(.black)
                                     .padding(.horizontal, 20)
                                     .padding(.vertical, 10)
@@ -3150,7 +3150,7 @@ struct CustomChannelListsView: View {
 
                         if userLibrary.customChannelLists.isEmpty {
                             Text("Create custom folders to organize and reorder your favourite live channels.")
-                                .font(.system(size: 18, weight: .medium, design: .rounded))
+                                .font(.system(size: 23, weight: .medium, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.62))
                                 .padding(.top, 12)
                         } else {
@@ -3159,7 +3159,7 @@ struct CustomChannelListsView: View {
                                 VStack(alignment: .leading, spacing: 12) {
                                     HStack(spacing: 12) {
                                         Text("\(list.name) (\(resolved.count))")
-                                            .font(.system(size: 20, weight: .bold, design: .rounded))
+                                            .font(.system(size: 25, weight: .bold, design: .rounded))
                                             .foregroundStyle(.white)
                                         Spacer()
                                         Button {
@@ -3167,7 +3167,7 @@ struct CustomChannelListsView: View {
                                             managingListID = list.id
                                         } label: {
                                             Label("Add Channels", systemImage: "plus.circle")
-                                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                                .font(.system(size: 19, weight: .bold, design: .rounded))
                                                 .foregroundStyle(.white)
                                                 .padding(.horizontal, 14)
                                                 .padding(.vertical, 7)
@@ -3179,7 +3179,7 @@ struct CustomChannelListsView: View {
                                             userLibrary.deleteCustomChannelList(id: list.id)
                                         } label: {
                                             Image(systemName: "trash")
-                                                .font(.system(size: 16, weight: .semibold))
+                                                .font(.system(size: 21, weight: .semibold))
                                                 .foregroundStyle(.orange)
                                                 .frame(width: 38, height: 38)
                                                 .background(Color.orange.opacity(0.14), in: Circle())
@@ -3202,7 +3202,7 @@ struct CustomChannelListsView: View {
                                             } label: {
                                                 HStack {
                                                     Text("\(idx + 1). \(channel.name)")
-                                                        .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                                        .font(.system(size: 23, weight: .semibold, design: .rounded))
                                                         .foregroundStyle(.white)
                                                         .lineLimit(1)
                                                     Spacer()
@@ -3218,7 +3218,7 @@ struct CustomChannelListsView: View {
                                                     userLibrary.moveChannel(inList: list.id, from: idx, to: idx - 1)
                                                 } label: {
                                                     Image(systemName: "arrow.up")
-                                                        .font(.system(size: 15, weight: .bold))
+                                                        .font(.system(size: 19, weight: .bold))
                                                         .foregroundStyle(.white)
                                                         .frame(width: 38, height: 38)
                                                         .background(Color.white.opacity(0.10), in: Circle())
@@ -3230,7 +3230,7 @@ struct CustomChannelListsView: View {
                                                     userLibrary.moveChannel(inList: list.id, from: idx, to: idx + 1)
                                                 } label: {
                                                     Image(systemName: "arrow.down")
-                                                        .font(.system(size: 15, weight: .bold))
+                                                        .font(.system(size: 19, weight: .bold))
                                                         .foregroundStyle(.white)
                                                         .frame(width: 38, height: 38)
                                                         .background(Color.white.opacity(0.10), in: Circle())
@@ -3241,7 +3241,7 @@ struct CustomChannelListsView: View {
                                                 userLibrary.toggleChannel(channel.id, inList: list.id)
                                             } label: {
                                                 Image(systemName: "minus.circle")
-                                                    .font(.system(size: 16, weight: .semibold))
+                                                    .font(.system(size: 21, weight: .semibold))
                                                     .foregroundStyle(.orange)
                                                     .frame(width: 38, height: 38)
                                                     .background(Color.orange.opacity(0.12), in: Circle())
@@ -3373,14 +3373,14 @@ struct CustomChannelListsView: View {
             return Array(allLive.filter { $0.name.lowercased().contains(q) }.prefix(120))
         }()
         return OzTVModalShell(
-            style: .inspector(width: 620),
+            style: .inspector(width: 700),
             title: "Add Channels",
             subtitle: "\(currentIDs.count) selected",
             onClose: { managingListID = nil }
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 TextField("Search Live Channels", text: $channelSearch)
-                    .font(.system(size: 18))
+                    .font(.system(size: 23))
 
                 ScrollView {
                     LazyVStack(spacing: 8) {
@@ -3391,13 +3391,13 @@ struct CustomChannelListsView: View {
                             } label: {
                                 HStack {
                                     Text(item.name)
-                                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                                        .font(.system(size: 22, weight: .semibold, design: .rounded))
                                         .foregroundStyle(.white)
                                         .lineLimit(1)
                                     Spacer()
                                     if selected {
                                         Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 19))
+                                            .font(.system(size: 24))
                                             .foregroundStyle(theme.accent)
                                     }
                                 }
@@ -3484,7 +3484,7 @@ struct UserProfilesSheet: View {
                         dismiss()
                     } label: {
                         Label("Back", systemImage: "chevron.left")
-                            .font(.system(size: 24, weight: .semibold))
+                            .font(.system(size: 30, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 22)
                             .padding(.vertical, 12)
@@ -3509,7 +3509,7 @@ struct UserProfilesSheet: View {
                                 }
                             } label: {
                                 Label("\(userLibrary.activeProfile.name)'s Taste", systemImage: "wand.and.stars")
-                                    .font(.system(size: 21, weight: .semibold))
+                                    .font(.system(size: 26, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 20)
                                     .padding(.vertical, 12)
@@ -3522,7 +3522,7 @@ struct UserProfilesSheet: View {
                             focusedAddNameField = true
                         } label: {
                             Label("Add Profile", systemImage: "person.badge.plus")
-                                .font(.system(size: 22, weight: .bold))
+                                .font(.system(size: 28, weight: .bold))
                                 .foregroundStyle(.black)
                                 .padding(.horizontal, 22)
                                 .padding(.vertical, 12)
@@ -3567,11 +3567,11 @@ struct UserProfilesSheet: View {
                                         )
 
                                         Text(profile.name)
-                                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                                            .font(.system(size: 32, weight: .bold, design: .rounded))
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
                                         Text(profile.isKids ? "Kids · \(profile.maxRating)" : (isActive ? "Active" : "Full Access"))
-                                            .font(.system(size: 18, weight: .semibold))
+                                            .font(.system(size: 23, weight: .semibold))
                                             .foregroundStyle(isActive ? .cyan : .white.opacity(0.65))
                                     }
                                     .frame(width: 210)
@@ -3585,7 +3585,7 @@ struct UserProfilesSheet: View {
                                         userLibrary.deleteProfile(profile)
                                     } label: {
                                         Label("Remove", systemImage: "trash")
-                                            .font(.system(size: 18, weight: .semibold))
+                                            .font(.system(size: 23, weight: .semibold))
                                             .foregroundStyle(.red.opacity(0.92))
                                             .padding(.horizontal, 18)
                                             .padding(.vertical, 8)
@@ -3605,7 +3605,7 @@ struct UserProfilesSheet: View {
                 // Dedicated Create Profile bar
                 VStack(alignment: .leading, spacing: 18) {
                     Text("Create New Profile")
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .font(.system(size: 32, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
 
                     HStack(spacing: 20) {
@@ -3620,7 +3620,7 @@ struct UserProfilesSheet: View {
                                 newProfileIsKids ? "Kids Mode: ON (PG)" : "Kids Mode: OFF",
                                 systemImage: newProfileIsKids ? "checkmark.circle.fill" : "figure.and.child.holdinghands"
                             )
-                            .font(.system(size: 21, weight: .semibold))
+                            .font(.system(size: 26, weight: .semibold))
                             .foregroundStyle(newProfileIsKids ? .black : .white)
                             .padding(.horizontal, 22)
                             .padding(.vertical, 14)
@@ -3644,7 +3644,7 @@ struct UserProfilesSheet: View {
                             }
                         } label: {
                             Label("Create Profile", systemImage: "person.badge.plus")
-                                .font(.system(size: 22, weight: .bold))
+                                .font(.system(size: 28, weight: .bold))
                                 .foregroundStyle(.black)
                                 .padding(.horizontal, 26)
                                 .padding(.vertical, 14)
@@ -3927,7 +3927,7 @@ struct TraktSettingsSheet: View {
     var body: some View {
         #if os(tvOS)
         OzTVModalShell(
-            style: .dialog(width: 660),
+            style: .dialog(width: 740),
             title: "Trakt.tv Sync",
             subtitle: "Auto-Scrobble",
             onClose: { dismiss() }
@@ -3935,20 +3935,20 @@ struct TraktSettingsSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 Toggle(isOn: $config.enabled) {
                     Text("Enable Auto-Scrobble")
-                        .font(.system(size: 19, weight: .semibold, design: .rounded))
+                        .font(.system(size: 24, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
                 }
                 .tint(theme.accent)
 
                 TextField("Trakt Client ID", text: $config.clientID)
-                    .font(.system(size: 18))
+                    .font(.system(size: 23))
                     .autocorrectionDisabled()
 
                 SecureField("OAuth Access Token", text: $config.accessToken)
-                    .font(.system(size: 18))
+                    .font(.system(size: 23))
 
                 Text("Scrobbles movie and episode playback start, pause, and completion using your personal Trakt API token.")
-                    .font(.system(size: 15, weight: .medium, design: .rounded))
+                    .font(.system(size: 19, weight: .medium, design: .rounded))
                     .foregroundStyle(.white.opacity(0.62))
 
                 HStack(spacing: 14) {
@@ -3958,7 +3958,7 @@ struct TraktSettingsSheet: View {
                         dismiss()
                     } label: {
                         Text("Save")
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .font(.system(size: 23, weight: .bold, design: .rounded))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 28)
                             .padding(.vertical, 11)
