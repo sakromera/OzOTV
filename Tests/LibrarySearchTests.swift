@@ -815,12 +815,14 @@ enum LibrarySearchTests {
         precondition(curatedRecs.pickedForYou.first?.item.categoryID == "cat-scifi", "Preferred EN Sci-Fi must rank first")
         precondition(curatedRecs.becauseYouWatchedTitle == "Already Watched" && curatedRecs.becauseYouWatched.contains(where: { $0.item.id == "m3" }))
         precondition(curatedRecs.liveSports.map(\.id) == ["l1"])
-        let seeds = RecommendationEngine.onboardingSeedCandidates(
+        let seeds = RecommendationEngine.calibrationBatch(
             for: taste,
+            roundIndex: 1,
+            totalRounds: 1,
             libraryItems: [.movies: [m1, m2, mTr], .series: [s1]],
             categories: [.movies: [catEnSciFi, catTrDrama], .series: [catSeriesAction]],
             hiddenCategoryKeys: []
-        )
+        ).items
         precondition(!seeds.isEmpty)
 
         // Favourites-driven recommendations (even with empty TasteProfile): infers language, genre, sports, excludes favourited VOD, anchors "Because You Liked"
@@ -1282,17 +1284,19 @@ enum LibrarySearchTests {
         )
         precondition(dirResult.pickedForYou.first?.reason == "Directed by Christopher Nolan", "Must surface cached likedDirector reason")
 
-        // 4. onboardingSeedCandidates preserves previously loved titles & relaxes strict rating floor
+        // 4. calibrationBatch preserves previously loved titles & relaxes strict rating floor
         var strictDraft = studioTaste
         strictDraft.lovedItemIDs = ["Movies-st-good"]
         strictDraft.minRating = 9.9
-        let seedPicks = RecommendationEngine.onboardingSeedCandidates(
+        let seedPicks = RecommendationEngine.calibrationBatch(
             for: strictDraft,
+            roundIndex: 1,
+            totalRounds: 1,
             libraryItems: [.movies: [stGood, stLowRated]],
             categories: [.movies: [stCatHBO]],
             hiddenCategoryKeys: [],
             limit: 12
-        )
+        ).items
         precondition(seedPicks.contains(where: { $0.id == "Movies-st-good" }), "Must keep previously loved titles visible and relax strict rating floor")
 
         // 5. CompanionCommand.switchSource & AppSettings.showProfilePickerOnLaunch
@@ -1392,8 +1396,8 @@ enum LibrarySearchTests {
             tasteProfile: matchTaste
         )
         precondition(topTen.count == 5 && topTen.first?.rank == 1)
-        let sfPills = OzStorefrontEngine.filterPills(for: .movies, categories: sfCats, items: sfMovies, hiddenCategoryKeys: [], kidsMode: false)
-        precondition(sfPills.first?.kind == .featured && sfPills.last?.kind == .allFolders, "Storefront pills must preserve All Folders at end")
+        let visibleCats = OzStorefrontEngine.visibleCategories(for: .movies, from: sfCats, hiddenCategoryKeys: [], kidsMode: false)
+        precondition(visibleCats.count == sfCats.count, "Provider categories must be preserved directly")
         let edShelves = OzStorefrontEngine.buildEditorialShelves(
             sections: [.movies],
             items: [.movies: sfMovies],

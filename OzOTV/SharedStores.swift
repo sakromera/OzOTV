@@ -99,7 +99,6 @@ final class IPTVStore {
     var activeEPGPackNames: [String] = []
     var epgLastSyncedAt: Date?
     var realLiveChannelCount: Int = 0
-    var liveNowShelvesRevision: Int = 0
     var isLoadingXMLTV = false
     @ObservationIgnored private var parsedEPGFeed = ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
     @ObservationIgnored private var iptvOrgAliases: [String: String] = ChannelLogoCatalog.loadCachedAliasMap() ?? [:]
@@ -109,7 +108,6 @@ final class IPTVStore {
     @ObservationIgnored private var cachedPrimaryEPGIndex: [IndexedLiveChannel] = []
     @ObservationIgnored private var cachedVODMovieLookup: [String: StreamItem] = [:]
     @ObservationIgnored private var cachedVODLookupStamp: Date?
-    @ObservationIgnored private var cachedLiveNowResult: (key: String, computedAt: Date, sportsNow: [LiveBroadcastMatch], moviesNow: [LiveBroadcastMatch])?
     @ObservationIgnored private var loadedAccountKey: String?
     @ObservationIgnored private var epgCache: [String: (fetchedAt: Date, programs: [EPGProgram])] = [:]
     @ObservationIgnored private var fullEPGCache: [String: (fetchedAt: Date, programs: [EPGProgram])] = [:]
@@ -120,7 +118,6 @@ final class IPTVStore {
     @ObservationIgnored private var liveLogoIndex: [String: String] = [:]
     @ObservationIgnored private var liveLogoLoadTask: Task<Void, Never>?
     @ObservationIgnored private var xmltvLoadTask: Task<Void, Never>?
-    @ObservationIgnored private var attemptedXtreamXMLTVKey: String?
     @ObservationIgnored private var activeEPGRequests = 0
 
     init() {
@@ -145,14 +142,9 @@ final class IPTVStore {
                 let updatedOffsets = ManualEPGOverrideStore.loadOffsets()
                 let updatedPacks = PublicEPGPackSelectionStore.loadSelectedIDs()
                 let overridesChanged = updatedOverrides != self.manualEPGOverrides
-                let offsetsChanged = updatedOffsets != self.channelEPGOffsets
                 self.manualEPGOverrides = updatedOverrides
                 self.channelEPGOffsets = updatedOffsets
                 self.selectedEPGPackIDs = updatedPacks
-                if offsetsChanged {
-                    self.cachedLiveNowResult = nil
-                    self.liveNowShelvesRevision &+= 1
-                }
                 if overridesChanged {
                     self.relinkLiveEPGInBackground()
                 }
@@ -166,14 +158,9 @@ final class IPTVStore {
 
     func applySyncedEPGConfig(_ config: SyncedEPGConfig) {
         let overridesChanged = config.manualOverrides != manualEPGOverrides
-        let offsetsChanged = config.channelOffsets != channelEPGOffsets
         manualEPGOverrides = config.manualOverrides
         channelEPGOffsets = config.channelOffsets
         selectedEPGPackIDs = Set(config.selectedPackIDs)
-        if offsetsChanged {
-            cachedLiveNowResult = nil
-            liveNowShelvesRevision &+= 1
-        }
         if overridesChanged {
             relinkLiveEPGInBackground()
         }
@@ -198,10 +185,8 @@ final class IPTVStore {
         cachedPrimaryEPGIndex = []
         cachedVODMovieLookup = [:]
         cachedVODLookupStamp = nil
-        cachedLiveNowResult = nil
         parsedEPGFeed = ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
         epgPackSignatureLoaded = nil
-        attemptedXtreamXMLTVKey = nil
         fullEPGCache = [:]
         epgCache = [:]
         invalidateV2Caches()
@@ -661,8 +646,6 @@ final class IPTVStore {
                 self.cachedVODMovieLookup = computed.5
                 self.cachedVODLookupStamp = computed.6
             }
-            self.cachedLiveNowResult = nil
-            self.liveNowShelvesRevision &+= 1
         }
     }
 
@@ -703,8 +686,6 @@ final class IPTVStore {
             siblingKey: sibKey,
             minutes: minutes
         )
-        cachedLiveNowResult = nil
-        liveNowShelvesRevision &+= 1
     }
 
     func setSelectedEPGPackIDs(
@@ -1093,44 +1074,6 @@ final class IPTVStore {
             hiddenCategoryKeys: hiddenCategoryKeys,
             kidsMode: kidsMode,
             limit: limit
-        )
-    }
-
-    func liveOnNowShelves(
-        hiddenCategoryKeys: Set<String>,
-        kidsMode: Bool,
-        tasteProfile: TasteProfile,
-        limit: Int = 18
-    ) -> (sportsNow: [LiveBroadcastMatch], moviesNow: [LiveBroadcastMatch]) {
-        let rev = liveNowShelvesRevision
-        guard !cachedPrimaryEPGIndex.isEmpty, !xmltvPrograms.isEmpty else { return ([], []) }
-        let now = Date()
-        let tasteStamp = "\(tasteProfile.updatedAt.timeIntervalSince1970)|\(tasteProfile.contentLanguages.joined(separator: ","))|\(tasteProfile.sports.joined(separator: ","))|\(tasteProfile.genres.joined(separator: ","))"
-        let cacheKey = "\(rev)|\(providerEPGOffsetMinutes)|\(channelEPGOffsets.count)|\(kidsMode ? 1 : 0)|\(hiddenCategoryKeys.count)|\(tasteStamp)"
-        if let cached = cachedLiveNowResult,
-           cached.key == cacheKey,
-           now.timeIntervalSince(cached.computedAt) < 180 {
-            return (
-                Array(cached.sportsNow.prefix(limit)),
-                Array(cached.moviesNow.prefix(limit))
-            )
-        }
-        let built = LiveEPGDiscoveryEngine.liveOnNowShelves(
-            primaries: cachedPrimaryEPGIndex,
-            vodLookup: cachedVODMovieLookup,
-            xmltvPrograms: xmltvPrograms,
-            providerOffsetMinutes: providerEPGOffsetMinutes,
-            channelOffsets: channelEPGOffsets,
-            hiddenCategoryKeys: hiddenCategoryKeys,
-            kidsMode: kidsMode,
-            tasteProfile: tasteProfile,
-            now: now,
-            limit: 48
-        )
-        cachedLiveNowResult = (key: cacheKey, computedAt: now, sportsNow: built.sportsNow, moviesNow: built.moviesNow)
-        return (
-            Array(built.sportsNow.prefix(limit)),
-            Array(built.moviesNow.prefix(limit))
         )
     }
 
@@ -1585,12 +1528,10 @@ final class IPTVStore {
     @ObservationIgnored private var smartHubsCache: [String: [SmartHubMatch]] = [:]
     @ObservationIgnored private var topTenCache: [String: [TopTenEntry]] = [:]
     @ObservationIgnored private var editorialShelvesCache: [String: [EditorialShelf]] = [:]
-    @ObservationIgnored private var pillItemsCache: [String: [StreamItem]] = [:]
     @ObservationIgnored private var moreLikeThisCache: [String: [StreamItem]] = [:]
     @ObservationIgnored private var hiddenCanonicalsCache: (signature: String, keys: Set<String>)?
     @ObservationIgnored private var inFlightDiscoveryKeys: Set<String> = []
     @ObservationIgnored private var discoveryEpoch: Int = 0
-    @ObservationIgnored private var homeMoviesCache: [StackedStreamGroup]?
     @ObservationIgnored private var v2CacheStamp: Date?
 
     private func invalidateV2Caches() {
@@ -1602,12 +1543,10 @@ final class IPTVStore {
         smartHubsCache = [:]
         topTenCache = [:]
         editorialShelvesCache = [:]
-        pillItemsCache = [:]
         moreLikeThisCache = [:]
         hiddenCanonicalsCache = nil
         inFlightDiscoveryKeys = []
         discoveryEpoch += 1
-        homeMoviesCache = nil
         v2CacheStamp = nil
     }
 
@@ -1621,12 +1560,10 @@ final class IPTVStore {
             smartHubsCache = [:]
             topTenCache = [:]
             editorialShelvesCache = [:]
-            pillItemsCache = [:]
             moreLikeThisCache = [:]
             hiddenCanonicalsCache = nil
             inFlightDiscoveryKeys = []
             discoveryEpoch += 1
-            homeMoviesCache = nil
             v2CacheStamp = lastLibrarySyncDate
         }
     }
@@ -1748,28 +1685,6 @@ final class IPTVStore {
         discoveryRevision &+= 1
     }
 
-    /// Fast bounded Home preview so cold-starting Home never deduplicates a 30k+ movie catalog on the main thread.
-    func homeRecentMovies(limit: Int = 14, tasteProfile: TasteProfile = .default) -> [StackedStreamGroup] {
-        ensureV2CachesFresh()
-        let groups: [StackedStreamGroup]
-        if let cached = homeMoviesCache {
-            groups = cached
-        } else {
-            let sample = Array((items[.movies] ?? []).prefix(220))
-            let built = TitleDeduplicator.deduplicate(sample)
-            homeMoviesCache = built
-            groups = built
-        }
-        let hiddenIDs = tasteProfile.hiddenVODEntryIDs
-        guard !hiddenIDs.isEmpty else { return Array(groups.prefix(limit)) }
-        let hiddenCanonicals = cachedHiddenCanonicalKeys(for: tasteProfile)
-        let visible = groups.filter { group in
-            !hiddenIDs.contains("\(LibrarySection.movies.id)-\(group.primary.id)")
-                && !hiddenCanonicals.contains("\(LibrarySection.movies.id)-\(group.canonicalKey)")
-        }
-        return Array(visible.prefix(limit))
-    }
-
     /// Zero-regex unwatched filter for already-deduplicated `StackedStreamGroup`s using cached `group.canonicalKey`.
     func filteredUnwatchedGroups(
         _ groups: [StackedStreamGroup],
@@ -1812,24 +1727,6 @@ final class IPTVStore {
         }
     }
 
-    func stackedVariants(for item: StreamItem, in section: LibrarySection) -> [StreamVariant] {
-        ensureV2CachesFresh()
-        let key = TitleDeduplicator.canonicalKey(for: item.name)
-        let desc = TitleDeduplicator.qualityDescriptor(for: item.name)
-        let fallback = [StreamVariant(item: item, qualityLabel: desc.label, qualityRank: desc.rank)]
-        if let index = variantIndexBySection[section] {
-            return index[key] ?? fallback
-        }
-        let groups = stackedGroups(in: section, categoryID: nil)
-        if let index = variantIndexBySection[section], let found = index[key] {
-            return found
-        }
-        if let match = groups.first(where: { $0.canonicalKey == key }) {
-            return match.variants
-        }
-        return fallback
-    }
-
     /// Non-blocking sibling-quality lookup for `PlayerView` so clicking Play never runs a 40k-item dedup on `@MainActor`.
     func resolveStackedVariants(for item: StreamItem, in section: LibrarySection) async -> [StreamVariant] {
         ensureV2CachesFresh()
@@ -1862,9 +1759,6 @@ final class IPTVStore {
         if let index = variantIndexBySection[section], let found = index[key] {
             return found.count
         }
-        if section == .movies, let homeMoviesCache, let found = homeMoviesCache.first(where: { $0.canonicalKey == key }) {
-            return found.variants.count
-        }
         return 1
     }
 
@@ -1885,10 +1779,6 @@ final class IPTVStore {
                     candidates.append(preferBackdrop ? v.item.backdrop : v.item.artwork)
                     candidates.append(preferBackdrop ? v.item.artwork : v.item.backdrop)
                 }
-            } else if section == .movies, let homeMoviesCache,
-                      let group = homeMoviesCache.first(where: { $0.canonicalKey == key }) {
-                candidates.append(preferBackdrop ? group.primary.backdrop : group.primary.artwork)
-                candidates.append(preferBackdrop ? group.primary.artwork : group.primary.backdrop)
             }
         }
         var seen: Set<String> = []
@@ -1923,16 +1813,6 @@ final class IPTVStore {
     ) -> String {
         let secKey = sections.map(\.id).joined(separator: ",")
         return "\(secKey)|\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
-    }
-
-    private func pillCacheKey(
-        pillID: String,
-        section: LibrarySection,
-        hiddenCategoryKeys: Set<String>,
-        kidsMode: Bool,
-        tasteProfile: TasteProfile
-    ) -> String {
-        "pill|\(section.id)|\(pillID)|\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
     }
 
     func smartHubs(
@@ -2059,45 +1939,6 @@ final class IPTVStore {
         return []
     }
 
-    func storefrontPillItems(
-        _ pill: StorefrontFilterPill,
-        section: LibrarySection,
-        hiddenCategoryKeys: Set<String>,
-        kidsMode: Bool,
-        tasteProfile: TasteProfile = .default
-    ) -> [StreamItem] {
-        _ = discoveryRevision
-        ensureV2CachesFresh()
-        let cacheKey = pillCacheKey(pillID: pill.id, section: section, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
-        if let cached = pillItemsCache[cacheKey] {
-            return cached
-        }
-        let secItems = items[section] ?? []
-        guard !secItems.isEmpty else { return [] }
-        if inFlightDiscoveryKeys.insert(cacheKey).inserted {
-            let secCats = categories[section] ?? []
-            let epoch = discoveryEpoch
-            Task { [weak self] in
-                let built = await Task.detached(priority: .userInitiated) {
-                    OzStorefrontEngine.itemsMatchingPill(
-                        pill,
-                        section: section,
-                        items: secItems,
-                        categories: secCats,
-                        hiddenCategoryKeys: hiddenCategoryKeys,
-                        kidsMode: kidsMode,
-                        tasteProfile: tasteProfile
-                    )
-                }.value
-                guard let self, self.discoveryEpoch == epoch else { return }
-                self.pillItemsCache[cacheKey] = built
-                self.inFlightDiscoveryKeys.remove(cacheKey)
-                self.discoveryRevision += 1
-            }
-        }
-        return []
-    }
-
     func isDiscoveryLoading(
         sections: [LibrarySection] = [.movies, .series],
         hiddenCategoryKeys: Set<String>,
@@ -2111,20 +1952,6 @@ final class IPTVStore {
         let tKey = topTenCacheKey(sections: sections, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
         let eKey = editorialCacheKey(sections: sections, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
         return topTenCache[tKey] == nil || editorialShelvesCache[eKey] == nil
-    }
-
-    func isPillLoading(
-        _ pill: StorefrontFilterPill,
-        section: LibrarySection,
-        hiddenCategoryKeys: Set<String>,
-        kidsMode: Bool,
-        tasteProfile: TasteProfile = .default
-    ) -> Bool {
-        _ = discoveryRevision
-        ensureV2CachesFresh()
-        guard !(items[section] ?? []).isEmpty else { return isLoading }
-        let key = pillCacheKey(pillID: pill.id, section: section, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
-        return pillItemsCache[key] == nil
     }
 
     /// Warms Discover Top 10 off the main thread only when Smart Recommendations is enabled.
@@ -2681,19 +2508,6 @@ final class UserLibraryStore {
     }
     #endif
 
-    func isWatchLater(_ item: StreamItem, in section: LibrarySection) -> Bool {
-        isFavourite(item, in: section)
-    }
-
-    func toggleWatchLater(
-        _ item: StreamItem,
-        in section: LibrarySection,
-        playbackURLProvider: (StreamItem, LibrarySection) -> URL?
-    ) {
-        guard section == .movies || section == .series else { return }
-        toggleFavourite(item, in: section, playbackURLProvider: playbackURLProvider)
-    }
-
     enum TasteReaction: String, Sendable {
         case loved
         case liked
@@ -2927,7 +2741,7 @@ final class UserLibraryStore {
                 clearedAt: historyClearedAt
             )
             saveHistory(syncCloud: true)
-            if isWatchLater(item, in: section) {
+            if WatchLaterList.contains(watchLater, section: section, itemID: item.id) {
                 watchLater = WatchLaterList.removing(in: watchLater, section: section, itemID: item.id)
                 watchLaterUpdatedAt = .now
                 saveWatchLater(syncCloud: true)
@@ -3186,7 +3000,7 @@ final class UserLibraryStore {
         }
 
         if let updatedEntry, updatedEntry.isCompleted {
-            if isWatchLater(item, in: section) {
+            if WatchLaterList.contains(watchLater, section: section, itemID: item.id) {
                 watchLater = WatchLaterList.removing(in: watchLater, section: section, itemID: item.id)
                 watchLaterUpdatedAt = .now
                 saveWatchLater(syncCloud: true)

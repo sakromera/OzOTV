@@ -507,22 +507,6 @@ enum PlaybackCoverageTests {
         precondition(gladiatorHits.first?.matchedVODMovie?.id == "vod-glad",
                      "Cross-link live TV movie broadcast to matching VOD movie for 'Play On-Demand'")
 
-        let shelves = LiveEPGDiscoveryEngine.liveOnNowShelves(
-            liveItems: [fhdChan, uhdChan, hboChan],
-            liveCategories: cats,
-            movies: [vodGladiator],
-            movieCategories: [ProviderCategory(id: "m-act", name: "Action Movies")],
-            xmltvPrograms: richFeed.programsByChannelID,
-            linkedByStreamID: linkedMap,
-            manualOverrides: savedOverrides,
-            hiddenCategoryKeys: [],
-            kidsMode: false,
-            tasteProfile: TasteProfile(),
-            now: now
-        )
-        precondition(shelves.sportsNow.count == 1 && shelves.moviesNow.count == 1 && shelves.moviesNow.first?.matchedVODMovie?.id == "vod-glad",
-                     "Populate both 'Live Sports Right Now' and 'Movies On TV Right Now' shelves")
-
         // In-Player Catch-Up Start Over on mid-broadcast live program
         let creds = ProviderCredentials(server: "http://tv.example:8080", username: "u", password: "p")
         precondition(CatchUpURLBuilder.isEligible(ucl!, for: uhdChan, now: now)

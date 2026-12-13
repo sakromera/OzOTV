@@ -1636,7 +1636,6 @@ struct TVMediaStorefrontView: View {
     let onUnlockHiddenCategories: () -> Void
     let onSelectItem: (LibrarySection, StreamItem, [StreamItem]) -> Void
     let onToggleFavourite: (StreamItem, LibrarySection) -> Void
-    let onToggleWatchLater: (StreamItem, LibrarySection) -> Void
     var onMarkAlreadyWatched: ((StreamItem, LibrarySection) -> Void)? = nil
     var onDismissRecommendation: ((StreamItem, LibrarySection) -> Void)? = nil
 

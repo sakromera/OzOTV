@@ -149,7 +149,6 @@ struct IOSPlayerView: View {
     let appSettings: AppSettings
     let isLowDataActive: Bool
     let urlProvider: (StreamItem) -> URL?
-    let onOpenRelatedItem: ((LibrarySection, StreamItem) -> Void)?
 
     private let youtubeRed = Color(red: 1.0, green: 0.04, blue: 0.04)
 
@@ -216,6 +215,7 @@ struct IOSPlayerView: View {
     @State private var deinterlaceMode: String = "auto"
     @State private var forceSoftwareDecoder: Bool = false
     @State private var activeVariantItem: StreamItem?
+    @State private var siblingVariants: [StreamVariant] = []
     @State private var failedVariantIDs: Set<String> = []
     @State private var isScreenLocked = false
     @State private var showUnlockButton = false
@@ -236,8 +236,7 @@ struct IOSPlayerView: View {
         credentials: ProviderCredentials,
         appSettings: AppSettings,
         isLowDataActive: Bool = false,
-        urlProvider: @escaping (StreamItem) -> URL?,
-        onOpenRelatedItem: ((LibrarySection, StreamItem) -> Void)? = nil
+        urlProvider: @escaping (StreamItem) -> URL?
     ) {
         self.session = session
         self.store = store
@@ -247,7 +246,6 @@ struct IOSPlayerView: View {
         self.appSettings = appSettings
         self.isLowDataActive = isLowDataActive
         self.urlProvider = urlProvider
-        self.onOpenRelatedItem = onOpenRelatedItem
         _currentItem = State(initialValue: session.item)
         _aspectMode = State(initialValue: appSettings.defaultAspectRatio)
         _playbackSpeed = State(initialValue: appSettings.defaultPlaybackSpeed)
@@ -523,6 +521,12 @@ struct IOSPlayerView: View {
         .sheet(isPresented: $showChaptersSheet) { chaptersSheet }
         .sheet(isPresented: $showExternalSubtitlesSheet) { externalSubtitlesSheet }
         .sheet(isPresented: $showSendToTVSheet) { sendToTVSheet }
+        .task(id: currentItem.id) {
+            let resolved = await store.resolveStackedVariants(for: currentItem, in: session.section)
+            if !Task.isCancelled {
+                siblingVariants = resolved
+            }
+        }
         .onChange(of: showTracksSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showOptionsSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showInfoSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
@@ -1480,7 +1484,6 @@ struct IOSPlayerView: View {
                     }
                 }
 
-                let siblingVariants = store.stackedVariants(for: currentItem, in: session.section)
                 if siblingVariants.count > 1 {
                     Section(t("Source / Quality")) {
                         let activeID = activeVariantItem?.id ?? currentItem.id

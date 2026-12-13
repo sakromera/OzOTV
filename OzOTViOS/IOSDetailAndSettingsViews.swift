@@ -235,9 +235,6 @@ struct IOSMovieDetailView: View {
     private var isFavourite: Bool {
         userStore.isFavourite(movie, in: .movies)
     }
-    private var isWatchLater: Bool {
-        userStore.isWatchLater(movie, in: .movies)
-    }
     private var isRestricted: Bool {
         let effectiveMax = userStore.effectiveMaxMovieRating(settings: appSettings)
         return ParentalRatingGuard.isRestricted(ageRating: info?.parentsGuide?.ageRating, maxAllowed: effectiveMax)
@@ -553,7 +550,6 @@ struct IOSSeriesDetailView: View {
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
     private var isFavourite: Bool { userStore.isFavourite(series, in: .series) }
-    private var isWatchLater: Bool { userStore.isWatchLater(series, in: .series) }
     private var savedEntry: WatchHistoryEntry? { userStore.historyEntry(for: series.id, in: .series) }
     private var seasons: [String] { details?.seasons ?? [] }
     private var episodesInSeason: [StreamItem] { details?.episodes[selectedSeason] ?? [] }

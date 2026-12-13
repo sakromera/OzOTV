@@ -583,12 +583,6 @@ private struct IOSRootView: View {
                 isLowDataActive: isLowDataActive,
                 urlProvider: { item in
                     resolvePlaybackURL(for: item, section: session.section)
-                },
-                onOpenRelatedItem: { sec, chosen in
-                    activePlayback = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        quickDetailSelection = IOSQuickDetailSelection(section: sec, item: chosen)
-                    }
                 }
             )
             .environment(\.appLanguage, activeLanguage)
@@ -1310,7 +1304,7 @@ private struct IOSRootView: View {
             if let cw = userStore.continueWatching.first {
                 return (cw.section, cw.item, cw.subtitle, cw)
             }
-            if let recent = store.homeRecentMovies(limit: 1, tasteProfile: userStore.tasteProfile).first?.primary {
+            if let recent = store.filteredUnwatched(Array((store.items[.movies] ?? []).prefix(40)), in: .movies, tasteProfile: userStore.tasteProfile).first {
                 return (.movies, recent, t("Movies"), nil)
             }
             return nil
@@ -1325,7 +1319,7 @@ private struct IOSRootView: View {
                 mediaInfo: store.mediaInfoCache["\(hero.section.id)-\(hero.item.id)"],
                 tasteProfile: userStore.tasteProfile
             )
-            let saved = userStore.isWatchLater(hero.item, in: hero.section)
+            let saved = userStore.isFavourite(hero.item, in: hero.section)
             let cleanTitle = TopShelfEntry.cleanDisplayTitle(hero.item.name)
 
             ZStack(alignment: .bottomLeading) {
@@ -1405,9 +1399,9 @@ private struct IOSRootView: View {
                         }
 
                         Button {
-                            userStore.toggleWatchLater(hero.item, in: hero.section, playbackURLProvider: resolvePlaybackURL)
+                            userStore.toggleFavourite(hero.item, in: hero.section, playbackURLProvider: resolvePlaybackURL)
                         } label: {
-                            Label(t(saved ? "Saved" : "Watch Later"), systemImage: saved ? "bookmark.fill" : "bookmark")
+                            Label(t(saved ? "In My List" : "My List"), systemImage: saved ? "bookmark.fill" : "bookmark")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(saved ? activeTheme.accent : .white)
                                 .padding(.horizontal, 14)

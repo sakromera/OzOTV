@@ -80,7 +80,6 @@ struct ContentView: View {
     private enum HomeFocusTarget: Hashable {
         case continueWatching(String)
         case favourite(String)
-        case watchLater(String)
         case recentLive(String)
         case downloadItem(String)
         case recommendation(String)
@@ -155,10 +154,6 @@ struct ContentView: View {
             text = text.replacingOccurrences(of: "{\(idx + 1)}", with: arg)
         }
         return text
-    }
-
-    private var activeSection: LibrarySection {
-        selectedSection ?? .live
     }
 
     private var showsSearch: Bool {
@@ -489,11 +484,6 @@ struct ContentView: View {
 
     private func toggleFavourite(_ item: StreamItem, in section: LibrarySection) {
         userStore.toggleFavourite(item, in: section, playbackURLProvider: resolvePlaybackURL)
-    }
-
-    private func toggleWatchLater(_ item: StreamItem, in section: LibrarySection) {
-        userStore.toggleWatchLater(item, in: section, playbackURLProvider: resolvePlaybackURL)
-        userStore.refreshRecommendations(store: store, settings: appSettings)
     }
 
     private func startDownload(
@@ -1766,7 +1756,6 @@ struct ContentView: View {
                 series: series,
                 historyEntry: userStore.historyEntry(for: series.id, in: .series),
                 isFavourite: userStore.isFavourite(series, in: .series),
-                isWatchLater: userStore.isWatchLater(series, in: .series),
                 downloadManager: downloadManager,
                 maxMovieRating: userStore.effectiveMaxMovieRating(settings: appSettings),
                 initialFocusedEpisodeID: lastFocusedEpisodeBySeries[series.id],
@@ -1775,9 +1764,6 @@ struct ContentView: View {
                 },
                 onToggleFavourite: { resolvedSeries in
                     toggleFavourite(resolvedSeries, in: .series)
-                },
-                onToggleWatchLater: { resolvedSeries in
-                    toggleWatchLater(resolvedSeries, in: .series)
                 },
                 onDownloadEpisode: { episode, season, resolvedSeries in
                     startDownload(episode, in: .series, parentSeries: resolvedSeries, seasonNumber: season)
@@ -1848,14 +1834,10 @@ struct ContentView: View {
                 movie: movie,
                 historyEntry: userStore.historyEntry(for: movie.id, in: .movies),
                 isFavourite: userStore.isFavourite(movie, in: .movies),
-                isWatchLater: userStore.isWatchLater(movie, in: .movies),
                 downloadManager: downloadManager,
                 maxMovieRating: userStore.effectiveMaxMovieRating(settings: appSettings),
                 onToggleFavourite: {
                     toggleFavourite(movie, in: .movies)
-                },
-                onToggleWatchLater: {
-                    toggleWatchLater(movie, in: .movies)
                 },
                 onStartDownload: {
                     startDownload(movie, in: .movies)
@@ -2075,7 +2057,6 @@ struct ContentView: View {
                     onUnlockHiddenCategories: { pinPromptMode = .unlockHiddenCategories },
                     onSelectItem: { sec, item, queue in select(item, in: sec, queue: queue) },
                     onToggleFavourite: { item, sec in toggleFavourite(item, in: sec) },
-                    onToggleWatchLater: { item, sec in toggleWatchLater(item, in: sec) },
                     onMarkAlreadyWatched: { item, sec in markAlreadyWatched(item, in: sec) },
                     onDismissRecommendation: { item, sec in dismissRecommendation(item, in: sec) }
                 )
@@ -2512,7 +2493,7 @@ struct ContentView: View {
     private func homeShelfID(for target: HomeFocusTarget) -> String {
         switch target {
         case .continueWatching: return "shelf-cw"
-        case .favourite, .watchLater: return "shelf-mylist"
+        case .favourite: return "shelf-mylist"
         case .recentLive: return "shelf-live"
         case .downloadItem: return "shelf-dl"
         case .recommendation: return "shelf-cw"
@@ -2551,7 +2532,7 @@ struct ContentView: View {
                 return !key.hasPrefix("newep-")
             case .recentLive:
                 return upNextCount > 0
-            case .favourite, .watchLater, .downloadItem:
+            case .favourite, .downloadItem:
                 return true
             }
         }()
@@ -2561,7 +2542,6 @@ struct ContentView: View {
                 focused: focusedStageItem ?? defaultActivityStageItem(
                     continueEntries: continueEntries,
                     favourites: myListEntries,
-                    watchLater: [],
                     recentLive: liveNow
                 ),
                 store: store,
@@ -3065,7 +3045,7 @@ struct ContentView: View {
 
         return VStack(spacing: 0) {
             TVLivingFocusStage(
-                focused: focusedStageItem ?? defaultStageItem(continueEntries: [], pickedRecs: pickedRecs, recentMovies: []),
+                focused: focusedStageItem ?? defaultDiscoverStageItem(pickedRecs: pickedRecs),
                 store: store,
                 credentials: credentials,
                 tasteProfile: userStore.tasteProfile,
@@ -3267,7 +3247,6 @@ struct ContentView: View {
     private func defaultActivityStageItem(
         continueEntries: [WatchHistoryEntry],
         favourites: [FavouriteEntry],
-        watchLater: [WatchLaterEntry],
         recentLive: [StreamItem]
     ) -> FocusedStageItem? {
         if let first = continueEntries.first {
@@ -3280,75 +3259,39 @@ struct ContentView: View {
                 progress: first.progress
             )
         }
-        if let fav = favourites.first {
-            return FocusedStageItem(
-                section: fav.section,
-                item: fav.item,
-                subtitle: t("Favourites"),
-                sourceCount: store.cachedVariantCount(for: fav.item, in: fav.section),
-                hasNewEpisode: userStore.newEpisodeAlert(for: fav.item.id) != nil,
-                progress: userStore.historyEntry(for: fav.item.id, in: fav.section)?.progress
-            )
-        }
-        if let wl = watchLater.first {
-            return FocusedStageItem(
-                section: wl.section,
-                item: wl.item,
-                subtitle: t("Watch Later"),
-                sourceCount: store.cachedVariantCount(for: wl.item, in: wl.section),
-                hasNewEpisode: userStore.newEpisodeAlert(for: wl.item.id) != nil,
-                progress: userStore.historyEntry(for: wl.item.id, in: wl.section)?.progress
-            )
-        }
         if let ch = recentLive.first {
             return FocusedStageItem(
                 section: .live,
                 item: ch,
-                subtitle: t("Recently Played Live"),
+                subtitle: t("Live Now"),
                 sourceCount: 1,
                 hasNewEpisode: false,
                 progress: nil
             )
         }
+        if let fav = favourites.first {
+            return FocusedStageItem(
+                section: fav.section,
+                item: fav.item,
+                subtitle: t("My List"),
+                sourceCount: store.cachedVariantCount(for: fav.item, in: fav.section),
+                hasNewEpisode: userStore.newEpisodeAlert(for: fav.item.id) != nil,
+                progress: userStore.historyEntry(for: fav.item.id, in: fav.section)?.progress
+            )
+        }
         return nil
     }
 
-    private func defaultStageItem(
-        continueEntries: [WatchHistoryEntry],
-        pickedRecs: [RecommendationItem],
-        recentMovies: [StackedStreamGroup]
-    ) -> FocusedStageItem? {
-        if let first = continueEntries.first {
-            return FocusedStageItem(
-                section: first.section,
-                item: first.item,
-                subtitle: first.subtitle,
-                sourceCount: store.cachedVariantCount(for: first.item, in: first.section),
-                hasNewEpisode: userStore.newEpisodeAlert(for: first.item.id) != nil,
-                progress: first.progress
-            )
-        }
-        if let rec = pickedRecs.first {
-            return FocusedStageItem(
-                section: rec.section,
-                item: rec.item,
-                subtitle: t(rec.reason),
-                sourceCount: store.cachedVariantCount(for: rec.item, in: rec.section),
-                hasNewEpisode: userStore.newEpisodeAlert(for: rec.item.id) != nil,
-                progress: userStore.historyEntry(for: rec.item.id, in: rec.section)?.progress
-            )
-        }
-        if let group = recentMovies.first {
-            return FocusedStageItem(
-                section: .movies,
-                item: group.primary,
-                subtitle: nil,
-                sourceCount: group.variants.count,
-                hasNewEpisode: false,
-                progress: nil
-            )
-        }
-        return nil
+    private func defaultDiscoverStageItem(pickedRecs: [RecommendationItem]) -> FocusedStageItem? {
+        guard let rec = pickedRecs.first else { return nil }
+        return FocusedStageItem(
+            section: rec.section,
+            item: rec.item,
+            subtitle: t(rec.reason),
+            sourceCount: store.cachedVariantCount(for: rec.item, in: rec.section),
+            hasNewEpisode: userStore.newEpisodeAlert(for: rec.item.id) != nil,
+            progress: userStore.historyEntry(for: rec.item.id, in: rec.section)?.progress
+        )
     }
 
     private func updateFocusedStage(for target: HomeFocusTarget) {
@@ -3369,7 +3312,7 @@ struct ContentView: View {
                 focusedStageItem = FocusedStageItem(
                     section: entry.section,
                     item: entry.item,
-                    subtitle: t("Favourites"),
+                    subtitle: t("My List"),
                     sourceCount: store.cachedVariantCount(for: entry.item, in: entry.section),
                     hasNewEpisode: userStore.newEpisodeAlert(for: entry.item.id) != nil,
                     progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress
@@ -3380,21 +3323,10 @@ struct ContentView: View {
                 focusedStageItem = FocusedStageItem(
                     section: .live,
                     item: ch,
-                    subtitle: t("Recently Played Live"),
+                    subtitle: t("Live Now"),
                     sourceCount: 1,
                     hasNewEpisode: false,
                     progress: nil
-                )
-            }
-        case .watchLater(let entryID):
-            if let entry = userStore.watchLater.first(where: { $0.id == entryID }) {
-                focusedStageItem = FocusedStageItem(
-                    section: entry.section,
-                    item: entry.item,
-                    subtitle: t("Watch Later"),
-                    sourceCount: store.cachedVariantCount(for: entry.item, in: entry.section),
-                    hasNewEpisode: userStore.newEpisodeAlert(for: entry.item.id) != nil,
-                    progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress
                 )
             }
         case .downloadItem(let dlID):
@@ -3447,21 +3379,9 @@ struct ContentView: View {
                         progress: nil
                     )
                 }
-            } else if key.hasPrefix("movie-") {
-                let id = String(key.dropFirst("movie-".count))
-                if let group = store.homeRecentMovies(limit: 14, tasteProfile: userStore.tasteProfile).first(where: { $0.primary.id == id }) {
-                    focusedStageItem = FocusedStageItem(
-                        section: .movies,
-                        item: group.primary,
-                        subtitle: nil,
-                        sourceCount: group.variants.count,
-                        hasNewEpisode: false,
-                        progress: userStore.historyEntry(for: group.primary.id, in: .movies)?.progress
-                    )
-                }
             } else if key.hasPrefix("newep-") {
                 let id = String(key.dropFirst("newep-".count))
-                if let item = (store.items[.series] ?? []).first(where: { $0.id == id }) {
+                if let item = store.item(withID: id, in: .series) {
                     let alert = userStore.newEpisodeAlert(for: id)
                     focusedStageItem = FocusedStageItem(
                         section: .series,
@@ -3476,7 +3396,7 @@ struct ContentView: View {
                 let rest = String(key.dropFirst("top10-".count))
                 let parts = rest.split(separator: "-", maxSplits: 1).map(String.init)
                 if parts.count == 2, let sec = LibrarySection.allCases.first(where: { $0.id == parts[0] }),
-                   let item = (store.items[sec] ?? []).first(where: { $0.id == parts[1] }) {
+                   let item = store.item(withID: parts[1], in: sec) {
                     focusedStageItem = FocusedStageItem(
                         section: sec,
                         item: item,
@@ -3492,7 +3412,7 @@ struct ContentView: View {
                    secIdx + 1 < parts.count,
                    let sec = LibrarySection.allCases.first(where: { $0.id == parts[secIdx] }) {
                     let itemID = parts[(secIdx + 1)...].joined(separator: "-")
-                    if let item = (store.items[sec] ?? []).first(where: { $0.id == itemID }) {
+                    if let item = store.item(withID: itemID, in: sec) {
                         focusedStageItem = FocusedStageItem(
                             section: sec,
                             item: item,
@@ -4745,13 +4665,11 @@ private struct SeriesDetailsView: View {
     let series: StreamItem
     let historyEntry: WatchHistoryEntry?
     let isFavourite: Bool
-    let isWatchLater: Bool
     let downloadManager: DownloadManager
     let maxMovieRating: String
     let initialFocusedEpisodeID: String?
     let onEpisodeFocusChange: (String) -> Void
     let onToggleFavourite: (StreamItem) -> Void
-    let onToggleWatchLater: (StreamItem) -> Void
     let onDownloadEpisode: (StreamItem, String?, StreamItem) -> Void
     let loadDetails: () async throws -> SeriesDetails
     let loadMediaInfo: (SeriesDetails?) async -> MediaInfoDetails
@@ -5446,11 +5364,9 @@ private struct MovieDetailsView: View {
     let movie: StreamItem
     let historyEntry: WatchHistoryEntry?
     let isFavourite: Bool
-    let isWatchLater: Bool
     let downloadManager: DownloadManager
     let maxMovieRating: String
     let onToggleFavourite: () -> Void
-    let onToggleWatchLater: () -> Void
     let onStartDownload: () -> Void
     let loadDetails: () async -> MediaInfoDetails
     let onBack: () -> Void
@@ -6361,7 +6277,6 @@ private struct TasteOnboardingView: View {
     @State private var calibrationRoundIndex: Int = 0
     @State private var isLoadingCalibrationRound = false
     @State private var calibrationTouchupNote: String? = nil
-    @FocusState private var focusedAction: String?
 
     private let totalCalibrationRounds = 3
     private var totalSteps: Int { isKidsProfile ? 2 : 5 }
@@ -6716,7 +6631,6 @@ private struct TasteOnboardingView: View {
                     }
                     .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 14, horizontalPadding: 40, verticalPadding: 14))
                     .disabled(isLoadingCalibrationRound)
-                    .focused($focusedAction, equals: "primary")
                 }
                 .focusSection()
             }
@@ -8287,7 +8201,6 @@ private struct PlayerView: View {
     @State private var pendingSeekTarget: Double?
     @State private var seekInFlightTarget: Double?
     @State private var seekGraceUntil: ContinuousClock.Instant?
-    @State private var lastSeekCommitTime: ContinuousClock.Instant?
     @State private var seekCommitTask: Task<Void, Never>?
     @State private var seekRecoveryTask: Task<Void, Never>?
     @State private var siblingVariants: [StreamVariant] = []
@@ -8619,7 +8532,6 @@ private struct PlayerView: View {
         isPanScrubbing = false
         scrubStreak = 0
         scrubStreakDirection = 0
-        lastSeekCommitTime = nil
         isPaused = false
         currentSeconds = max(0, startSeconds)
         if !silentReconnect {
@@ -9003,7 +8915,6 @@ private struct PlayerView: View {
             return
         }
 
-        lastSeekCommitTime = .now
         seekInFlightTarget = effectiveTarget
         seekGraceUntil = .now + .seconds(7)
         if player.isSeekable {
@@ -9205,7 +9116,6 @@ private struct PlayerView: View {
         scrubOriginSeconds = nil
         scrubStreak = 0
         scrubStreakDirection = 0
-        lastSeekCommitTime = .now
         seekInFlightTarget = target
         seekGraceUntil = .now + .seconds(7)
         let shouldKeepPlaying = !isPaused

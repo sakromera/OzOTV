@@ -6518,28 +6518,6 @@ nonisolated enum RecommendationEngine {
         )
     }
 
-    /// Legacy convenience wrapper delegating to Round 1 of `calibrationBatch`.
-    static func onboardingSeedCandidates(
-        for draftProfile: TasteProfile,
-        libraryItems: [LibrarySection: [StreamItem]],
-        categories: [LibrarySection: [ProviderCategory]],
-        hiddenCategoryKeys: Set<String>,
-        limit: Int = 18
-    ) -> [RecommendationItem] {
-        var clean = draftProfile
-        clean.seedCategoryKeys = []
-        return calibrationBatch(
-            for: clean,
-            roundIndex: 1,
-            totalRounds: 1,
-            excludingIDs: [],
-            libraryItems: libraryItems,
-            categories: categories,
-            hiddenCategoryKeys: hiddenCategoryKeys,
-            limit: limit
-        ).items
-    }
-
     struct CalibrationRound: Equatable, Sendable {
         let index: Int
         let total: Int

@@ -29,12 +29,11 @@ enum DiscoveryCoverageTests {
             kidsMode: false, tasteProfile: .default
         )
         precondition(top.map(\.item.id) == ["public"], "Top 10 must respect the same hidden folders as the library")
-        let pills = OzStorefrontEngine.filterPills(
-            for: .movies, categories: categories[.movies] ?? [], items: items[.movies] ?? [],
-            hiddenCategoryKeys: hidden, kidsMode: false
+        let visibleFolders = OzStorefrontEngine.visibleCategories(
+            for: .movies, from: categories[.movies] ?? [], hiddenCategoryKeys: hidden, kidsMode: false
         )
-        precondition(!pills.contains(where: { $0.kind == .studioCategory(categoryID: "private") }),
-                     "Do not advertise a hidden provider folder as a studio")
+        precondition(!visibleFolders.contains(where: { $0.id == "private" }),
+                     "Hidden provider folder must not appear in visible categories")
         let arabicFamily = StreamItem(id: "family", name: "Arabic Family Road Trip")
         let arabicDrama = StreamItem(id: "drama", name: "Arabic Night Shift")
         let kidsHubs = SmartHubCatalog.buildMatches(
@@ -58,29 +57,6 @@ enum DiscoveryCoverageTests {
                        categoryID: "family", rating: 8.0 + Double($0) / 20, addedTimestamp: $0)
         }
         let films = ultra + [hd, dolby, drama, belowFloor]
-        let pills = OzStorefrontEngine.filterPills(
-            for: .movies, categories: categories, items: films, hiddenCategoryKeys: [], kidsMode: false
-        )
-        let quality = pills.first { $0.kind == .quality4K }!
-        let qualityItems = OzStorefrontEngine.itemsMatchingPill(
-            quality, section: .movies, items: films, categories: categories, hiddenCategoryKeys: [],
-            kidsMode: false, tasteProfile: .default
-        )
-        precondition(qualityItems.contains(belowFloor) && !qualityItems.contains(hd) && !qualityItems.contains(dolby),
-                     "The 4K filter must not treat HD or Dolby Vision alone as evidence of resolution")
-
-        var taste = TasteProfile.default
-        taste.excludedCategoryKeys = ["Movies-family"]
-        let studio = pills.first { $0.kind == .studioCategory(categoryID: "family") }!
-        precondition(OzStorefrontEngine.itemsMatchingPill(
-            studio, section: .movies, items: films, categories: categories, hiddenCategoryKeys: [],
-            kidsMode: false, tasteProfile: taste
-        ).isEmpty, "A studio shortcut must not bypass the profile's muted categories")
-        let dramaStudio = pills.first { $0.kind == .studioCategory(categoryID: "drama") }!
-        precondition(OzStorefrontEngine.itemsMatchingPill(
-            dramaStudio, section: .movies, items: films, categories: categories, hiddenCategoryKeys: [],
-            kidsMode: true, tasteProfile: .default
-        ).isEmpty, "A studio shortcut must not bypass the Kids profile's filter")
 
         let shelves = OzStorefrontEngine.buildEditorialShelves(
             sections: [.movies], items: [.movies: films], categories: [.movies: categories],
@@ -110,13 +86,7 @@ enum DiscoveryCoverageTests {
         precondition(mixed.map(\.item.id) == ["hd", "series"],
                      "Collapse duplicate streams, but keep a movie and a series with the same title")
 
-        // Inline Storefront Categories pill + pinning/hiding/kids filter + More Like This ranking
-        let storePills = OzStorefrontEngine.filterPills(
-            for: .movies, categories: categories, items: films, hiddenCategoryKeys: [], kidsMode: false
-        )
-        precondition(storePills.last?.kind == .allFolders && storePills.last?.title == "Categories",
-                     "Storefront Categories pill must match Live TV terminology")
-
+        // Provider Categories pinning/hiding/kids filter + More Like This ranking
         let pinnedDrama = Set([HiddenCategories.key(section: .movies, categoryID: "drama")])
         let visCats = OzStorefrontEngine.visibleCategories(
             for: .movies, from: categories + [ProviderCategory(id: "xxx", name: "18+ Adult")],
@@ -795,14 +765,6 @@ enum DiscoveryCoverageTests {
         )
         precondition(!hubsAfterWatch.flatMap(\.items).contains(where: { $0.item.id == "en-m1" || $0.item.id == "en-m1-fhd" }),
                      "Smart Hubs must hide watched title and its duplicate stream")
-
-        let pill4K = StorefrontFilterPill(id: "4k", title: "4K UHD", icon: "4k.tv.fill", kind: .quality4K)
-        let pillItemsAfterWatch = OzStorefrontEngine.itemsMatchingPill(
-            pill4K, section: .movies, items: moviesWithDup, categories: cats[.movies]!,
-            hiddenCategoryKeys: [], kidsMode: false, tasteProfile: watchedTaste
-        )
-        precondition(!pillItemsAfterWatch.contains(where: { $0.id == "en-m1" || $0.id == "en-m1-fhd" }),
-                     "Storefront filter pills must hide watched title and its duplicate stream")
 
         let moreAfterWatch = OzStorefrontEngine.moreLikeThis(
             for: enMovies2024[1], section: .movies, items: moviesWithDup, categories: cats[.movies]!,
