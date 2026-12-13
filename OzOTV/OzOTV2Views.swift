@@ -832,23 +832,29 @@ struct TVFloatingGlassNavBar: View {
 
     var body: some View {
         let barHasFocus = focusedItem != nil
-        HStack(spacing: 14) {
+        let isDense = showSmartRecommendations
+        let tabFontSize: CGFloat = isDense ? 23 : 26
+        let tabIconSize: CGFloat = isDense ? 21 : 24
+        let tabHPad: CGFloat = isDense ? 18 : 24
+        let searchHPad: CGFloat = isDense ? 16 : 20
+
+        HStack(spacing: 16) {
             // Frameless sleek brand mark (saves width in Arabic / German / French)
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "sparkles.tv.fill")
-                    .font(.system(size: 22, weight: .bold))
+                    .font(.system(size: 27, weight: .bold))
                     .foregroundStyle(theme.accent)
                 Text("OzOTV")
-                    .font(.system(size: 23, weight: .black, design: .rounded))
+                    .font(.system(size: 28, weight: .black, design: .rounded))
                     .tracking(1.1)
                     .foregroundStyle(.white)
             }
             .shadow(color: .black.opacity(0.65), radius: 8, y: 2)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
 
-            // Center Floating Glass Pill
-            HStack(spacing: 6) {
+            // Center Floating Glass Pill (TV-scale typography & touch targets)
+            HStack(spacing: isDense ? 6 : 10) {
                 ForEach(mainTabs) { item in
                     let isSelected = activeDestination == item
                     let isFocused = focusedItem == item
@@ -862,42 +868,42 @@ struct TVFloatingGlassNavBar: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             if item == .search || item == .playSomething {
                                 Image(systemName: item == .playSomething ? "dice.fill" : item.icon)
-                                    .font(.system(size: 17, weight: .bold))
+                                    .font(.system(size: tabIconSize, weight: .bold))
                             }
                             if item != .search {
                                 Text(item == .playSomething ? L10n.t("Tonight", language: lang) : L10n.t(item.title, language: lang))
-                                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                                    .font(.system(size: tabFontSize, weight: .bold, design: .rounded))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.84)
                             }
                             if item == .myStuff && badgeCountMyStuff > 0 {
                                 Text("\(badgeCountMyStuff)")
-                                    .font(.system(size: 13, weight: .heavy).monospacedDigit())
+                                    .font(.system(size: 16, weight: .heavy).monospacedDigit())
                                     .foregroundStyle(isFocused ? .white : .black)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
                                     .background((isFocused ? Color.black.opacity(0.76) : theme.accent), in: Capsule())
                             }
                         }
                         .foregroundStyle(
-                            isFocused ? .black : (isSelected ? theme.accent : .white.opacity(0.88))
+                            isFocused ? .black : (isSelected ? theme.accent : .white.opacity(0.90))
                         )
-                        .padding(.horizontal, item == .search ? 14 : 15)
-                        .padding(.vertical, 9)
+                        .padding(.horizontal, item == .search ? searchHPad : tabHPad)
+                        .padding(.vertical, 13)
                         .background(
                             Capsule()
                                 .fill(
                                     isFocused
                                         ? Color.white
-                                        : (isSelected ? theme.accent.opacity(0.18) : Color.clear)
+                                        : (isSelected ? theme.accent.opacity(0.20) : Color.clear)
                                 )
                         )
                         .overlay(
                             Capsule()
-                                .strokeBorder(isSelected && !isFocused ? theme.accent.opacity(0.48) : Color.clear, lineWidth: 1.4)
+                                .strokeBorder(isSelected && !isFocused ? theme.accent.opacity(0.52) : Color.clear, lineWidth: 1.6)
                         )
                         .animation(.easeOut(duration: 0.12), value: isFocused)
                     }
@@ -906,44 +912,44 @@ struct TVFloatingGlassNavBar: View {
                     .prefersDefaultFocus(isSelected, in: navFocusScope)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
             .background(
                 Capsule()
-                    .fill(Color(red: 0.05, green: 0.07, blue: 0.12).opacity(barHasFocus ? 0.92 : 0.72))
+                    .fill(Color(red: 0.05, green: 0.07, blue: 0.12).opacity(barHasFocus ? 0.94 : 0.78))
                     .overlay(
                         Capsule()
-                            .strokeBorder(Color.white.opacity(barHasFocus ? 0.20 : 0.11), lineWidth: 1.1)
+                            .strokeBorder(Color.white.opacity(barHasFocus ? 0.22 : 0.13), lineWidth: 1.2)
                     )
             )
-            .shadow(color: .black.opacity(0.42), radius: 16, y: 6)
+            .shadow(color: .black.opacity(0.45), radius: 18, y: 7)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
 
             // Right Cluster: Profile Chip + Settings Gear
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 let profileFocused = focusedItem == .profiles
                 Button {
                     onSelect(.profiles)
                 } label: {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 9) {
                         Image(systemName: isKidsProfile ? "figure.and.child.holdinghands" : "person.crop.circle.fill")
-                            .font(.system(size: 18, weight: .bold))
+                            .font(.system(size: 23, weight: .bold))
                             .foregroundStyle(profileFocused ? .black : (isKidsProfile ? .orange : theme.accent))
                         Text(activeProfileName)
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .font(.system(size: 23, weight: .bold, design: .rounded))
                             .foregroundStyle(profileFocused ? .black : .white)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 13)
                     .background(
                         Capsule()
-                            .fill(profileFocused ? Color.white : Color.black.opacity(0.50))
+                            .fill(profileFocused ? Color.white : Color.black.opacity(0.54))
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(isKidsProfile ? Color.orange.opacity(0.55) : Color.white.opacity(0.14), lineWidth: 1.1)
+                            .strokeBorder(isKidsProfile ? Color.orange.opacity(0.55) : Color.white.opacity(0.16), lineWidth: 1.2)
                     )
                     .animation(.easeOut(duration: 0.12), value: profileFocused)
                 }
@@ -956,16 +962,16 @@ struct TVFloatingGlassNavBar: View {
                     onSelect(.settings)
                 } label: {
                     Image(systemName: "gearshape.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(settingsFocused ? .black : (settingsSelected ? theme.accent : .white.opacity(0.88)))
-                        .frame(width: 42, height: 42)
+                        .font(.system(size: 23, weight: .bold))
+                        .foregroundStyle(settingsFocused ? .black : (settingsSelected ? theme.accent : .white.opacity(0.90)))
+                        .frame(width: 54, height: 54)
                         .background(
                             Circle()
-                                .fill(settingsFocused ? Color.white : Color.black.opacity(0.50))
+                                .fill(settingsFocused ? Color.white : Color.black.opacity(0.54))
                         )
                         .overlay(
                             Circle()
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1.1)
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1.2)
                         )
                         .animation(.easeOut(duration: 0.12), value: settingsFocused)
                 }
@@ -2550,7 +2556,7 @@ struct TVLiveBroadcastDeskView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.horizontal, 54)
-                .padding(.top, 80) // Room for Floating Glass Nav Bar
+                .padding(.top, 104) // Room for Floating Glass Nav Bar
                 .focusSection()
             }
 

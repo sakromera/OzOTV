@@ -3615,7 +3615,7 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, 44)
-            .padding(.top, showsCollapsibleSidebar ? 94 : 32)
+            .padding(.top, showsCollapsibleSidebar ? 116 : 32)
             .padding(.bottom, 32)
         }
     }
@@ -3762,7 +3762,7 @@ struct ContentView: View {
                 }
             }
             .padding(.horizontal, 44)
-            .padding(.top, showsCollapsibleSidebar ? 94 : 32)
+            .padding(.top, showsCollapsibleSidebar ? 116 : 32)
             .padding(.bottom, 48)
         }
         .alert(t("Clear Watch History?"), isPresented: $confirmClearHistoryAlert) {
@@ -4051,7 +4051,8 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, 54)
-        .padding(.vertical, 30)
+        .padding(.top, showsCollapsibleSidebar ? 116 : 30)
+        .padding(.bottom, 30)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -4338,7 +4339,8 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal, 54)
-        .padding(.vertical, 30)
+        .padding(.top, showsCollapsibleSidebar ? 116 : 30)
+        .padding(.bottom, 30)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
