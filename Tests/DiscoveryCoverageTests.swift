@@ -1118,5 +1118,91 @@ enum DiscoveryCoverageTests {
         )
         precondition(carried.count == consistentTopShelf.entries.count,
                      "carryForwardVerifiedArtwork must safely handle items appearing in both Up Next and My List")
+
+        // 14. Cross-device sync of recent Live TV channels, single-item Watch History tombstones, New Episode alerts & Top Shelf settings
+        let syncBase = Date(timeIntervalSince1970: 1_730_000_000)
+        var tvARecall = LastChannelRecall()
+        tvARecall.recordTune(to: "ch-bein", at: syncBase)
+        tvARecall.recordTune(to: "ch-mbc", at: syncBase.addingTimeInterval(60))
+        var tvBRecall = LastChannelRecall()
+        tvBRecall.recordTune(to: "ch-espn", at: syncBase.addingTimeInterval(120))
+        tvBRecall.removeRecent("ch-bein", at: syncBase.addingTimeInterval(180))
+        let mergedLive = LastChannelRecall.merge(
+            local: tvARecall,
+            localUpdatedAt: syncBase.addingTimeInterval(60),
+            remote: tvBRecall,
+            remoteUpdatedAt: syncBase.addingTimeInterval(180),
+            clearedAt: nil
+        )
+        precondition(mergedLive.value.recentChannelIDs == ["ch-espn", "ch-mbc"],
+                     "Merged Live Now must order by recency across devices and honor per-channel removals")
+
+        let clearedLive = LastChannelRecall.merge(
+            local: mergedLive.value,
+            localUpdatedAt: syncBase.addingTimeInterval(180),
+            remote: LastChannelRecall(),
+            remoteUpdatedAt: syncBase.addingTimeInterval(240),
+            clearedAt: syncBase.addingTimeInterval(240)
+        )
+        precondition(clearedLive.value.recentChannelIDs.isEmpty,
+                     "Clear History must also clear older recent Live TV channels across devices")
+
+        // Single-item Watch History deletion tombstone blocks stale remote entry, while newer rewatch restores it
+        let histItemA = WatchHistoryEntry(section: .movies, item: activeMovie, episode: nil, seasonNumber: nil, positionSeconds: 400, durationSeconds: 3600, watchedAt: syncBase)
+        let histItemB = WatchHistoryEntry(section: .movies, item: savedMovie, episode: nil, seasonNumber: nil, positionSeconds: 500, durationSeconds: 3600, watchedAt: syncBase)
+        let syncedAfterTombstone = UserLibrarySyncMerger.mergeHistory(
+            local: [histItemB],
+            localClearedAt: nil,
+            localDeletedAt: [histItemA.id: syncBase.addingTimeInterval(90)],
+            remote: SyncedHistoryPayload(updatedAt: syncBase, clearedAt: nil, entries: [histItemA, histItemB])
+        )
+        precondition(syncedAfterTombstone.entries.map(\.id) == [histItemB.id],
+                     "Single-item Watch History removal tombstone must stop stale peer entries from resurrecting")
+        let rewatchedA = WatchHistoryEntry(section: .movies, item: activeMovie, episode: nil, seasonNumber: nil, positionSeconds: 120, durationSeconds: 3600, watchedAt: syncBase.addingTimeInterval(300))
+        let afterRewatch = UserLibrarySyncMerger.mergeHistory(
+            local: [histItemB],
+            localClearedAt: nil,
+            localDeletedAt: syncedAfterTombstone.deletedEntryDates,
+            remote: SyncedHistoryPayload(updatedAt: syncBase.addingTimeInterval(300), clearedAt: nil, entries: [rewatchedA])
+        )
+        precondition(afterRewatch.entries.contains(where: { $0.id == histItemA.id }),
+                     "Intentional rewatch newer than deletion tombstone must restore title to Watch History")
+
+        // Synced recentLiveChannels takes priority over stale device-local Live lastPlayed in Top Shelf
+        let staleLiveLast = TopShelfEntry(
+            id: "\(LibrarySection.live.id)-ch-old",
+            title: "Old Channel",
+            contextTitle: "LIVE NOW",
+            summary: nil,
+            artworkURL: nil,
+            backdropURL: nil,
+            previewVideoURL: nil,
+            playURL: URL(string: "ozotv://open")!,
+            displayURL: nil,
+            isLive: true
+        )
+        let syncedLiveTopShelf = TopShelfCurator.curate(
+            lastPlayed: staleLiveLast,
+            continueWatching: [],
+            favourites: [],
+            watchLater: [],
+            recentLiveChannels: [StreamItem(id: "ch-new", name: "beIN Sports 1", streamID: "ch-new")],
+            libraryItems: [:],
+            categories: [:],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { _, _ in nil },
+            topShelfContent: "personal"
+        )
+        let topShelfLiveIDs = syncedLiveTopShelf.entries.filter { $0.group == "live" }.map(\.id)
+        precondition(topShelfLiveIDs == ["\(LibrarySection.live.id)-ch-new"],
+                     "Synced recentLiveChannels must drive Top Shelf Live Now instead of stale device-local lastPlayed")
+
+        // Backwards-compatible decoding of legacy ProfileSyncSnapshot & SyncedSharedSettings missing new sync fields
+        let legacySnapshotJSON = #"{"watchHistory":[]}"#
+        let decodedLegacySnap = try! JSONDecoder().decode(ProfileSyncSnapshot.self, from: Data(legacySnapshotJSON.utf8))
+        precondition(decodedLegacySnap.deletedHistoryIDs.isEmpty
+                     && decodedLegacySnap.recentLive.value.recentChannelIDs.isEmpty
+                     && decodedLegacySnap.newEpisodeAlerts.value.isEmpty,
+                     "Legacy ProfileSyncSnapshot JSON must decode cleanly with empty defaults for new sync fields")
     }
 }

@@ -2043,6 +2043,7 @@ final class IPTVStore {
 final class UserLibraryStore {
     private static let historyKey = "ozotv.watchHistory.v1"
     private static let historyClearedAtKey = "ozotv.watchHistoryClearedAt.v1"
+    private static let deletedHistoryIDsKey = "ozotv.deletedHistoryIDs.v1"
     private static let favouritesKey = "ozotv.favourites.v1"
     private static let favouritesUpdatedAtKey = "ozotv.favouritesUpdatedAt.v1"
     private static let watchLaterKey = "ozotv.watchLater.v1"
@@ -2056,6 +2057,8 @@ final class UserLibraryStore {
     private static let pinnedCategoriesKey = "ozotv.pinnedCategories.v1"
     private static let pinnedCategoriesUpdatedAtKey = "ozotv.pinnedCategoriesUpdatedAt.v1"
     private static let lastChannelRecallKey = "ozotv.lastChannelRecall.v1"
+    private static let lastChannelRecallUpdatedAtKey = "ozotv.lastChannelRecallUpdatedAt.v1"
+    private static let newEpisodeAlertsUpdatedAtKey = "ozotv.newEpisodeAlertsUpdatedAt.v1"
 
     private static let cloudHistoryKey = "ozotv.icloud.watchHistory.v1"
     private static let cloudFavouritesKey = "ozotv.icloud.favourites.v1"
@@ -2064,6 +2067,8 @@ final class UserLibraryStore {
     private static let cloudTasteProfileKey = "ozotv.icloud.tasteProfile.v1"
     private static let cloudCustomListsKey = "ozotv.icloud.customChannelLists.v1"
     private static let cloudPinnedCategoriesKey = "ozotv.icloud.pinnedCategories.v1"
+    private static let cloudRecentLiveKey = "ozotv.icloud.recentLive.v1"
+    private static let cloudNewEpisodeAlertsKey = "ozotv.icloud.newEpisodeAlerts.v1"
 
     var profiles: [UserProfile]
     var activeProfile: UserProfile
@@ -2086,11 +2091,14 @@ final class UserLibraryStore {
     @ObservationIgnored private var newEpisodeScanTask: Task<Void, Never>?
     @ObservationIgnored private var lastNewEpisodeScanByProfile: [String: Date] = [:]
     @ObservationIgnored private var historyClearedAt: Date?
+    @ObservationIgnored private var deletedHistoryIDs: [String: Date]
     @ObservationIgnored private var favouritesUpdatedAt: Date
     @ObservationIgnored private var watchLaterUpdatedAt: Date
     @ObservationIgnored private var hiddenCategoriesUpdatedAt: Date
     @ObservationIgnored private var customListsUpdatedAt: Date
     @ObservationIgnored private var pinnedCategoriesUpdatedAt: Date
+    @ObservationIgnored private var lastChannelRecallUpdatedAt: Date
+    @ObservationIgnored private var newEpisodeAlertsUpdatedAt: Date
     @ObservationIgnored private var recommendationTask: Task<Void, Never>?
 
     var continueWatching: [WatchHistoryEntry] {
@@ -2158,6 +2166,7 @@ final class UserLibraryStore {
         let p = resolvedActive.storagePrefix
         watchHistory = Self.decode([WatchHistoryEntry].self, forKey: p + Self.historyKey, from: defaults) ?? []
         historyClearedAt = defaults.object(forKey: p + Self.historyClearedAtKey) as? Date
+        deletedHistoryIDs = Self.decode([String: Date].self, forKey: p + Self.deletedHistoryIDsKey, from: defaults) ?? [:]
         favourites = Self.decode([FavouriteEntry].self, forKey: p + Self.favouritesKey, from: defaults) ?? []
         favouritesUpdatedAt = (defaults.object(forKey: p + Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
         watchLater = Self.decode([WatchLaterEntry].self, forKey: p + Self.watchLaterKey, from: defaults) ?? []
@@ -2171,9 +2180,11 @@ final class UserLibraryStore {
         pinnedCategoryKeys = Set(defaults.stringArray(forKey: p + Self.pinnedCategoriesKey) ?? [])
         pinnedCategoriesUpdatedAt = (defaults.object(forKey: p + Self.pinnedCategoriesUpdatedAtKey) as? Date) ?? .distantPast
         lastChannelRecall = Self.decode(LastChannelRecall.self, forKey: p + Self.lastChannelRecallKey, from: defaults) ?? LastChannelRecall()
+        lastChannelRecallUpdatedAt = (defaults.object(forKey: p + Self.lastChannelRecallUpdatedAtKey) as? Date) ?? .distantPast
         programReminders = ProgramReminderStore.load(defaults: defaults)
         knownSeriesEpisodeCounts = NewEpisodeRadarStore.loadKnownCounts(profilePrefix: p, defaults: defaults)
         newEpisodeAlerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
+        newEpisodeAlertsUpdatedAt = (defaults.object(forKey: p + Self.newEpisodeAlertsUpdatedAtKey) as? Date) ?? .distantPast
         syncFromICloud()
         migrateWatchLaterIntoFavourites(syncCloud: false)
         syncCompletedHistoryIntoWatchedIDs()
@@ -2230,6 +2241,7 @@ final class UserLibraryStore {
     func recordSeriesEpisodeCount(seriesID: String, seriesName: String, count: Int) {
         guard count > 0 else { return }
         let p = activeProfile.storagePrefix
+        let previousAlerts = newEpisodeAlerts
         _ = NewEpisodeRadarStore.evaluate(
             seriesID: seriesID,
             seriesName: seriesName,
@@ -2238,7 +2250,10 @@ final class UserLibraryStore {
             alerts: &newEpisodeAlerts
         )
         NewEpisodeRadarStore.saveKnownCounts(knownSeriesEpisodeCounts, profilePrefix: p)
-        NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: p)
+        if newEpisodeAlerts != previousAlerts {
+            newEpisodeAlertsUpdatedAt = .now
+            saveNewEpisodeAlerts(syncCloud: true)
+        }
     }
 
     func acknowledgeSeriesEpisodes(seriesID: String, latestCount: Int) {
@@ -2247,8 +2262,12 @@ final class UserLibraryStore {
             knownSeriesEpisodeCounts[seriesID] = max(knownSeriesEpisodeCounts[seriesID] ?? 0, latestCount)
             NewEpisodeRadarStore.saveKnownCounts(knownSeriesEpisodeCounts, profilePrefix: p)
         }
+        let hadAlert = newEpisodeAlerts.contains(where: { $0.seriesID == seriesID })
         newEpisodeAlerts.removeAll { $0.seriesID == seriesID }
-        NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: p)
+        if hadAlert {
+            newEpisodeAlertsUpdatedAt = .now
+            saveNewEpisodeAlerts(syncCloud: true)
+        }
     }
 
     func scanNewEpisodesIfNeeded(store: IPTVStore, credentials: ProviderCredentials) {
@@ -2313,6 +2332,7 @@ final class UserLibraryStore {
         let p = profile.storagePrefix
         watchHistory = Self.decode([WatchHistoryEntry].self, forKey: p + Self.historyKey, from: defaults) ?? []
         historyClearedAt = defaults.object(forKey: p + Self.historyClearedAtKey) as? Date
+        deletedHistoryIDs = Self.decode([String: Date].self, forKey: p + Self.deletedHistoryIDsKey, from: defaults) ?? [:]
         favourites = Self.decode([FavouriteEntry].self, forKey: p + Self.favouritesKey, from: defaults) ?? []
         favouritesUpdatedAt = (defaults.object(forKey: p + Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
         watchLater = Self.decode([WatchLaterEntry].self, forKey: p + Self.watchLaterKey, from: defaults) ?? []
@@ -2326,8 +2346,10 @@ final class UserLibraryStore {
         pinnedCategoryKeys = Set(defaults.stringArray(forKey: p + Self.pinnedCategoriesKey) ?? [])
         pinnedCategoriesUpdatedAt = (defaults.object(forKey: p + Self.pinnedCategoriesUpdatedAtKey) as? Date) ?? .distantPast
         lastChannelRecall = Self.decode(LastChannelRecall.self, forKey: p + Self.lastChannelRecallKey, from: defaults) ?? LastChannelRecall()
+        lastChannelRecallUpdatedAt = (defaults.object(forKey: p + Self.lastChannelRecallUpdatedAtKey) as? Date) ?? .distantPast
         knownSeriesEpisodeCounts = NewEpisodeRadarStore.loadKnownCounts(profilePrefix: p, defaults: defaults)
         newEpisodeAlerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
+        newEpisodeAlertsUpdatedAt = (defaults.object(forKey: p + Self.newEpisodeAlertsUpdatedAtKey) as? Date) ?? .distantPast
         syncFromICloud()
         migrateWatchLaterIntoFavourites(syncCloud: false)
         syncCompletedHistoryIntoWatchedIDs()
@@ -2421,13 +2443,30 @@ final class UserLibraryStore {
     }
 
     func recordLiveChannelTune(_ channelID: String) {
-        lastChannelRecall.recordTune(to: channelID)
-        Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
+        let now = Date.now
+        lastChannelRecall.recordTune(to: channelID, at: now)
+        lastChannelRecallUpdatedAt = now
+        saveLastChannelRecall(syncCloud: true)
     }
 
     func removeRecentLiveChannel(_ channelID: String) {
-        lastChannelRecall.removeRecent(channelID)
-        Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
+        let now = Date.now
+        lastChannelRecall.removeRecent(channelID, at: now)
+        lastChannelRecallUpdatedAt = now
+        saveLastChannelRecall(syncCloud: true)
+        if lastPlayed?.id == "\(LibrarySection.live.id)-\(channelID)" {
+            lastPlayed = nil
+            UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
+        }
+        syncTopShelf(playbackURLProvider: { item, section in
+            IPTVStore.resolveURL(
+                for: item,
+                section: section,
+                server: self.cachedCredentials.server,
+                username: self.cachedCredentials.username,
+                password: self.cachedCredentials.password
+            )
+        })
     }
 
     func previousLiveChannel(in liveItems: [StreamItem]) -> StreamItem? {
@@ -2727,7 +2766,8 @@ final class UserLibraryStore {
         }
         if section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == item.id }) {
             newEpisodeAlerts.removeAll { $0.seriesID == item.id }
-            NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
+            newEpisodeAlertsUpdatedAt = .now
+            saveNewEpisodeAlerts(syncCloud: true)
         }
     }
 
@@ -2775,7 +2815,8 @@ final class UserLibraryStore {
             }
             if section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == item.id }) {
                 newEpisodeAlerts.removeAll { $0.seriesID == item.id }
-                NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
+                newEpisodeAlertsUpdatedAt = .now
+                saveNewEpisodeAlerts(syncCloud: true)
             }
             syncTopShelf(playbackURLProvider: playbackURLProvider)
         }
@@ -2909,7 +2950,10 @@ final class UserLibraryStore {
         let entryID = "\(section.id)-\(item.id)"
         if section == .movies || section == .series {
             RecommendationFatigueStore.clear(entryID: entryID, profilePrefix: activeProfile.storagePrefix)
-            // If user intentionally watches or rewatches a previously watched/dismissed title, restore it to active Up Next tracking
+            // If user intentionally watches or rewatches a previously watched/dismissed/removed title, restore it to active Up Next tracking
+            if deletedHistoryIDs.removeValue(forKey: entryID) != nil {
+                Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
+            }
             if tasteProfile.watchedItemIDs.contains(entryID) || tasteProfile.dismissedItemIDs.contains(entryID) {
                 var updatedTaste = tasteProfile
                 updatedTaste.watchedItemIDs.removeAll { $0 == entryID }
@@ -3096,12 +3140,17 @@ final class UserLibraryStore {
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
 
-    // shortcut: single-item watchHistory removal has no per-item tombstone for cross-device merge, upgrade when adding deletedHistoryIDs to SyncedHistoryPayload
     func removeFromHistory(
         _ entry: WatchHistoryEntry,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
         watchHistory = WatchHistory.removing(in: watchHistory, id: entry.id)
+        deletedHistoryIDs[entry.id] = .now
+        if deletedHistoryIDs.count > 200 {
+            let trimmed = deletedHistoryIDs.sorted { $0.value > $1.value }.prefix(200)
+            deletedHistoryIDs = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
+        Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
         if tasteProfile.watchedItemIDs.contains(entry.id) {
             var updatedTaste = tasteProfile
             updatedTaste.watchedItemIDs.removeAll { $0 == entry.id }
@@ -3113,47 +3162,59 @@ final class UserLibraryStore {
         }
         if entry.section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == entry.item.id }) {
             newEpisodeAlerts.removeAll { $0.seriesID == entry.item.id }
-            NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
+            newEpisodeAlertsUpdatedAt = .now
+            saveNewEpisodeAlerts(syncCloud: true)
         }
         saveHistory(syncCloud: true)
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
 
     func clearHistory(playbackURLProvider: (StreamItem, LibrarySection) -> URL?) {
+        let now = Date.now
         watchHistory = []
+        deletedHistoryIDs = [:]
+        Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
         lastPlayed = nil
         UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
         if !newEpisodeAlerts.isEmpty {
             newEpisodeAlerts = []
-            NewEpisodeRadarStore.saveAlerts([], profilePrefix: activeProfile.storagePrefix)
+            newEpisodeAlertsUpdatedAt = now
+            saveNewEpisodeAlerts(syncCloud: true)
         }
         lastChannelRecall = LastChannelRecall()
-        Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
-        historyClearedAt = .now
+        lastChannelRecallUpdatedAt = now
+        saveLastChannelRecall(syncCloud: true)
+        historyClearedAt = now
         UserDefaults.standard.set(historyClearedAt, forKey: scopedKey(Self.historyClearedAtKey))
         saveHistory(syncCloud: true)
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
 
-    func syncFromICloud() {
-        guard ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+    @discardableResult
+    func syncFromICloud() -> Bool {
+        guard ProviderCredentialsStore.isICloudSyncEnabled() else { return false }
         let cloud = NSUbiquitousKeyValueStore.default
         cloud.synchronize()
+        var didChange = false
 
         if let data = cloud.data(forKey: scopedKey(Self.cloudHistoryKey)),
            let remote = try? JSONDecoder().decode(SyncedHistoryPayload.self, from: data) {
             let merged = UserLibrarySyncMerger.mergeHistory(
                 local: watchHistory,
                 localClearedAt: historyClearedAt,
+                localDeletedAt: deletedHistoryIDs,
                 remote: remote
             )
-            if merged.entries != watchHistory || merged.clearedAt != historyClearedAt {
+            if merged.entries != watchHistory || merged.clearedAt != historyClearedAt || merged.deletedEntryDates != deletedHistoryIDs {
                 watchHistory = merged.entries
                 historyClearedAt = merged.clearedAt
+                deletedHistoryIDs = merged.deletedEntryDates
                 if let clearDate = merged.clearedAt {
                     UserDefaults.standard.set(clearDate, forKey: scopedKey(Self.historyClearedAtKey))
                 }
+                Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
                 saveHistory(syncCloud: false)
+                didChange = true
             }
         }
 
@@ -3168,6 +3229,7 @@ final class UserLibraryStore {
                 favourites = resolved.value
                 favouritesUpdatedAt = resolved.updatedAt
                 saveFavourites(syncCloud: false)
+                didChange = true
             }
         }
 
@@ -3182,6 +3244,7 @@ final class UserLibraryStore {
                 watchLater = resolved.value
                 watchLaterUpdatedAt = resolved.updatedAt
                 saveWatchLater(syncCloud: false)
+                didChange = true
             }
         }
 
@@ -3196,6 +3259,7 @@ final class UserLibraryStore {
                 hiddenCategoryKeys = Set(resolved.value)
                 hiddenCategoriesUpdatedAt = resolved.updatedAt
                 saveHiddenCategories(syncCloud: false)
+                didChange = true
             }
         }
 
@@ -3205,6 +3269,7 @@ final class UserLibraryStore {
             if mergedTaste != tasteProfile {
                 tasteProfile = mergedTaste
                 saveTasteProfile(syncCloud: false)
+                didChange = true
             }
         }
 
@@ -3214,6 +3279,7 @@ final class UserLibraryStore {
             customChannelLists = remote
             customListsUpdatedAt = .now
             saveCustomChannelLists(syncCloud: false)
+            didChange = true
         }
 
         if let data = cloud.data(forKey: scopedKey(Self.cloudPinnedCategoriesKey)),
@@ -3222,9 +3288,44 @@ final class UserLibraryStore {
             pinnedCategoryKeys = Set(remote)
             pinnedCategoriesUpdatedAt = .now
             savePinnedCategories(syncCloud: false)
+            didChange = true
         }
+
+        if let data = cloud.data(forKey: scopedKey(Self.cloudRecentLiveKey)),
+           let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<LastChannelRecall>.self, from: data) {
+            let mergedRecall = LastChannelRecall.merge(
+                local: lastChannelRecall,
+                localUpdatedAt: lastChannelRecallUpdatedAt,
+                remote: remote.value,
+                remoteUpdatedAt: remote.updatedAt,
+                clearedAt: historyClearedAt
+            )
+            if mergedRecall.value != lastChannelRecall || mergedRecall.updatedAt != lastChannelRecallUpdatedAt {
+                lastChannelRecall = mergedRecall.value
+                lastChannelRecallUpdatedAt = mergedRecall.updatedAt
+                saveLastChannelRecall(syncCloud: false)
+                didChange = true
+            }
+        }
+
+        if let data = cloud.data(forKey: scopedKey(Self.cloudNewEpisodeAlertsKey)),
+           let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[NewEpisodeAlert]>.self, from: data) {
+            let resolved = UserLibrarySyncMerger.resolveLatest(
+                local: newEpisodeAlerts,
+                localUpdatedAt: newEpisodeAlertsUpdatedAt,
+                remote: remote
+            )
+            if resolved.tookRemote {
+                newEpisodeAlerts = resolved.value
+                newEpisodeAlertsUpdatedAt = resolved.updatedAt
+                saveNewEpisodeAlerts(syncCloud: false)
+                didChange = true
+            }
+        }
+
         migrateWatchLaterIntoFavourites(syncCloud: false)
         pruneStaleLastPlayed()
+        return didChange
     }
 
     // MARK: Multi-Device Canonical Sync Bundle Export & Apply
@@ -3242,16 +3343,20 @@ final class UserLibraryStore {
                     taste: tasteProfile,
                     watchHistory: Array(watchHistory.prefix(50)),
                     historyClearedAt: historyClearedAt,
+                    deletedHistoryIDs: deletedHistoryIDs,
                     favourites: SyncedCollectionEnvelope(updatedAt: favouritesUpdatedAt, value: favourites),
                     watchLater: SyncedCollectionEnvelope(updatedAt: watchLaterUpdatedAt, value: watchLater),
                     hiddenCategoryKeys: SyncedCollectionEnvelope(updatedAt: hiddenCategoriesUpdatedAt, value: Array(hiddenCategoryKeys).sorted()),
                     pinnedCategoryKeys: SyncedCollectionEnvelope(updatedAt: pinnedCategoriesUpdatedAt, value: Array(pinnedCategoryKeys).sorted()),
-                    customChannelLists: SyncedCollectionEnvelope(updatedAt: customListsUpdatedAt, value: customChannelLists)
+                    customChannelLists: SyncedCollectionEnvelope(updatedAt: customListsUpdatedAt, value: customChannelLists),
+                    recentLive: SyncedCollectionEnvelope(updatedAt: lastChannelRecallUpdatedAt, value: lastChannelRecall),
+                    newEpisodeAlerts: SyncedCollectionEnvelope(updatedAt: newEpisodeAlertsUpdatedAt, value: newEpisodeAlerts)
                 )
             } else {
                 let p = profile.storagePrefix
                 let hist = Self.decode([WatchHistoryEntry].self, forKey: p + Self.historyKey, from: defaults) ?? []
                 let histCleared = defaults.object(forKey: p + Self.historyClearedAtKey) as? Date
+                let histDeleted = Self.decode([String: Date].self, forKey: p + Self.deletedHistoryIDsKey, from: defaults) ?? [:]
                 let favs = Self.decode([FavouriteEntry].self, forKey: p + Self.favouritesKey, from: defaults) ?? []
                 let favsAt = (defaults.object(forKey: p + Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
                 let wl = Self.decode([WatchLaterEntry].self, forKey: p + Self.watchLaterKey, from: defaults) ?? []
@@ -3263,15 +3368,22 @@ final class UserLibraryStore {
                 let lists = Self.decode([CustomChannelList].self, forKey: p + Self.customChannelListsKey, from: defaults) ?? []
                 let listsAt = (defaults.object(forKey: p + Self.customChannelListsUpdatedAtKey) as? Date) ?? .distantPast
                 let taste = Self.decode(TasteProfile.self, forKey: p + Self.tasteProfileKey, from: defaults) ?? .default
+                let recall = Self.decode(LastChannelRecall.self, forKey: p + Self.lastChannelRecallKey, from: defaults) ?? LastChannelRecall()
+                let recallAt = (defaults.object(forKey: p + Self.lastChannelRecallUpdatedAtKey) as? Date) ?? .distantPast
+                let alerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
+                let alertsAt = (defaults.object(forKey: p + Self.newEpisodeAlertsUpdatedAtKey) as? Date) ?? .distantPast
                 snapshots[profile.id] = ProfileSyncSnapshot(
                     taste: taste,
                     watchHistory: Array(hist.prefix(50)),
                     historyClearedAt: histCleared,
+                    deletedHistoryIDs: histDeleted,
                     favourites: SyncedCollectionEnvelope(updatedAt: favsAt, value: favs),
                     watchLater: SyncedCollectionEnvelope(updatedAt: wlAt, value: wl),
                     hiddenCategoryKeys: SyncedCollectionEnvelope(updatedAt: hiddenAt, value: hidden.sorted()),
                     pinnedCategoryKeys: SyncedCollectionEnvelope(updatedAt: pinnedAt, value: pinned.sorted()),
-                    customChannelLists: SyncedCollectionEnvelope(updatedAt: listsAt, value: lists)
+                    customChannelLists: SyncedCollectionEnvelope(updatedAt: listsAt, value: lists),
+                    recentLive: SyncedCollectionEnvelope(updatedAt: recallAt, value: recall),
+                    newEpisodeAlerts: SyncedCollectionEnvelope(updatedAt: alertsAt, value: alerts)
                 )
             }
         }
@@ -3331,6 +3443,7 @@ final class UserLibraryStore {
             if let cleared = snap.historyClearedAt {
                 defaults.set(cleared, forKey: p + Self.historyClearedAtKey)
             }
+            Self.encode(snap.deletedHistoryIDs, forKey: p + Self.deletedHistoryIDsKey, into: defaults)
             Self.encode(snap.favourites.value, forKey: p + Self.favouritesKey, into: defaults)
             defaults.set(snap.favourites.updatedAt, forKey: p + Self.favouritesUpdatedAtKey)
             Self.encode(snap.watchLater.value, forKey: p + Self.watchLaterKey, into: defaults)
@@ -3342,10 +3455,15 @@ final class UserLibraryStore {
             Self.encode(snap.customChannelLists.value, forKey: p + Self.customChannelListsKey, into: defaults)
             defaults.set(snap.customChannelLists.updatedAt, forKey: p + Self.customChannelListsUpdatedAtKey)
             Self.encode(snap.taste, forKey: p + Self.tasteProfileKey, into: defaults)
+            Self.encode(snap.recentLive.value, forKey: p + Self.lastChannelRecallKey, into: defaults)
+            defaults.set(snap.recentLive.updatedAt, forKey: p + Self.lastChannelRecallUpdatedAtKey)
+            NewEpisodeRadarStore.saveAlerts(snap.newEpisodeAlerts.value, profilePrefix: p, defaults: defaults)
+            defaults.set(snap.newEpisodeAlerts.updatedAt, forKey: p + Self.newEpisodeAlertsUpdatedAtKey)
 
             if profile.id == activeProfile.id {
                 watchHistory = Array(snap.watchHistory.prefix(50))
                 historyClearedAt = snap.historyClearedAt
+                deletedHistoryIDs = snap.deletedHistoryIDs
                 favourites = snap.favourites.value
                 favouritesUpdatedAt = snap.favourites.updatedAt
                 watchLater = snap.watchLater.value
@@ -3357,6 +3475,10 @@ final class UserLibraryStore {
                 customChannelLists = snap.customChannelLists.value
                 customListsUpdatedAt = snap.customChannelLists.updatedAt
                 tasteProfile = snap.taste
+                lastChannelRecall = snap.recentLive.value
+                lastChannelRecallUpdatedAt = snap.recentLive.updatedAt
+                newEpisodeAlerts = snap.newEpisodeAlerts.value
+                newEpisodeAlertsUpdatedAt = snap.newEpisodeAlerts.updatedAt
             }
         }
 
@@ -3677,16 +3799,44 @@ final class UserLibraryStore {
 
     private func saveHistory(syncCloud: Bool = true) {
         Self.encode(watchHistory, forKey: scopedKey(Self.historyKey), into: UserDefaults.standard)
+        Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
         if syncCloud { syncMutationRevision &+= 1 }
         guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let payload = SyncedHistoryPayload(
             updatedAt: .now,
             clearedAt: historyClearedAt,
-            entries: Array(watchHistory.prefix(50))
+            entries: Array(watchHistory.prefix(50)),
+            deletedEntryDates: deletedHistoryIDs
         )
         if let data = try? JSONEncoder().encode(payload) {
             let cloud = NSUbiquitousKeyValueStore.default
             cloud.set(data, forKey: scopedKey(Self.cloudHistoryKey))
+            cloud.synchronize()
+        }
+    }
+
+    private func saveLastChannelRecall(syncCloud: Bool = true) {
+        Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
+        UserDefaults.standard.set(lastChannelRecallUpdatedAt, forKey: scopedKey(Self.lastChannelRecallUpdatedAtKey))
+        if syncCloud { syncMutationRevision &+= 1 }
+        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        let envelope = SyncedCollectionEnvelope(updatedAt: lastChannelRecallUpdatedAt, value: lastChannelRecall)
+        if let data = try? JSONEncoder().encode(envelope) {
+            let cloud = NSUbiquitousKeyValueStore.default
+            cloud.set(data, forKey: scopedKey(Self.cloudRecentLiveKey))
+            cloud.synchronize()
+        }
+    }
+
+    private func saveNewEpisodeAlerts(syncCloud: Bool = true) {
+        NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
+        UserDefaults.standard.set(newEpisodeAlertsUpdatedAt, forKey: scopedKey(Self.newEpisodeAlertsUpdatedAtKey))
+        if syncCloud { syncMutationRevision &+= 1 }
+        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        let envelope = SyncedCollectionEnvelope(updatedAt: newEpisodeAlertsUpdatedAt, value: newEpisodeAlerts)
+        if let data = try? JSONEncoder().encode(envelope) {
+            let cloud = NSUbiquitousKeyValueStore.default
+            cloud.set(data, forKey: scopedKey(Self.cloudNewEpisodeAlertsKey))
             cloud.synchronize()
         }
     }
@@ -4200,12 +4350,14 @@ final class NearbyProviderSync {
         userStore: UserLibraryStore,
         store: IPTVStore,
         appSettings: AppSettings,
+        maxCooldownSeconds: TimeInterval? = nil,
         onSettingsUpdated: @escaping @MainActor (AppSettings) -> Void
     ) async {
         guard credentials.isComplete else { return }
         let interval = appSettings.deviceSyncIntervalMinutes
         guard interval >= 0 else { return } // -1 = manual only
-        if interval > 0, let last = lastSyncedAt, Date.now.timeIntervalSince(last) < Double(interval * 60) {
+        let effectiveCooldown = maxCooldownSeconds.map { min(Double(interval * 60), $0) } ?? Double(interval * 60)
+        if effectiveCooldown > 0, let last = lastSyncedAt, Date.now.timeIntervalSince(last) < effectiveCooldown {
             return
         }
         await syncNow(

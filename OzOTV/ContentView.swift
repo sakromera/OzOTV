@@ -301,31 +301,30 @@ struct ContentView: View {
         }
     }
 
+    private func handleSyncedSettings(_ updated: AppSettings) {
+        appSettings = updated
+        let effective = userStore.effectiveSettingsForProfile(updated)
+        userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
+    }
+
     private func triggerDeviceSyncNow() async {
         await lanSync.syncNow(
             credentials: credentials,
             userStore: userStore,
             store: store,
             appSettings: appSettings,
-            onSettingsUpdated: { updated in
-                appSettings = updated
-                let effective = userStore.effectiveSettingsForProfile(updated)
-                userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
-            }
+            onSettingsUpdated: handleSyncedSettings
         )
     }
 
-    private func triggerDeviceSyncIfDue() async {
+    private func triggerDeviceSyncIfDue(maxCooldownSeconds: TimeInterval? = nil) async {
         await lanSync.syncIfDue(
             credentials: credentials,
             userStore: userStore,
             store: store,
             appSettings: appSettings,
-            onSettingsUpdated: { updated in
-                appSettings = updated
-                let effective = userStore.effectiveSettingsForProfile(updated)
-                userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
-            }
+            maxCooldownSeconds: maxCooldownSeconds,
+            onSettingsUpdated: handleSyncedSettings
         )
     }
 
@@ -1297,7 +1296,7 @@ struct ContentView: View {
                 userStore: userStore,
                 store: store,
                 appSettingsProvider: { appSettings },
-                onSettingsUpdated: { updated in appSettings = updated }
+                onSettingsUpdated: handleSyncedSettings
             )
         }
         .onChange(of: appSettings) { _, _ in
@@ -1306,12 +1305,15 @@ struct ContentView: View {
                 userStore: userStore,
                 store: store,
                 appSettingsProvider: { appSettings },
-                onSettingsUpdated: { updated in appSettings = updated }
+                onSettingsUpdated: handleSyncedSettings
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) { _ in
             guard syncWithICloud else { return }
-            userStore.syncFromICloud()
+            if userStore.syncFromICloud() {
+                let effective = userStore.effectiveSettingsForProfile(appSettings)
+                userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
+            }
             Task { await triggerDeviceSyncNow() }
             let synced = ProviderCredentialsStore.load()
             if synced != credentials, synced.isComplete {
@@ -1337,7 +1339,10 @@ struct ContentView: View {
             downloadManager.refreshManifest()
             var triggeredConnect = false
             if syncWithICloud {
-                userStore.syncFromICloud()
+                if userStore.syncFromICloud() {
+                    let effective = userStore.effectiveSettingsForProfile(appSettings)
+                    userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
+                }
                 let synced = ProviderCredentialsStore.load()
                 if synced != credentials {
                     credentials = synced
@@ -1372,7 +1377,7 @@ struct ContentView: View {
             refreshLANShareState()
             Task {
                 try? await Task.sleep(for: .seconds(1.5))
-                await triggerDeviceSyncIfDue()
+                await triggerDeviceSyncIfDue(maxCooldownSeconds: 15)
             }
         }
         .task {

@@ -874,7 +874,7 @@ private struct IOSRootView: View {
             }
             Task {
                 try? await Task.sleep(for: .seconds(1.5))
-                await triggerDeviceSyncIfDue()
+                await triggerDeviceSyncIfDue(maxCooldownSeconds: 15)
             }
         }
         .task {
@@ -2784,12 +2784,13 @@ private struct IOSRootView: View {
         )
     }
 
-    private func triggerDeviceSyncIfDue() async {
+    private func triggerDeviceSyncIfDue(maxCooldownSeconds: TimeInterval? = nil) async {
         await lanSync.syncIfDue(
             credentials: credentials,
             userStore: userStore,
             store: store,
             appSettings: appSettings,
+            maxCooldownSeconds: maxCooldownSeconds,
             onSettingsUpdated: { updated in
                 appSettings = updated
             }

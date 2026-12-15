@@ -2154,46 +2154,6 @@ nonisolated enum TopShelfCurator {
             }
         }
 
-        if var last = lastPlayed {
-            let inferredLive = (last.isLive == true) || last.id.hasPrefix("\(LibrarySection.live.id)-")
-            // Only honor device-local lastPlayed for Live TV; VOD Up Next comes exclusively from synced continueWatching
-            // so stale device-local VOD entries never hijack slot #1 ahead of synced Watch History.
-            if inferredLive {
-                seenIDs.insert(last.id)
-                seenLiveIDs.insert(last.id)
-                _ = reserveTitle(last.title)
-                last.isLive = true
-                last.group = "live"
-                if let (sec, item) = lookupItem(entryID: last.id) {
-                    if let catID = item.categoryID {
-                        preferredCategoryKeys.insert("\(sec.id)-\(catID)")
-                    }
-                    if last.artworkURL == nil { last.artworkURL = item.artwork }
-                    if last.backdropURL == nil { last.backdropURL = item.backdrop }
-                    if last.categoryName == nil { last.categoryName = categoryName(for: item, in: sec) }
-                    if last.ratingText == nil { last.ratingText = TopShelfEntry.formatRating(item.rating) }
-                    last.isLive = true
-                    last.group = "live"
-                    if last.qualityTags == nil {
-                        let tags = TopShelfEntry.inferQualityTags(from: item.name)
-                        if !tags.isEmpty { last.qualityTags = tags }
-                    }
-                    if last.releaseYear == nil { last.releaseYear = TopShelfEntry.inferReleaseYear(from: item.name) }
-                    last.contextTitle = liveNowLabel
-                    targets.append(TopShelfEnrichmentTarget(entryID: last.id, section: sec, item: item))
-                } else {
-                    // Ensure cold-start Live lastPlayed (before catalog finishes loading) is still queued for artwork rescue
-                    let rawID = String(last.id.dropFirst("\(LibrarySection.live.id)-".count))
-                    targets.append(TopShelfEnrichmentTarget(
-                        entryID: last.id,
-                        section: .live,
-                        item: StreamItem(id: rawID, name: last.title, streamID: rawID, artwork: last.artworkURL, backdrop: last.backdropURL)
-                    ))
-                }
-                entries.append(last)
-            }
-        }
-
         let personalOnly = topShelfContent == "personal"
         let continueLimit = min(8, maxItems)
         var addedContinue = 0
@@ -2291,7 +2251,8 @@ nonisolated enum TopShelfCurator {
             addedContinue += 1
         }
 
-        // 1c. Live Now — Recently Played Live channels first, then Favourite Live TV channels (deduped)
+        // 1c. Live Now — Synced Recently Played Live channels first, then Favourite Live TV channels (deduped).
+        // Fall back to device-local Live lastPlayed only on cold start before the live catalog has resolved.
         let liveFavs = favourites.filter { $0.section == .live }
         var liveCandidates: [(id: String, item: StreamItem, context: String)] = []
         for ch in recentLiveChannels {
@@ -2300,8 +2261,27 @@ nonisolated enum TopShelfCurator {
         for fav in liveFavs {
             liveCandidates.append((fav.id, fav.item, "\(liveNowLabel) · \(yourListLabel)"))
         }
-        var addedLive = seenLiveIDs.count
+        var addedLive = 0
         let liveLimit = personalOnly ? 8 : 6
+        if liveCandidates.isEmpty, var last = lastPlayed {
+            let inferredLive = (last.isLive == true) || last.id.hasPrefix("\(LibrarySection.live.id)-")
+            if inferredLive, entries.count < maxItems {
+                seenIDs.insert(last.id)
+                seenLiveIDs.insert(last.id)
+                _ = reserveTitle(last.title)
+                last.isLive = true
+                last.group = "live"
+                last.contextTitle = liveNowLabel
+                let rawID = String(last.id.dropFirst("\(LibrarySection.live.id)-".count))
+                targets.append(TopShelfEnrichmentTarget(
+                    entryID: last.id,
+                    section: .live,
+                    item: StreamItem(id: rawID, name: last.title, streamID: rawID, artwork: last.artworkURL, backdrop: last.backdropURL)
+                ))
+                entries.append(last)
+                addedLive += 1
+            }
+        }
         for cand in liveCandidates where entries.count < maxItems && addedLive < liveLimit {
             guard !isHidden(cand.item, in: .live) else { continue }
             guard seenLiveIDs.insert(cand.id).inserted else { continue }
@@ -4515,17 +4495,43 @@ nonisolated struct SyncedHistoryPayload: Codable, Sendable {
     var updatedAt: Date
     var clearedAt: Date?
     var entries: [WatchHistoryEntry]
+    var deletedEntryDates: [String: Date] = [:]
+
+    enum CodingKeys: String, CodingKey {
+        case updatedAt, clearedAt, entries, deletedEntryDates
+    }
+
+    init(
+        updatedAt: Date,
+        clearedAt: Date?,
+        entries: [WatchHistoryEntry],
+        deletedEntryDates: [String: Date] = [:]
+    ) {
+        self.updatedAt = updatedAt
+        self.clearedAt = clearedAt
+        self.entries = entries
+        self.deletedEntryDates = deletedEntryDates
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? .distantPast
+        clearedAt = try? c.decodeIfPresent(Date.self, forKey: .clearedAt)
+        entries = (try? c.decode([WatchHistoryEntry].self, forKey: .entries)) ?? []
+        deletedEntryDates = (try? c.decodeIfPresent([String: Date].self, forKey: .deletedEntryDates)) ?? [:]
+    }
 }
 
 nonisolated enum UserLibrarySyncMerger {
     /// Merges local and remote watch history by entry ID (newest watchedAt wins),
-    /// honoring clearedAt so "Clear History" propagates across devices without resurrecting old items.
+    /// honoring both `clearedAt` (Clear All) and per-entry deletion tombstones (`deletedEntryDates`).
     static func mergeHistory(
         local: [WatchHistoryEntry],
         localClearedAt: Date?,
+        localDeletedAt: [String: Date] = [:],
         remote: SyncedHistoryPayload,
         limit: Int = 50
-    ) -> (entries: [WatchHistoryEntry], clearedAt: Date?) {
+    ) -> (entries: [WatchHistoryEntry], clearedAt: Date?, deletedEntryDates: [String: Date]) {
         let effectiveClear: Date? = switch (localClearedAt, remote.clearedAt) {
         case let (a?, b?): max(a, b)
         case let (a?, nil): a
@@ -4533,9 +4539,28 @@ nonisolated enum UserLibrarySyncMerger {
         case (nil, nil): nil
         }
 
+        var mergedDeleted = localDeletedAt
+        for (id, date) in remote.deletedEntryDates {
+            if let existing = mergedDeleted[id] {
+                if date > existing { mergedDeleted[id] = date }
+            } else {
+                mergedDeleted[id] = date
+            }
+        }
+        if let clearDate = effectiveClear {
+            mergedDeleted = mergedDeleted.filter { $0.value > clearDate }
+        }
+        if mergedDeleted.count > 200 {
+            let trimmed = mergedDeleted.sorted { $0.value > $1.value }.prefix(200)
+            mergedDeleted = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
+
         var byID: [String: WatchHistoryEntry] = [:]
         for entry in local + remote.entries {
             if let clearDate = effectiveClear, entry.watchedAt <= clearDate {
+                continue
+            }
+            if let deletedDate = mergedDeleted[entry.id], entry.watchedAt <= deletedDate {
                 continue
             }
             if let existing = byID[entry.id] {
@@ -4565,7 +4590,7 @@ nonisolated enum UserLibrarySyncMerger {
                 return lhs.watchedAt > rhs.watchedAt
             }
             .prefix(limit)
-        return (Array(sorted), effectiveClear)
+        return (Array(sorted), effectiveClear, mergedDeleted)
     }
 
     static func resolveLatest<Value: Codable & Sendable>(

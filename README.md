@@ -42,6 +42,7 @@ OzOTV Project/
 ├── OzOTV/                  # Apple TV app + shared core (Library, Localization, SharedStores)
 ├── OzOTVTopShelf/          # tvOS Top Shelf extension
 ├── OzOTViOS/               # Universal iPhone & iPad app
+├── OzOTVAndroid/           # Universal Android app: Phone, Tablet, Android TV & Car Infotainment (Compose + Media3)
 ├── Tests/                  # Standalone Swift unit suites and coverage runner
 └── OzOTV Project.xcodeproj # Xcode project (SwiftPM dependency: VLCKit 4.0.0-a22)
 ```
@@ -78,3 +79,15 @@ bash Tests/run.sh --coverage
 ```
 
 Coverage is reported for the shared Swift sources compiled by the suite. SwiftUI focus and gestures, real playback, notification delivery, and device-to-device networking still need simulator or device testing.
+
+## OzOTV for Android (Phone, Tablet, Android TV & Car Infotainment)
+
+`OzOTVAndroid/` is a native Kotlin + Jetpack Compose + Media3 (ExoPlayer) universal Android app (`minSdk 26`, `targetSdk 34`) supporting Android phones, tablets, Android TV / Google TV (`LEANBACK_LAUNCHER` + D-pad focus & remote controls), and car head units like BYD DiLink (auto-detecting Car Mode for Parked Safety Gate, Charging Stop Timer, and Audio-Only Drive Mode, configurable in Settings). It includes Xtream Codes & M3U playlist support, built-in legal Demo Streams, Phone QR Wi-Fi pairing, Family & Kids profiles with PIN protection, and Low Data Mode.
+
+```bash
+cd OzOTVAndroid
+./gradlew testDebugUnitTest assembleRelease
+```
+
+The signed APK is generated at `OzOTVAndroid/app/build/outputs/apk/release/OzOTV-Android-v1.0.0-release.apk`.
+

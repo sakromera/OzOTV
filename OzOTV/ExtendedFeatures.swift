@@ -1843,19 +1843,25 @@ nonisolated struct LastChannelRecall: Codable, Equatable, Sendable {
     var currentChannelID: String?
     var previousChannelID: String?
     var recentChannelIDs: [String] = []
+    var channelTunedAt: [String: Date] = [:]
+    var removedChannelDates: [String: Date] = [:]
 
     init(
         currentChannelID: String? = nil,
         previousChannelID: String? = nil,
-        recentChannelIDs: [String] = []
+        recentChannelIDs: [String] = [],
+        channelTunedAt: [String: Date] = [:],
+        removedChannelDates: [String: Date] = [:]
     ) {
         self.currentChannelID = currentChannelID
         self.previousChannelID = previousChannelID
         self.recentChannelIDs = recentChannelIDs
+        self.channelTunedAt = channelTunedAt
+        self.removedChannelDates = removedChannelDates
     }
 
     enum CodingKeys: String, CodingKey {
-        case currentChannelID, previousChannelID, recentChannelIDs
+        case currentChannelID, previousChannelID, recentChannelIDs, channelTunedAt, removedChannelDates
     }
 
     init(from decoder: Decoder) throws {
@@ -1871,9 +1877,11 @@ nonisolated struct LastChannelRecall: Codable, Equatable, Sendable {
             }
             recentChannelIDs = migrated
         }
+        channelTunedAt = (try? c.decodeIfPresent([String: Date].self, forKey: .channelTunedAt)) ?? [:]
+        removedChannelDates = (try? c.decodeIfPresent([String: Date].self, forKey: .removedChannelDates)) ?? [:]
     }
 
-    mutating func recordTune(to channelID: String) {
+    mutating func recordTune(to channelID: String, at now: Date = .now) {
         let clean = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         if currentChannelID != clean {
@@ -1885,16 +1893,93 @@ nonisolated struct LastChannelRecall: Codable, Equatable, Sendable {
         if recentChannelIDs.count > Self.maxRecent {
             recentChannelIDs.removeLast(recentChannelIDs.count - Self.maxRecent)
         }
+        channelTunedAt[clean] = now
+        removedChannelDates.removeValue(forKey: clean)
+        let activeSet = Set(recentChannelIDs)
+        channelTunedAt = channelTunedAt.filter { activeSet.contains($0.key) }
     }
 
-    mutating func removeRecent(_ channelID: String) {
+    mutating func removeRecent(_ channelID: String, at now: Date = .now) {
         recentChannelIDs.removeAll { $0 == channelID }
+        channelTunedAt.removeValue(forKey: channelID)
+        removedChannelDates[channelID] = now
+        if removedChannelDates.count > 60 {
+            let trimmed = removedChannelDates.sorted { $0.value > $1.value }.prefix(60)
+            removedChannelDates = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
         if currentChannelID == channelID {
             currentChannelID = recentChannelIDs.first
         }
         if previousChannelID == channelID {
             previousChannelID = recentChannelIDs.dropFirst().first
         }
+    }
+
+    /// Deterministic cross-device merge of recently played Live TV channels:
+    /// unions channels from both devices ordered by recency while respecting `historyClearedAt` and per-channel removals.
+    static func merge(
+        local: LastChannelRecall,
+        localUpdatedAt: Date,
+        remote: LastChannelRecall,
+        remoteUpdatedAt: Date,
+        clearedAt: Date? = nil
+    ) -> (value: LastChannelRecall, updatedAt: Date) {
+        let latestUpdated = max(localUpdatedAt, remoteUpdatedAt)
+        var mergedRemoved = local.removedChannelDates
+        for (id, date) in remote.removedChannelDates {
+            if let existing = mergedRemoved[id] {
+                if date > existing { mergedRemoved[id] = date }
+            } else {
+                mergedRemoved[id] = date
+            }
+        }
+        if let clearedAt {
+            mergedRemoved = mergedRemoved.filter { $0.value > clearedAt }
+        }
+        if mergedRemoved.count > 60 {
+            let trimmed = mergedRemoved.sorted { $0.value > $1.value }.prefix(60)
+            mergedRemoved = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
+
+        var tunedDates: [String: Date] = [:]
+        func ingest(_ recall: LastChannelRecall, fallbackBase: Date) {
+            if let clearedAt, fallbackBase <= clearedAt, recall.channelTunedAt.isEmpty {
+                return
+            }
+            for (idx, cid) in recall.recentChannelIDs.enumerated() where !cid.isEmpty {
+                // Synthetic sub-second offset preserves original order for legacy entries without per-channel timestamps
+                let date = recall.channelTunedAt[cid] ?? fallbackBase.addingTimeInterval(-Double(idx) * 0.001)
+                if let clearedAt, date <= clearedAt { continue }
+                if let removed = mergedRemoved[cid], date <= removed { continue }
+                if let existing = tunedDates[cid] {
+                    if date > existing { tunedDates[cid] = date }
+                } else {
+                    tunedDates[cid] = date
+                }
+            }
+        }
+
+        ingest(local, fallbackBase: localUpdatedAt)
+        ingest(remote, fallbackBase: remoteUpdatedAt)
+
+        let orderedIDs = tunedDates
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .prefix(Self.maxRecent)
+            .map(\.key)
+        let activeSet = Set(orderedIDs)
+        let prunedTuned = tunedDates.filter { activeSet.contains($0.key) }
+
+        let result = LastChannelRecall(
+            currentChannelID: orderedIDs.first,
+            previousChannelID: orderedIDs.dropFirst().first,
+            recentChannelIDs: orderedIDs,
+            channelTunedAt: prunedTuned,
+            removedChannelDates: mergedRemoved
+        )
+        return (result, latestUpdated)
     }
 }
 
@@ -2040,6 +2125,8 @@ nonisolated struct SyncedSharedSettings: Codable, Equatable, Sendable {
     var showProfilePickerOnLaunch: Bool = true
     var deviceSyncIntervalMinutes: Int = 15
     var showSmartRecommendations: Bool = false
+    var topShelfStyle: String = "poster"
+    var topShelfContent: String = "featured"
 
     init(
         updatedAt: Date = .distantPast,
@@ -2061,7 +2148,9 @@ nonisolated struct SyncedSharedSettings: Codable, Equatable, Sendable {
         libraryRefreshHours: Int = 24,
         showProfilePickerOnLaunch: Bool = true,
         deviceSyncIntervalMinutes: Int = 15,
-        showSmartRecommendations: Bool = false
+        showSmartRecommendations: Bool = false,
+        topShelfStyle: String = "poster",
+        topShelfContent: String = "featured"
     ) {
         self.updatedAt = updatedAt
         self.appLanguage = appLanguage
@@ -2083,6 +2172,8 @@ nonisolated struct SyncedSharedSettings: Codable, Equatable, Sendable {
         self.showProfilePickerOnLaunch = showProfilePickerOnLaunch
         self.deviceSyncIntervalMinutes = deviceSyncIntervalMinutes
         self.showSmartRecommendations = showSmartRecommendations
+        self.topShelfStyle = topShelfStyle
+        self.topShelfContent = topShelfContent
     }
 
     init(from decoder: Decoder) throws {
@@ -2107,6 +2198,8 @@ nonisolated struct SyncedSharedSettings: Codable, Equatable, Sendable {
         showProfilePickerOnLaunch = (try? c.decode(Bool.self, forKey: .showProfilePickerOnLaunch)) ?? true
         deviceSyncIntervalMinutes = (try? c.decode(Int.self, forKey: .deviceSyncIntervalMinutes)) ?? 15
         showSmartRecommendations = (try? c.decode(Bool.self, forKey: .showSmartRecommendations)) ?? false
+        topShelfStyle = (try? c.decode(String.self, forKey: .topShelfStyle)) ?? "poster"
+        topShelfContent = (try? c.decode(String.self, forKey: .topShelfContent)) ?? "featured"
     }
 
     static func from(_ s: AppSettings, updatedAt: Date) -> SyncedSharedSettings {
@@ -2130,7 +2223,9 @@ nonisolated struct SyncedSharedSettings: Codable, Equatable, Sendable {
             libraryRefreshHours: s.libraryRefreshHours,
             showProfilePickerOnLaunch: s.showProfilePickerOnLaunch,
             deviceSyncIntervalMinutes: s.deviceSyncIntervalMinutes,
-            showSmartRecommendations: s.showSmartRecommendations
+            showSmartRecommendations: s.showSmartRecommendations,
+            topShelfStyle: s.topShelfStyle,
+            topShelfContent: s.topShelfContent
         )
     }
 
@@ -2156,6 +2251,8 @@ nonisolated struct SyncedSharedSettings: Codable, Equatable, Sendable {
         copy.showProfilePickerOnLaunch = showProfilePickerOnLaunch
         copy.deviceSyncIntervalMinutes = deviceSyncIntervalMinutes
         copy.showSmartRecommendations = showSmartRecommendations
+        copy.topShelfStyle = topShelfStyle
+        copy.topShelfContent = topShelfContent
         return copy
     }
 }
@@ -2171,11 +2268,60 @@ nonisolated struct ProfileSyncSnapshot: Codable, Equatable, Sendable {
     var taste: TasteProfile = .default
     var watchHistory: [WatchHistoryEntry] = []
     var historyClearedAt: Date? = nil
+    var deletedHistoryIDs: [String: Date] = [:]
     var favourites: SyncedCollectionEnvelope<[FavouriteEntry]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
     var watchLater: SyncedCollectionEnvelope<[WatchLaterEntry]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
     var hiddenCategoryKeys: SyncedCollectionEnvelope<[String]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
     var pinnedCategoryKeys: SyncedCollectionEnvelope<[String]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
     var customChannelLists: SyncedCollectionEnvelope<[CustomChannelList]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+    var recentLive: SyncedCollectionEnvelope<LastChannelRecall> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: LastChannelRecall())
+    var newEpisodeAlerts: SyncedCollectionEnvelope<[NewEpisodeAlert]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+
+    init(
+        taste: TasteProfile = .default,
+        watchHistory: [WatchHistoryEntry] = [],
+        historyClearedAt: Date? = nil,
+        deletedHistoryIDs: [String: Date] = [:],
+        favourites: SyncedCollectionEnvelope<[FavouriteEntry]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: []),
+        watchLater: SyncedCollectionEnvelope<[WatchLaterEntry]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: []),
+        hiddenCategoryKeys: SyncedCollectionEnvelope<[String]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: []),
+        pinnedCategoryKeys: SyncedCollectionEnvelope<[String]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: []),
+        customChannelLists: SyncedCollectionEnvelope<[CustomChannelList]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: []),
+        recentLive: SyncedCollectionEnvelope<LastChannelRecall> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: LastChannelRecall()),
+        newEpisodeAlerts: SyncedCollectionEnvelope<[NewEpisodeAlert]> = SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+    ) {
+        self.taste = taste
+        self.watchHistory = watchHistory
+        self.historyClearedAt = historyClearedAt
+        self.deletedHistoryIDs = deletedHistoryIDs
+        self.favourites = favourites
+        self.watchLater = watchLater
+        self.hiddenCategoryKeys = hiddenCategoryKeys
+        self.pinnedCategoryKeys = pinnedCategoryKeys
+        self.customChannelLists = customChannelLists
+        self.recentLive = recentLive
+        self.newEpisodeAlerts = newEpisodeAlerts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case taste, watchHistory, historyClearedAt, deletedHistoryIDs, favourites, watchLater
+        case hiddenCategoryKeys, pinnedCategoryKeys, customChannelLists, recentLive, newEpisodeAlerts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taste = (try? c.decode(TasteProfile.self, forKey: .taste)) ?? .default
+        watchHistory = (try? c.decode([WatchHistoryEntry].self, forKey: .watchHistory)) ?? []
+        historyClearedAt = try? c.decodeIfPresent(Date.self, forKey: .historyClearedAt)
+        deletedHistoryIDs = (try? c.decodeIfPresent([String: Date].self, forKey: .deletedHistoryIDs)) ?? [:]
+        favourites = (try? c.decode(SyncedCollectionEnvelope<[FavouriteEntry]>.self, forKey: .favourites)) ?? SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+        watchLater = (try? c.decode(SyncedCollectionEnvelope<[WatchLaterEntry]>.self, forKey: .watchLater)) ?? SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+        hiddenCategoryKeys = (try? c.decode(SyncedCollectionEnvelope<[String]>.self, forKey: .hiddenCategoryKeys)) ?? SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+        pinnedCategoryKeys = (try? c.decode(SyncedCollectionEnvelope<[String]>.self, forKey: .pinnedCategoryKeys)) ?? SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+        customChannelLists = (try? c.decode(SyncedCollectionEnvelope<[CustomChannelList]>.self, forKey: .customChannelLists)) ?? SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+        recentLive = (try? c.decodeIfPresent(SyncedCollectionEnvelope<LastChannelRecall>.self, forKey: .recentLive)) ?? SyncedCollectionEnvelope(updatedAt: .distantPast, value: LastChannelRecall())
+        newEpisodeAlerts = (try? c.decodeIfPresent(SyncedCollectionEnvelope<[NewEpisodeAlert]>.self, forKey: .newEpisodeAlerts)) ?? SyncedCollectionEnvelope(updatedAt: .distantPast, value: [])
+    }
 }
 
 nonisolated struct OzSyncBundle: Codable, Equatable, Sendable {
@@ -2380,10 +2526,12 @@ nonisolated enum OzSyncMerger {
         let mergedHistory = UserLibrarySyncMerger.mergeHistory(
             local: local.watchHistory,
             localClearedAt: local.historyClearedAt,
+            localDeletedAt: local.deletedHistoryIDs,
             remote: SyncedHistoryPayload(
                 updatedAt: remote.watchHistory.first?.watchedAt ?? remote.historyClearedAt ?? .distantPast,
                 clearedAt: remote.historyClearedAt,
-                entries: remote.watchHistory
+                entries: remote.watchHistory,
+                deletedEntryDates: remote.deletedHistoryIDs
             )
         )
         let favs = UserLibrarySyncMerger.resolveLatest(
@@ -2411,15 +2559,30 @@ nonisolated enum OzSyncMerger {
             localUpdatedAt: local.customChannelLists.updatedAt,
             remote: remote.customChannelLists
         )
+        let liveRecall = LastChannelRecall.merge(
+            local: local.recentLive.value,
+            localUpdatedAt: local.recentLive.updatedAt,
+            remote: remote.recentLive.value,
+            remoteUpdatedAt: remote.recentLive.updatedAt,
+            clearedAt: mergedHistory.clearedAt
+        )
+        let alerts = UserLibrarySyncMerger.resolveLatest(
+            local: local.newEpisodeAlerts.value,
+            localUpdatedAt: local.newEpisodeAlerts.updatedAt,
+            remote: remote.newEpisodeAlerts
+        )
         return ProfileSyncSnapshot(
             taste: mergeTasteProfile(local: local.taste, remote: remote.taste),
             watchHistory: mergedHistory.entries,
             historyClearedAt: mergedHistory.clearedAt,
+            deletedHistoryIDs: mergedHistory.deletedEntryDates,
             favourites: SyncedCollectionEnvelope(updatedAt: favs.updatedAt, value: favs.value),
             watchLater: SyncedCollectionEnvelope(updatedAt: wl.updatedAt, value: wl.value),
             hiddenCategoryKeys: SyncedCollectionEnvelope(updatedAt: hidden.updatedAt, value: hidden.value),
             pinnedCategoryKeys: SyncedCollectionEnvelope(updatedAt: pinned.updatedAt, value: pinned.value),
-            customChannelLists: SyncedCollectionEnvelope(updatedAt: lists.updatedAt, value: lists.value)
+            customChannelLists: SyncedCollectionEnvelope(updatedAt: lists.updatedAt, value: lists.value),
+            recentLive: SyncedCollectionEnvelope(updatedAt: liveRecall.updatedAt, value: liveRecall.value),
+            newEpisodeAlerts: SyncedCollectionEnvelope(updatedAt: alerts.updatedAt, value: alerts.value)
         )
     }
 
