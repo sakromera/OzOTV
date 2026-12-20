@@ -1,6 +1,12 @@
 package com.ozotv.byd
 
+import android.app.PictureInPictureParams
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
+import android.util.Log
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -8,20 +14,36 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import com.ozotv.byd.model.VehiclePlaybackMode
 import com.ozotv.byd.state.OzOTVViewModel
 import com.ozotv.byd.ui.OzOTVRootApp
 import com.ozotv.byd.ui.theme.OzOTVTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val viewModel: OzOTVViewModel by viewModels()
+    private var inPictureInPicture by mutableStateOf(false)
+    private var playbackRunning = false
+    private val pipSupported by lazy { packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        lifecycleScope.launch {
+            viewModel.uiState
+                .map { it.vehiclePlaybackMode to (it.activePlayback != null) }
+                .distinctUntilChanged()
+                .collect { updatePictureInPicture() }
+        }
 
         setContent {
             val state by viewModel.uiState.collectAsState()
@@ -30,8 +52,61 @@ class MainActivity : ComponentActivity() {
                 configureSystemBars(immersive)
             }
             OzOTVTheme(accentTheme = state.settings.theme) {
-                OzOTVRootApp(viewModel = viewModel, state = state)
+                OzOTVRootApp(
+                    viewModel = viewModel,
+                    state = state,
+                    inPictureInPicture = inPictureInPicture,
+                    onPlaybackRunning = { running ->
+                        playbackRunning = running
+                        updatePictureInPicture()
+                    }
+                )
             }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if ((Build.VERSION.SDK_INT < Build.VERSION_CODES.S || viewModel.uiState.value.isCarHardware) &&
+            canEnterPictureInPicture()
+        ) {
+            try {
+                enterPictureInPictureMode(pictureInPictureParams())
+            } catch (error: IllegalStateException) {
+                Log.w("OzOTVPiP", "Android did not allow Picture in Picture: ${error.javaClass.simpleName}")
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPictureInPicture = isInPictureInPictureMode
+        updatePictureInPicture()
+    }
+
+    private fun canEnterPictureInPicture(): Boolean {
+        val state = viewModel.uiState.value
+        return pipSupported && playbackRunning && state.activePlayback != null &&
+            viewModel.canShowVideoNow()
+    }
+
+    private fun pictureInPictureParams(): PictureInPictureParams {
+        val params = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Park must be checked when Home is pressed, not inferred from an earlier auto-enter flag.
+            params.setAutoEnterEnabled(!viewModel.uiState.value.isCarHardware && canEnterPictureInPicture())
+        }
+        return params.build()
+    }
+
+    private fun updatePictureInPicture() {
+        if (!pipSupported || isFinishing || isDestroyed) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setPictureInPictureParams(pictureInPictureParams())
+        val state = viewModel.uiState.value
+        if (isInPictureInPictureMode &&
+            (state.activePlayback == null || !viewModel.canShowVideoNow())
+        ) {
+            moveTaskToBack(true)
         }
     }
 

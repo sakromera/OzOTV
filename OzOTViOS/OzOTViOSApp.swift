@@ -21,12 +21,17 @@ private final class OzNotificationDelegate: NSObject, UNUserNotificationCenterDe
         let info = response.notification.request.content.userInfo
         let channelName = (info["channelName"] as? String) ?? ""
         let channelID = (info["channelID"] as? String) ?? ""
+        let providerScopeKey = (info["providerScopeKey"] as? String) ?? ""
         guard !channelName.isEmpty || !channelID.isEmpty else { return }
         await MainActor.run {
             NotificationCenter.default.post(
                 name: OzOTVLaunchNotification.playChannelName,
                 object: nil,
-                userInfo: ["channelName": channelName, "channelID": channelID]
+                userInfo: [
+                    "channelName": channelName,
+                    "channelID": channelID,
+                    "providerScopeKey": providerScopeKey
+                ]
             )
         }
     }
@@ -34,6 +39,8 @@ private final class OzNotificationDelegate: NSObject, UNUserNotificationCenterDe
 
 @main
 struct OzOTViOSApp: App {
+    @UIApplicationDelegateAdaptor(IOSWatchOrientationDelegate.self) private var orientationDelegate
+
     init() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback)
@@ -164,6 +171,7 @@ private struct IOSRootView: View {
     @State private var selectedInSightQuery: IOSInSightQuery?
     @State private var quickDetailSelection: IOSQuickDetailSelection?
     @State private var activePlayback: IOSPlaybackSession?
+    @State private var providerSwitchTask: Task<SavedProviderIssue?, Never>?
     @State private var pinMode: IOSPINPromptSheet.Mode?
     @State private var pendingUnlockedAction: (() -> Void)?
 
@@ -362,9 +370,25 @@ private struct IOSRootView: View {
                     userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings))
                 },
                 onSignOutProvider: {
+                    providerSwitchTask?.cancel()
+                    activePlayback = nil
+                    quickDetailSelection = nil
+                    selectedSmartHub = nil
+                    selectedInSightQuery = nil
                     ProviderCredentialsStore.clear()
-                    store.clearLibrary()
+                    store.clearLibrary(clearDiskCache: false)
                     credentials = .empty
+                    userStore.switchProvider(
+                        toScopeKey: "",
+                        providerName: "",
+                        newCatalog: [:],
+                        downloadManager: downloadManager,
+                        iptvStore: store,
+                        credentials: .empty,
+                        settings: appSettings,
+                        showNotice: false,
+                        playbackURLProvider: resolvePlaybackURL
+                    )
                     refreshLANShareState()
                 },
                 onConfigurePIN: { pinMode = .configure },
@@ -439,13 +463,29 @@ private struct IOSRootView: View {
                 isDemoMode: store.isDemoMode,
                 onTryDemo: {
                     if store.isDemoMode {
-                        store.clearLibrary()
+                        providerSwitchTask?.cancel()
+                        activePlayback = nil
+                        quickDetailSelection = nil
+                        selectedSmartHub = nil
+                        store.clearLibrary(clearDiskCache: false)
+                        userStore.switchProvider(
+                            toScopeKey: ProviderScopeKey.make(from: credentials),
+                            providerName: SavedProviderProfile.defaultName(for: credentials),
+                            newCatalog: [:],
+                            downloadManager: downloadManager,
+                            iptvStore: store,
+                            credentials: credentials,
+                            settings: appSettings,
+                            showNotice: false,
+                            playbackURLProvider: resolvePlaybackURL
+                        )
                     } else {
-                        store.loadDemoCatalog()
+                        activateDemoMode()
                     }
-                }
-            ) { updated, shouldSync in
-                saveProviderCredentials(updated, syncWithICloud: shouldSync)
+                },
+                onRemoveProvider: handleRemovedSavedProvider
+            ) { request, shouldSync in
+                await saveProviderCredentials(request.credentials, syncWithICloud: shouldSync, management: request)?.value
             }
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
@@ -782,18 +822,11 @@ private struct IOSRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) { _ in
             guard syncWithICloud else { return }
-            userStore.syncFromICloud()
+            userStore.syncFromICloud(store: store, credentials: credentials)
             Task { await triggerDeviceSyncNow() }
             let synced = ProviderCredentialsStore.load()
             if synced != credentials, synced.isComplete {
-                credentials = synced
-                SavedProvidersStore.upsert(credentials: synced, syncToICloud: false)
-                Task {
-                    await store.connect(
-                        credentials: synced,
-                        refreshIntervalHours: appSettings.libraryRefreshHours
-                    )
-                }
+                saveProviderCredentials(synced, syncWithICloud: syncWithICloud, showSwitchNotice: true)
             }
         }
         .onChange(of: userStore.syncMutationRevision) { _, _ in
@@ -815,6 +848,11 @@ private struct IOSRootView: View {
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: OzOTVLaunchNotification.playChannelName)) { note in
+            let notifScope = (note.userInfo?["providerScopeKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !notifScope.isEmpty && notifScope != userStore.activeProviderScopeKey {
+                // Reject stale reminder notifications from a previous provider
+                return
+            }
             let channelID = (note.userInfo?["channelID"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let query = (note.userInfo?["channelName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let live = store.items[.live] ?? []
@@ -828,7 +866,7 @@ private struct IOSRootView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: OzOTVLaunchNotification.resumeWatchingName)) { _ in
-            if let latest = userStore.continueWatching.first {
+            if let latest = userStore.continueWatching.first(where: canResumeSavedItem) {
                 playHistoryEntry(latest, startFromBeginning: false)
             }
         }
@@ -840,10 +878,20 @@ private struct IOSRootView: View {
                     playDownloadedEntry(dl)
                 }
             } else if id.hasPrefix("ozotv-fav::") {
-                let parts = id.split(separator: "::").map(String.init)
-                if parts.count == 3, let fav = userStore.favourites.first(where: { $0.section.id == parts[1] && $0.item.id == parts[2] }) {
-                    launchPlayback(section: fav.section, item: fav.item, queue: [fav.item], startOverride: nil)
+                // Scoped format: ozotv-fav::<providerScopeKey>::<profileID>::<sectionID>::<itemID>
+                let parts = id.components(separatedBy: "::")
+                if parts.count == 5,
+                   parts[1] == userStore.activeProviderScopeKey,
+                   parts[2] == userStore.activeProfile.id,
+                   let fav = userStore.favourites.first(where: { $0.section.id == parts[3] && $0.item.id == parts[4] }),
+                   let fresh = store.catalogItem(matching: fav.item, in: fav.section) {
+                    launchPlayback(section: fav.section, item: fresh, queue: [fresh], startOverride: nil)
                 }
+            }
+        }
+        .onChange(of: store.lastLibrarySyncDate) { _, savedAt in
+            if savedAt != nil {
+                userStore.reconcileActiveCatalog(store: store, credentials: credentials)
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -856,7 +904,7 @@ private struct IOSRootView: View {
             refreshLANShareState()
             lanSync.startCompanionBrowsing()
             if syncWithICloud {
-                userStore.syncFromICloud()
+                userStore.syncFromICloud(store: store, credentials: credentials)
             }
             if !isLowDataActive,
                credentials.isComplete,
@@ -881,10 +929,13 @@ private struct IOSRootView: View {
             downloadManager.setAllowsCellular(appSettings.downloadOverCellular)
             syncWithICloud = ProviderCredentialsStore.isICloudSyncEnabled()
             credentials = ProviderCredentialsStore.load()
-            if credentials.isComplete {
-                SavedProvidersStore.upsert(credentials: credentials, syncToICloud: syncWithICloud)
+            if credentials.isComplete && SavedProvidersStore.isRemoved(credentials, includeICloud: syncWithICloud) {
+                credentials = .empty
             }
-            userStore.syncFromICloud()
+            if credentials.isComplete {
+                SavedProvidersStore.upsert(credentials: credentials, syncToICloud: syncWithICloud, onlyIfMissing: true)
+            }
+            userStore.syncFromICloud(store: store, credentials: credentials)
             userStore.indexSpotlightItems(downloads: downloadManager.downloads)
             refreshLANShareState()
             lanSync.startCompanionBrowsing()
@@ -903,13 +954,50 @@ private struct IOSRootView: View {
             }
 
             if credentials.isComplete {
+                let targetScope = ProviderScopeKey.make(from: credentials)
+                downloadManager.adoptProviderScope(for: credentials)
+                if !userStore.activeProviderScopeKey.isEmpty && userStore.activeProviderScopeKey != targetScope {
+                    // Provider changed via iCloud while the app was closed: run full switch cleanup instead of mixing old ephemerals
+                    saveProviderCredentials(credentials, syncWithICloud: syncWithICloud, showSwitchNotice: true)
+                    return
+                }
                 await store.connect(
                     credentials: credentials,
                     refreshIntervalHours: appSettings.libraryRefreshHours,
                     lowDataActive: isLowDataActive
                 )
+                userStore.reconcileActiveCatalog(store: store, credentials: credentials)
+                userStore.indexSpotlightItems(downloads: downloadManager.downloads)
                 userStore.scanNewEpisodesIfNeeded(store: store, credentials: credentials)
             }
+        }
+        .alert(
+            userStore.pendingProviderSwitchSummary?.headline ?? "",
+            isPresented: Binding(
+                get: { userStore.pendingProviderSwitchSummary != nil },
+                set: { if !$0 { userStore.pendingProviderSwitchSummary = nil } }
+            )
+        ) {
+            Button(t("OK")) {
+                userStore.pendingProviderSwitchSummary = nil
+            }
+        } message: {
+            if let summary = userStore.pendingProviderSwitchSummary {
+                Text(summary.details.joined(separator: "\n\n"))
+            }
+        }
+        .alert(
+            t("Provider Switch Cancelled"),
+            isPresented: Binding(
+                get: { userStore.providerSwitchError != nil },
+                set: { if !$0 { userStore.providerSwitchError = nil } }
+            )
+        ) {
+            Button(t("OK")) {
+                userStore.providerSwitchError = nil
+            }
+        } message: {
+            Text(userStore.providerSwitchError ?? "")
         }
     }
 
@@ -1048,17 +1136,19 @@ private struct IOSRootView: View {
                             .padding(.horizontal)
                         }
 
-                        let newAlerts = userStore.activeNewEpisodeAlerts
-                        let newAlertSeriesIDs = Set(newAlerts.map(\.seriesID))
-                        let rawContinue = appSettings.showContinueWatchingOnHome ? userStore.continueWatching : []
-                        let dedupedContinue = rawContinue.filter { entry in
-                            !(entry.section == .series && newAlertSeriesIDs.contains(entry.item.id))
-                        }
+                        let upNext = HomeUpNext(
+                            alerts: userStore.activeNewEpisodeAlerts,
+                            continueEntries: appSettings.showContinueWatchingOnHome ? userStore.continueWatching.filter(canResumeSavedItem) : [],
+                            watchHistory: userStore.watchHistory,
+                            findSeries: { store.item(withID: $0, in: .series) }
+                        )
                         let liveNow = userStore.liveNowChannels(in: store, limit: 14)
-                        let myListEntries = userStore.myListVOD
+                        let myListEntries = userStore.myListVOD.filter {
+                            store.isSavedItemAvailable($0.item, in: $0.section, downloads: downloadManager)
+                        }
 
-                        if !newAlerts.isEmpty || !dedupedContinue.isEmpty {
-                            upNextShelf(newAlerts: newAlerts, continueEntries: dedupedContinue)
+                        if !upNext.isEmpty {
+                            upNextShelf(upNext)
                         }
 
                         if !liveNow.isEmpty {
@@ -1158,36 +1248,16 @@ private struct IOSRootView: View {
                                     )
                                 }
                             }
-                        } else if newAlerts.isEmpty
-                                    && dedupedContinue.isEmpty
-                                    && liveNow.isEmpty
-                                    && myListEntries.isEmpty
-                                    && !downloadManager.hasAnyItems {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text(t("Your Home is Ready"))
-                                    .font(.title3.bold())
-                                    .foregroundStyle(.white)
-                                Text(t("Watch Live TV, Movies, or Series — your Up Next, Live Now, My List, and downloads will appear right here."))
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white.opacity(0.72))
-                            }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .padding(.horizontal)
+                        }
+                        let hasTitles = store.items.values.contains { !$0.isEmpty }
+                        if !hasTitles || (upNext.isEmpty && liveNow.isEmpty && myListEntries.isEmpty && !downloadManager.hasAnyItems) {
+                            homeActivityStatus(hasTitles: hasTitles)
                         }
                     }
                     .padding(.vertical, 14)
                 }
                 .refreshable {
-                    guard credentials.isComplete else { return }
-                    await Task {
-                        await store.connect(
-                            credentials: credentials,
-                            forceRefresh: true,
-                            refreshIntervalHours: appSettings.libraryRefreshHours
-                        )
-                    }.value
+                    await Task { await refreshHomeLibrary() }.value
                 }
             }
         }
@@ -1250,6 +1320,48 @@ private struct IOSRootView: View {
         }
     }
 
+    private func homeActivityStatus(hasTitles: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if store.isLoading || userStore.isSwitchingProvider {
+                ProgressView(t("Loading your library…"))
+            } else {
+                Text(t(hasTitles ? "Your Home is Ready" : "No titles to show yet"))
+                    .font(.title3.bold())
+                Text(t(hasTitles
+                    ? "Home will show what you watch and save. Start with Live TV, Movies, or Series."
+                    : "Refresh your provider to reload its library."))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if !hasTitles {
+                    Button(t("Retry")) { Task { await refreshHomeLibrary() } }
+                        .buttonStyle(.borderedProminent)
+                        .tint(activeTheme.accent)
+                    Button(t("Provider Settings")) { showingProviderSheet = true }
+                        .buttonStyle(.bordered)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal)
+    }
+
+    private func refreshHomeLibrary() async {
+        guard credentials.isComplete, !store.isDemoMode, !store.isLoading, !userStore.isSwitchingProvider else { return }
+        let committedScope = userStore.activeProviderScopeKey
+        if !committedScope.isEmpty, committedScope != ProviderScopeKey.make(from: credentials) {
+            _ = await saveProviderCredentials(credentials, syncWithICloud: syncWithICloud)?.value
+        } else {
+            await store.connect(
+                credentials: credentials,
+                forceRefresh: true,
+                refreshIntervalHours: appSettings.libraryRefreshHours,
+                lowDataActive: isLowDataActive
+            )
+        }
+    }
+
     private var emptyProviderPrompt: some View {
         VStack(spacing: 16) {
             Image(systemName: "play.tv.fill")
@@ -1275,7 +1387,7 @@ private struct IOSRootView: View {
             .foregroundStyle(.black)
 
             Button {
-                store.loadDemoCatalog()
+                activateDemoMode()
             } label: {
                 Label(t("Try Demo Streams"), systemImage: "play.rectangle.on.rectangle")
                     .font(.subheadline.weight(.semibold))
@@ -1299,7 +1411,7 @@ private struct IOSRootView: View {
             ).first {
                 return (top10.section, top10.item, t("Top 10 in Your Library"), userStore.historyEntry(for: top10.item.id, in: top10.section))
             }
-            if let cw = userStore.continueWatching.first {
+            if let cw = userStore.continueWatching.first(where: canResumeSavedItem) {
                 return (cw.section, cw.item, cw.subtitle, cw)
             }
             if let recent = store.filteredUnwatched(Array((store.items[.movies] ?? []).prefix(40)), in: .movies, tasteProfile: userStore.tasteProfile).first {
@@ -1431,7 +1543,7 @@ private struct IOSRootView: View {
         }
     }
 
-    private func upNextShelf(newAlerts: [NewEpisodeAlert], continueEntries: [WatchHistoryEntry]) -> some View {
+    private func upNextShelf(_ activity: HomeUpNext) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(t("Up Next"))
                 .font(.title3.bold())
@@ -1439,46 +1551,44 @@ private struct IOSRootView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(newAlerts) { alert in
-                        if let seriesItem = store.item(withID: alert.seriesID, in: .series)
-                            ?? userStore.watchHistory.first(where: { $0.item.id == alert.seriesID })?.item {
-                            NavigationLink(value: IOSSeriesRoute(series: seriesItem)) {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ZStack(alignment: .topLeading) {
-                                        let artURLs = store.bestArtworkURLs(for: seriesItem, in: .series, preferBackdrop: true)
-                                        IOSArtworkImage(
-                                            url: artURLs.first,
-                                            fallbackURLs: Array(artURLs.dropFirst()),
-                                            title: alert.seriesName,
-                                            aspectRatio: 16 / 9
-                                        )
-                                        .frame(width: 210)
-                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    ForEach(activity.newEpisodes) { card in
+                        let alert = card.alert
+                        NavigationLink(value: IOSSeriesRoute(series: card.series)) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .topLeading) {
+                                    let artURLs = store.bestArtworkURLs(for: card.series, in: .series, preferBackdrop: true)
+                                    IOSArtworkImage(
+                                        url: artURLs.first,
+                                        fallbackURLs: Array(artURLs.dropFirst()),
+                                        title: alert.seriesName,
+                                        aspectRatio: 16 / 9
+                                    )
+                                    .frame(width: 210)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-                                        Text("+\(alert.newCount) \(t("NEW"))")
-                                            .font(.caption2.weight(.heavy))
-                                            .foregroundStyle(.black)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(Color.green, in: Capsule())
-                                            .padding(8)
-                                    }
-                                    Text(TopShelfEntry.cleanDisplayTitle(alert.seriesName))
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                    Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.green)
-                                        .lineLimit(1)
+                                    Text("+\(alert.newCount) \(t("NEW"))")
+                                        .font(.caption2.weight(.heavy))
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Color.green, in: Capsule())
+                                        .padding(8)
                                 }
-                                .frame(width: 210, alignment: .leading)
+                                Text(TopShelfEntry.cleanDisplayTitle(alert.seriesName))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                                    .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
+                            .frame(width: 210, alignment: .leading)
                         }
+                        .buttonStyle(.plain)
                     }
 
-                    ForEach(continueEntries.prefix(12)) { entry in
+                    ForEach(activity.continueEntries.prefix(12)) { entry in
                         Button {
                             playHistoryEntry(entry, startFromBeginning: false)
                         } label: {
@@ -2499,6 +2609,7 @@ private struct IOSRootView: View {
                 }
                 List {
                     ForEach(Array(filteredFavs.enumerated()), id: \.element.id) { idx, fav in
+                        let available = store.isSavedItemAvailable(fav.item, in: fav.section, downloads: downloadManager)
                         HStack(spacing: 12) {
                             Button {
                                 showingFavouritesSheet = false
@@ -2529,13 +2640,14 @@ private struct IOSRootView: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(fav.item.name).font(.subheadline.weight(.semibold))
-                                        Text(fav.section.localizedName(in: activeLanguage))
+                                        Text(available ? fav.section.localizedName(in: activeLanguage) : t("Unavailable"))
                                             .font(.caption)
                                             .foregroundStyle(activeTheme.accent)
                                     }
                                 }
                             }
                             .foregroundStyle(.primary)
+                            .disabled(!available)
                             Spacer()
                             if effectiveFilter == nil {
                                 if idx > 0 {
@@ -2594,6 +2706,7 @@ private struct IOSRootView: View {
                 } else {
                     List {
                         ForEach(userStore.watchHistory) { entry in
+                            let available = canResumeSavedItem(entry)
                             Button {
                                 showingWatchHistorySheet = false
                                 launchPlayback(
@@ -2622,7 +2735,7 @@ private struct IOSRootView: View {
                                             .foregroundStyle(.primary)
                                             .lineLimit(2)
 
-                                        Text(entry.subtitle)
+                                        Text(available ? entry.subtitle : t("Unavailable"))
                                             .font(.caption.weight(.medium))
                                             .foregroundStyle(entry.isCompleted ? .green : activeTheme.accent)
                                             .lineLimit(1)
@@ -2640,6 +2753,7 @@ private struct IOSRootView: View {
                                 }
                                 .padding(.vertical, 2)
                             }
+                            .disabled(!available)
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     userStore.removeFromHistory(entry, playbackURLProvider: resolvePlaybackURL)
@@ -2661,6 +2775,7 @@ private struct IOSRootView: View {
                                 } label: {
                                     Label(t("Play from Beginning"), systemImage: "arrow.counterclockwise")
                                 }
+                                .disabled(!available)
                                 Button(role: .destructive) {
                                     userStore.removeFromHistory(entry, playbackURLProvider: resolvePlaybackURL)
                                 } label: {
@@ -2704,16 +2819,113 @@ private struct IOSRootView: View {
 
     // MARK: - Helpers
 
+    private func canResumeSavedItem(_ entry: WatchHistoryEntry) -> Bool {
+        store.isSavedItemAvailable(entry.item, in: entry.section, downloads: downloadManager, playableItem: entry.playableItem)
+    }
+
     private func resolvePlaybackURL(for item: StreamItem, section: LibrarySection) -> URL? {
         if let local = downloadManager.localMediaURL(section: section, itemID: item.id) {
             return local
         }
+        // Defense-in-depth: never send a stale/old-provider link to the player.
+        // Always resolve from the MATCHED live catalog item, never from a stale saved StreamItem.
+        let catalogLoaded = store.items.values.contains { !$0.isEmpty }
+        guard catalogLoaded else { return nil }
+        // TV Guide Catch-Up replay items carry `"catchup-<channelID>-<epoch>"` and a generated timeshift URL for a live channel.
+        if item.id.hasPrefix("catchup-"), let catchUpURL = item.directSource {
+            let liveVerified = item.streamID.flatMap { store.item(withID: $0, in: .live) } != nil
+            guard liveVerified else { return nil }
+            return catchUpURL
+        }
+        let activeHost = URL(string: credentials.normalized.server)?.host?.lowercased()
+        if section == .series {
+            if credentials.isM3U, let matchedSeriesItem = store.catalogItem(matching: item, in: .series) {
+                return store.playbackURL(for: matchedSeriesItem, section: .series, server: credentials.server, username: credentials.username, password: credentials.password)
+            }
+            guard let parent = activePlayback?.parentSeries,
+                  store.containsCatalogItem(parent, in: .series) else {
+                return nil
+            }
+            if !credentials.isM3U {
+                if item.directSource == nil
+                    || (activeHost != nil && item.directSource?.host?.lowercased() == activeHost) {
+                    return store.playbackURL(for: item, section: .series, server: credentials.server, username: credentials.username, password: credentials.password)
+                }
+            }
+            return nil
+        }
+        guard let matched = store.catalogItem(matching: item, in: section) else {
+            return nil
+        }
         return store.playbackURL(
-            for: item,
+            for: matched,
             section: section,
             server: credentials.server,
             username: credentials.username,
             password: credentials.password
+        )
+    }
+
+    private func activateDemoMode() {
+        providerSwitchTask?.cancel()
+        userStore.isSwitchingProvider = false
+        let oldScope = userStore.activeProviderScopeKey
+        activePlayback = nil
+        quickDetailSelection = nil
+        selectedSmartHub = nil
+        selectedInSightQuery = nil
+        store.loadDemoCatalog()
+        if oldScope != ProviderScopeKey.demo {
+            userStore.switchProvider(
+                toScopeKey: ProviderScopeKey.demo,
+                providerName: "Demo Streams",
+                newCatalog: store.items,
+                downloadManager: downloadManager,
+                iptvStore: store,
+                credentials: credentials,
+                settings: appSettings,
+                showNotice: !oldScope.isEmpty,
+                playbackURLProvider: resolvePlaybackURL
+            )
+        }
+    }
+
+    private func handleRemovedSavedProvider(_ removed: SavedProviderProfile, clearCachedLibrary: Bool) {
+        let selected = credentials
+        let wasSelected = selected.isComplete && removed.id == SavedProviderProfile.profileID(for: selected)
+        let removedScope = ProviderScopeKey.make(from: removed.credentials)
+        let isRemovingActive = !store.isDemoMode && (wasSelected || (!removedScope.isEmpty && removedScope == userStore.activeProviderScopeKey))
+        if wasSelected || isRemovingActive {
+            ProviderCredentialsStore.clear()
+            credentials = .empty
+        }
+        if isRemovingActive {
+            providerSwitchTask?.cancel()
+            userStore.isSwitchingProvider = false
+            activePlayback = nil
+            quickDetailSelection = nil
+            selectedSmartHub = nil
+            selectedInSightQuery = nil
+            store.clearLibrary(clearDiskCache: false)
+            userStore.switchProvider(
+                toScopeKey: "",
+                providerName: "",
+                newCatalog: [:],
+                skipParkingOldProvider: true,
+                downloadManager: downloadManager,
+                iptvStore: store,
+                credentials: .empty,
+                settings: appSettings,
+                showNotice: false,
+                playbackURLProvider: resolvePlaybackURL
+            )
+        }
+        if wasSelected || isRemovingActive { refreshLANShareState() }
+        userStore.purgeDeletedProvider(
+            credentials: wasSelected ? selected : removed.credentials,
+            clearCachedLibrary: clearCachedLibrary,
+            downloadManager: downloadManager,
+            playbackURLProvider: resolvePlaybackURL
         )
     }
 
@@ -2735,19 +2947,118 @@ private struct IOSRootView: View {
         }
     }
 
-    private func saveProviderCredentials(_ updated: ProviderCredentials, syncWithICloud shouldSync: Bool) {
-        credentials = updated.normalized
-        syncWithICloud = shouldSync
-        ProviderCredentialsStore.save(credentials, syncWithICloud: shouldSync)
-        SavedProvidersStore.upsert(credentials: credentials, syncToICloud: shouldSync)
-        refreshLANShareState()
-        Task {
-            await store.connect(
-                credentials: credentials,
-                forceRefresh: true,
-                refreshIntervalHours: appSettings.libraryRefreshHours
-            )
+    @discardableResult
+    private func saveProviderCredentials(
+        _ updated: ProviderCredentials,
+        syncWithICloud shouldSync: Bool,
+        showSwitchNotice: Bool = true,
+        management: SavedProviderRequest? = nil
+    ) -> Task<SavedProviderIssue?, Never>? {
+        let clean = updated.normalized
+        guard clean.isComplete else { return Task { .connection } }
+        if management == nil && SavedProvidersStore.isRemoved(clean, includeICloud: shouldSync) { return nil }
+        if let management, !management.appliesToSelection(credentials) {
+            return Task {
+                do throws(SavedProviderIssue) {
+                    try SavedProvidersStore.commit(management, syncToICloud: syncWithICloud, updateSelection: false)
+                    return nil
+                } catch {
+                    return error
+                }
+            }
         }
+        let oldScopeKey = ProviderScopeKey.make(from: credentials, isDemoMode: store.isDemoMode)
+        let newScopeKey = ProviderScopeKey.make(from: clean, isDemoMode: false)
+        let isSameSelection = oldScopeKey == newScopeKey && !store.isDemoMode && userStore.activeProviderScopeKey == newScopeKey
+
+        // Same provider edit (e.g. password/EPG offset): update in place without resetting user lists.
+        if isSameSelection && management == nil {
+            credentials = clean
+            syncWithICloud = shouldSync
+            ProviderCredentialsStore.save(credentials, syncWithICloud: shouldSync)
+            SavedProvidersStore.upsert(credentials: credentials, syncToICloud: shouldSync)
+            refreshLANShareState()
+            Task {
+                await store.connect(
+                    credentials: credentials,
+                    forceRefresh: true,
+                    refreshIntervalHours: appSettings.libraryRefreshHours
+                )
+                userStore.reconcileActiveCatalog(store: store, credentials: credentials)
+            }
+            return nil
+        }
+
+        // Transactional provider switch: verify new provider catalog BEFORE mutating active credentials or user data.
+        providerSwitchTask?.cancel()
+        userStore.isSwitchingProvider = true
+        userStore.providerSwitchError = nil
+        let targetName = management?.name ?? SavedProvidersStore.load(includeICloud: shouldSync)
+            .first(where: { SavedProviderProfile.profileID(for: $0.credentials) == SavedProviderProfile.profileID(for: clean) })?.name
+            ?? SavedProviderProfile.defaultName(for: clean)
+
+        providerSwitchTask = Task {
+            do {
+                let staged = try await store.stageConnect(
+                    credentials: clean,
+                    forceRefresh: true,
+                    refreshIntervalHours: appSettings.libraryRefreshHours,
+                    lowDataActive: isLowDataActive
+                )
+                try Task.checkCancellation()
+                if let management {
+                    if case .save(let draft) = management, staged.fromCache,
+                       draft.original?.credentials.normalized != clean {
+                        throw SavedProviderIssue.connection
+                    }
+                    try SavedProvidersStore.commit(management, syncToICloud: shouldSync, updateSelection: true)
+                } else {
+                    if SavedProvidersStore.isRemoved(clean, includeICloud: shouldSync) {
+                        userStore.isSwitchingProvider = false
+                        return nil
+                    }
+                    guard ProviderCredentialsStore.save(clean, syncWithICloud: shouldSync) else { throw SavedProviderIssue.storage }
+                    SavedProvidersStore.upsert(credentials: clean, syncToICloud: shouldSync)
+                }
+                credentials = clean
+                syncWithICloud = shouldSync
+                if !isSameSelection {
+                    activePlayback = nil
+                    quickDetailSelection = nil
+                    selectedSmartHub = nil
+                    selectedInSightQuery = nil
+                }
+                let strippedEPG = store.commitStagedCatalog(staged, credentials: credentials, lowDataActive: isLowDataActive)
+                if isSameSelection {
+                    userStore.reconcileActiveCatalog(store: store, credentials: credentials)
+                } else {
+                    userStore.switchProvider(
+                        toScopeKey: newScopeKey,
+                        providerName: targetName,
+                        newCatalog: store.items,
+                        strippedDirectEPGCount: strippedEPG,
+                        downloadManager: downloadManager,
+                        iptvStore: store,
+                        credentials: credentials,
+                        settings: appSettings,
+                        showNotice: showSwitchNotice && !oldScopeKey.isEmpty,
+                        playbackURLProvider: resolvePlaybackURL
+                    )
+                }
+                refreshLANShareState()
+                userStore.isSwitchingProvider = false
+                return nil
+            } catch is CancellationError {
+                return .connection
+            } catch {
+                userStore.isSwitchingProvider = false
+                if management == nil {
+                    userStore.providerSwitchError = "Could not switch to \(targetName): \(error.localizedDescription). Your previous provider was kept."
+                }
+                return (error as? SavedProviderIssue) ?? .connection
+            }
+        }
+        return providerSwitchTask
     }
 
     private func refreshLANShareState() {
@@ -2811,7 +3122,8 @@ private struct IOSRootView: View {
             parentSeries: parentSeries,
             seasonNumber: seasonNumber,
             queue: queue.isEmpty ? [item] : queue,
-            startSecondsOverride: startOverride
+            startSecondsOverride: startOverride,
+            originProviderScopeKey: userStore.activeProviderScopeKey
         )
     }
 

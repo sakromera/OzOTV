@@ -170,8 +170,8 @@ class PhonePairingServer(
                     val idx = pair.indexOf('=')
                     if (idx <= 0) return@mapNotNull null
                     val key = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-                    val value = URLDecoder.decode(pair.substring(idx + 1), "UTF-8").trim()
-                    key to value
+                    val value = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+                    key to if (key == "password") value else value.trim()
                 }
                 .toMap()
 
@@ -305,7 +305,7 @@ class PhonePairingServer(
             <body>
               <div class="card">
                 <h1>Sent to OzOTV!</h1>
-                <p><strong>$name</strong> has been received on your device and is loading now.</p>
+                <p><strong>$name</strong> has been received. Review and save the provider in OzOTV.</p>
               </div>
             </body>
             </html>

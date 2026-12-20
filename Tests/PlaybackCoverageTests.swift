@@ -3,8 +3,18 @@ import Foundation
 enum PlaybackCoverageTests {
     static func run() async throws {
         testCompressedGuide()
+        try testXMLTVProgrammeLimit()
         testCatchUpAndTimeline()
+        try testTVGuideSourcePolicy()
+        testMatchdaySchedule()
+        testIOSWatchGestures()
+        try await testReconnectTimer()
+        try testProviderHTTPStatus()
+        try await testEpisodeRequestCooldown()
+        try await testSharedEpisodeRequest()
         testChannelAndTrackNavigation()
+        testPlaybackDoctorTiming()
+        try testLiveRewindPrototype()
         testProfileAndReminderPersistence()
         testTopShelfLinksAndArtwork()
         testCompanionCompatibility()
@@ -13,6 +23,394 @@ enum PlaybackCoverageTests {
         try testSmartEPGAutoLinker()
         try await testTopShelfArtworkResolver()
         try await testPersonFilmographyResolver()
+    }
+
+    private static func testLiveRewindPrototype() throws {
+        var buffer = try LiveRewindPrototype(byteLimit: 3 * 188, timeLimit: 5)
+        var packet = Data(repeating: 0, count: 188)
+        packet[0] = 0x47
+        for id in 8...11 {
+            try buffer.append(.init(sequence: id, duration: 2, data: packet))
+        }
+        let clip = buffer.clip()
+        precondition(clip?.segments.map(\.sequence) == [10, 11] && buffer.bufferedSeconds == 4 && buffer.bufferedBytes == 376,
+                     "Evict complete oldest segments before the ring exceeds either limit")
+        precondition(clip?.playlist.contains("#EXT-X-MEDIA-SEQUENCE:10") == true
+                     && clip?.playlist.contains("rewind-8.ts") == false && clip?.playlist.hasSuffix("#EXT-X-ENDLIST\n") == true,
+                     "A seekable clip must list only the retained local segments")
+
+        try buffer.append(.init(sequence: 15, duration: 2, data: packet + packet))
+        precondition(buffer.clip()?.segments.map(\.sequence) == [15], "A source discontinuity must start a fresh decodable clip")
+        try buffer.append(.init(sequence: 16, duration: 2, data: packet + packet))
+        precondition(buffer.clip()?.segments.map(\.sequence) == [16] && buffer.bufferedBytes == 376,
+                     "Large segments must trigger byte eviction even with time remaining")
+
+        do {
+            try buffer.append(.init(sequence: 17, duration: 2, data: packet + packet + packet + packet))
+            preconditionFailure("An oversized segment must not exceed the storage budget")
+        } catch LiveRewindPrototype.Failure.segmentExceedsBudget {
+            precondition(buffer.clip()?.segments.map(\.sequence) == [16])
+        }
+    }
+
+    private static func testMatchdaySchedule() {
+        let now = Date(timeIntervalSince1970: 1_798_000_000)
+        let end = now.addingTimeInterval(3600)
+        let start = now.addingTimeInterval(-1800)
+        let feeds = (1...3).map {
+            StreamItem(id: "sports-\($0)", name: "Sports \($0)", tvArchive: $0 == 1, tvArchiveDurationDays: 2)
+        }
+        let live = EPGProgram(id: "match-1", title: "Lions vs Eagles", description: "", start: start, end: end, category: "Football")
+        let second = EPGProgram(id: "match-2", title: "Tigers vs Wolves", description: "", start: start, end: end, category: "Football")
+        let replay = EPGProgram(id: "replay", title: "Finished Match 2–1", description: "Result", start: now.addingTimeInterval(-7200), end: start, category: "Sports")
+        let unrelated = EPGProgram(id: "news", title: "Evening News", description: "", start: start, end: end)
+        let generic = EPGProgram(id: "generic", title: "Football", description: "", start: end, end: end.addingTimeInterval(3600), category: "Football")
+        let matchday = MatchdaySchedule.build(from: [
+            .init(channel: feeds[0], programmes: [live, replay, generic]),
+            .init(channel: feeds[1], programmes: [live, replay, generic]),
+            .init(channel: feeds[2], programmes: [second, unrelated])
+        ], now: now)
+        precondition(matchday.live.count == 2 && matchday.live.first?.feeds.count == 2 && matchday.upcoming.count == 2,
+                     "Group named matches with alternate feeds, not generic football listings or news")
+        precondition(matchday.wallChannels(providerLimit: 2).map(\.id) == [feeds[0].id, feeds[2].id]
+                     && matchday.wallChannels(providerLimit: 1).isEmpty,
+                     "A suggested wall shows different matches within the provider's limit")
+        precondition(matchday.replays.count == 1 && matchday.replays.first?.channel.id == feeds[0].id,
+                     "Only offer replay where that channel supports Catch-Up")
+    }
+
+    private static func testPlaybackDoctorTiming() {
+        var playback = PlaybackDoctorTiming(startedAt: 100)
+        playback.recordPicture(displayedCount: 0, uptime: 100.5)
+        precondition(playback.firstPictureMilliseconds == nil, "A loaded player is not necessarily displaying video")
+        playback.recordReconnect()
+        playback.recordPicture(displayedCount: 1, uptime: 101.25)
+        playback.recordPicture(displayedCount: 1000, uptime: 110)
+        precondition(playback.firstPictureMilliseconds == 1250 && playback.reconnects == 1,
+                     "Record time to the first actual picture even when a reconnect precedes it")
+    }
+
+    private static func testXMLTVProgrammeLimit() throws {
+        let now = Date(timeIntervalSince1970: 1_798_000_000)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMddHHmmss Z"
+        let channelID = "news.example"
+
+        func programme(start: Int, duration: Int, title: String) -> String {
+            let from = formatter.string(from: now.addingTimeInterval(Double(start)))
+            let to = formatter.string(from: now.addingTimeInterval(Double(start + duration)))
+            return "<programme channel=\"\(channelID)\" start=\"\(from)\" stop=\"\(to)\"><title>\(title)</title></programme>"
+        }
+        func document(_ programmes: [String]) -> Data {
+            Data("<tv><channel id=\"\(channelID)\"><display-name>News</display-name></channel>\(programmes.joined())</tv>".utf8)
+        }
+        func xml(slots: [Int]) -> Data {
+            document(slots.map { programme(start: $0 * 1800, duration: 1800, title: "Slot \($0)") })
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ozotv-guide-window-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let source = tempDir.appendingPathComponent("guide.xml")
+        let slots = Array(-96..<96)
+        try xml(slots: slots).write(to: source)
+
+        let chronological = XMLTVParser.parseFeed(fromFile: source, maxProgramsPerChannel: 36, now: now)
+        let newestFirst = XMLTVParser.parseFeed(data: xml(slots: Array(slots.reversed())), maxProgramsPerChannel: 36, now: now)
+        for feed in [chronological, newestFirst] {
+            let programmes = feed.programsByChannelID[channelID] ?? []
+            let schedule = EPGNowNext.resolve(from: programmes, at: now)
+            precondition(schedule.current?.title == "Slot 0" && schedule.next?.title == "Slot 1",
+                         "A long feed must keep Now and Next regardless of input order")
+            precondition(programmes.map(\.title) == (-12..<24).map { "Slot \($0)" },
+                         "The 36-slot guide should keep the closest upcoming listings and the most recent 12 replays")
+        }
+
+        let archive = XMLTVParser.parseFeed(data: xml(slots: Array(-96..<0)), maxProgramsPerChannel: 36, now: now)
+        precondition(archive.programsByChannelID[channelID]?.map(\.title) == (-36..<0).map { "Slot \($0)" },
+                     "An archive-only feed should keep its most recent 36 entries, not leave the schedule quota empty")
+        let tiny = XMLTVParser.parseFeed(data: xml(slots: slots), maxProgramsPerChannel: 2, now: now)
+        precondition(tiny.programsByChannelID[channelID]?.map(\.title) == ["Slot 0", "Slot 1"],
+                     "When the limit is two, Now and Next take priority over the archive")
+
+        let allProgrammes = XMLTVParser.parseFeed(data: xml(slots: slots), maxProgramsPerChannel: slots.count, now: now)
+        let signature = "guide-window-fixture"
+        let oldCache = SmartEPGDiskSnapshot(savedAt: now, packSignature: signature, feed: allProgrammes)
+        try JSONEncoder().encode(oldCache).write(to: tempDir.appendingPathComponent("ozotv-smart-epg-v2.json"))
+        precondition(SmartEPGDiskCache.load(expectedSignature: signature, directory: tempDir, now: now) == nil,
+                     "A previous-format snapshot could still contain the oldest programmes instead of Now and Next")
+        SmartEPGDiskCache.save(feed: allProgrammes, signature: signature, directory: tempDir, now: now)
+        let cached = SmartEPGDiskCache.load(expectedSignature: signature, directory: tempDir, now: now)
+        precondition(cached?.programsByChannelID[channelID] == chronological.programsByChannelID[channelID],
+                     "Disk cache pruning must not reintroduce the old first-36 selection")
+
+        let offsetMinutes = 600
+        let scheduleReference = now.addingTimeInterval(-Double(offsetMinutes) * 60)
+        let shifted = XMLTVParser.parseFeed(fromFile: source, maxProgramsPerChannel: 36, now: scheduleReference)
+        SmartEPGDiskCache.save(feed: shifted, signature: signature, directory: tempDir, now: now, scheduleReference: scheduleReference)
+        let shiftedCache = SmartEPGDiskCache.load(expectedSignature: signature, directory: tempDir, now: now)
+        let shiftedListings = shiftedCache?.programsByChannelID[channelID]?.map { $0.shifted(byMinutes: offsetMinutes) } ?? []
+        let shiftedNow = EPGNowNext.resolve(from: shiftedListings, at: now)
+        precondition(shiftedNow.current?.title == "Slot -20" && shiftedNow.next?.title == "Slot -19",
+                     "Choose and cache the schedule window using the provider's time shift")
+
+        let channelShift = XMLTVParser.parseFeed(fromFile: source, maxProgramsPerChannel: 36, now: now, channelOffsets: [channelID: [480]])
+        SmartEPGDiskCache.save(feed: channelShift, signature: signature, directory: tempDir, now: now)
+        let shiftCache = SmartEPGDiskCache.load(expectedSignature: signature, directory: tempDir, now: now)
+        let base = shiftCache?.programmes(channelID: channelID, offsetMinutes: 0) ?? []
+        let alternate = shiftCache?.programmes(channelID: channelID, offsetMinutes: 480)?.map { $0.shifted(byMinutes: 480) } ?? []
+        precondition(EPGNowNext.resolve(from: base, at: now).current?.title == "Slot 0"
+                     && EPGNowNext.resolve(from: alternate, at: now).current?.title == "Slot -16"
+                     && EPGNowNext.resolve(from: alternate, at: now).next?.title == "Slot -15",
+                     "A channel-specific shift must keep the correct window without shifting other channels with the same ID")
+
+        let liveAndOverlapping = [programme(start: -60, duration: 21660, title: "Long broadcast")]
+            + (1...24).map { programme(start: $0 * 600, duration: 600, title: "Overlap \($0)") }
+            + [programme(start: 21600, duration: 1800, title: "True successor")]
+        let overlap = XMLTVParser.parseFeed(data: document(Array(liveAndOverlapping.reversed())), maxProgramsPerChannel: 12, now: now)
+        let overlapNow = EPGNowNext.resolve(from: overlap.programmes(channelID: channelID, offsetMinutes: 0) ?? [], at: now)
+        precondition(overlapNow.current?.title == "Long broadcast" && overlapNow.next?.title == "True successor"
+                     && overlap.programmes(channelID: channelID, offsetMinutes: 0)?.count == 12,
+                     "Overlapping listings must not displace the true successor to the live broadcast")
+
+        let shorterProgrammes = (-96..<96).map { programme(start: $0 * 900, duration: 900, title: "Quarter hour \($0)") }
+        let short = XMLTVParser.parseFeed(data: document(shorterProgrammes), maxProgramsPerChannel: 36, now: now)
+        SmartEPGDiskCache.save(feed: short, signature: signature, directory: tempDir, now: now)
+        precondition(SmartEPGDiskCache.load(expectedSignature: signature, directory: tempDir, now: now.addingTimeInterval(6 * 3600 - 1)) != nil
+                     && SmartEPGDiskCache.load(expectedSignature: signature, directory: tempDir, now: now.addingTimeInterval(6 * 3600)) == nil,
+                     "Reopen Guide after the retained future window ends instead of keeping a blank 12-hour cache")
+        precondition(!short.hasExpiredWindow(at: now.addingTimeInterval(6 * 3600), for: ["another-lineup"])
+                     && short.hasExpiredWindow(at: now.addingTimeInterval(6 * 3600), for: [channelID]),
+                     "A short schedule for a channel outside the lineup must not expire the provider's cache")
+    }
+
+    private static func testTVGuideSourcePolicy() throws {
+        let suite = "ozotv.tv-guide-tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let provider = ProviderCredentials(server: "https://tv.example.com", username: "fixture", password: "example")
+        let providerID = SavedProviderProfile.profileID(for: provider)
+        let otherProvider = ProviderCredentials(server: provider.server, username: "another-fixture", password: "example")
+        let otherID = SavedProviderProfile.profileID(for: otherProvider)
+        let off = TVGuideOptions.load(providerID: providerID, defaults: defaults)
+        precondition(off.sources(for: provider, embeddedURL: nil).isEmpty,
+                     "An existing provider must not start downloading guide feeds by default")
+        let providerOnly = TVGuideOptions(isEnabled: true)
+        let nativeURL = EPGChannelMatcher.xtreamXMLTVURL(for: provider)!
+        precondition(providerOnly.sources(for: provider, embeddedURL: nil).map(\.url) == [nativeURL],
+                     "Enabling Guide alone must not download any public packs")
+
+        var configured = provider
+        let custom = URL(string: "https://guide.example.com/main.xml")!
+        configured.xmltvURL = custom.absoluteString
+        let selected = TVGuideOptions(isEnabled: true, publicPackIDs: ["uk"], manualChannelIDs: ["channel-1": "news.uk"])
+        selected.save(providerID: providerID, defaults: defaults)
+        let reopened = UserDefaults(suiteName: suite)!
+        let restored = TVGuideOptions.load(providerID: SavedProviderProfile.profileID(for: configured), defaults: reopened)
+        precondition(restored == selected && TVGuideOptions.load(providerID: otherID, defaults: reopened) == off,
+                     "Opt-in and pack choices stay with their provider and survive reopening")
+        let publicURL = selected.selectedPacks[0].url
+        let proposedSources = restored.sources(for: configured, embeddedURL: nil)
+        precondition(proposedSources.map(\.url) == [custom, publicURL] && proposedSources.map(\.isSupplemental) == [false, true],
+                     "An explicit feed replaces the provider's default XMLTV source while public packs are supplemental")
+        let playlist = ProviderCredentials(server: "https://tv.example.com/channels.m3u", username: "", password: "", sourceType: .m3u)
+        precondition(providerOnly.sources(for: playlist, embeddedURL: custom).map(\.url) == [custom])
+        precondition(TVGuideOptions(isEnabled: false, publicPackIDs: ["uk"]).sources(for: playlist, embeddedURL: custom).isEmpty,
+                     "Turning Guide off must also stop all previously chosen feeds")
+
+        let now = Date(timeIntervalSince1970: 1_798_000_000)
+        let next = now.addingTimeInterval(1800)
+        let providerProgram = EPGProgram(id: "provider", title: "Local Now", description: "", start: now, end: next)
+        let publicProgram = EPGProgram(id: "public", title: "Different Now", description: "", start: now, end: next)
+        let otherProgram = EPGProgram(id: "later", title: "Different Later", description: "", start: next, end: next.addingTimeInterval(1800))
+        let preferredFeed = ParsedXMLTVFeed(programsByChannelID: ["news.uk": [providerProgram]], channels: [])
+        let publicFeed = ParsedXMLTVFeed(
+            programsByChannelID: ["news.uk": [publicProgram, otherProgram], "news.us": [publicProgram]],
+            channels: [],
+            supplementalChannelIDs: ["news.uk", "news.us"]
+        )
+        let combined = SmartEPGLinker.mergeFeeds([preferredFeed, publicFeed], preserveSourcePriority: true)
+        precondition(combined.programsByChannelID["news.uk"] == [providerProgram]
+                     && combined.programsByChannelID["news.us"] == [publicProgram]
+                     && combined.supplementalChannelIDs == ["news.us"],
+                     "A bigger public schedule must not overwrite the primary feed")
+        precondition(combined.needsNativeScheduleCheck(channelID: "news.us", manualOverride: nil)
+                     && !combined.needsNativeScheduleCheck(channelID: "news.uk", manualOverride: nil)
+                     && !combined.needsNativeScheduleCheck(channelID: "news.us", manualOverride: "news.us"),
+                     "A native Xtream schedule takes priority over an automatic public match, but not a manual choice")
+
+        let data = try JSONEncoder().encode(combined)
+        let decoded = try JSONDecoder().decode(ParsedXMLTVFeed.self, from: data)
+        precondition(decoded.supplementalChannelIDs == ["news.us"], "The cached feed must retain its source priority")
+        let uk = StreamItem(id: "uk", name: "News", epgChannelID: " News.UK ")
+        let shifted = StreamItem(id: "plus1", name: "News +1", epgChannelID: "news-plus1.uk")
+        let unnamed = StreamItem(id: "no-id", name: "News")
+        let usOnly = ParsedXMLTVFeed(programsByChannelID: ["news.us": [publicProgram]], channels: [])
+        precondition(SmartEPGLinker.linkExactChannels([uk, shifted, unnamed], in: usOnly, manualOverrides: [:]).isEmpty,
+                     "Do not give an unmatched UK or time-shifted channel a US schedule based on its name")
+        precondition(SmartEPGLinker.linkExactChannels([uk, shifted, unnamed], in: combined, manualOverrides: ["no-id": "news.us"])
+                     == ["uk": "news.uk", "no-id": "news.us"],
+                     "Exact identifiers and explicitly chosen schedules still work")
+        precondition(SmartEPGLinker.exactChannelID(for: uk, in: combined.programsByChannelID, manualOverride: "removed-pack.uk") == "news.uk"
+                     && combined.needsNativeScheduleCheck(channelID: "news.us", manualOverride: "removed-pack.uk"),
+                     "A missing manual match falls back to the exact provider ID and does not make a public feed authoritative")
+    }
+
+    private static func testProviderHTTPStatus() throws {
+        let url = URL(string: "https://provider.example.com/player_api.php")!
+        let success = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        try ProviderHTTPStatusError.validate(success, reportStatus: true)
+
+        let denied = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!
+        do {
+            try ProviderHTTPStatusError.validate(denied, reportStatus: true)
+            preconditionFailure("An episode-list HTTP failure must carry the provider's status")
+        } catch let error as ProviderHTTPStatusError {
+            precondition(error.statusCode == 403)
+        }
+        do {
+            try ProviderHTTPStatusError.validate(denied, reportStatus: false)
+            preconditionFailure("Other provider requests must still reject non-success statuses")
+        } catch let error as URLError {
+            precondition(error.code == .badServerResponse)
+        }
+        precondition(!ProviderHTTPStatusError.permitsCatalogCache(after: ProviderHTTPStatusError(statusCode: 403), allowEmptyCatalog: true)
+                     && ProviderHTTPStatusError.permitsCatalogCache(after: URLError(.notConnectedToInternet), allowEmptyCatalog: false),
+                     "A provider's rejection must never be treated as a successful cached connection")
+
+        let deadline = Date(timeIntervalSince1970: 784_111_777)
+        let now = deadline.addingTimeInterval(-30)
+        let fixtures: [(String?, Date)] = [
+            ("30", deadline),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", deadline),
+            ("Sunday, 06-Nov-94 08:49:37 GMT", deadline),
+            ("Sun Nov  6 08:49:37 1994", deadline),
+            (nil, now.addingTimeInterval(60)),
+            ("unavailable", now.addingTimeInterval(60))
+        ]
+        for (header, expected) in fixtures {
+            let limited = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: header.map { ["Retry-After": $0] })!
+            do {
+                try ProviderHTTPStatusError.validate(limited, reportStatus: true, now: now)
+                preconditionFailure("An HTTP 429 must fail with a retry deadline")
+            } catch let error as ProviderHTTPStatusError {
+                precondition(error.statusCode == 429 && error.retryAt == expected)
+            }
+        }
+    }
+
+    @MainActor
+    private static func testEpisodeRequestCooldown() async throws {
+        let suite = "ozotv.episode-cooldown-tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let requests = ProviderEpisodeRequests(defaults: defaults)
+        let url = URL(string: "https://provider.example.com/player_api.php")!
+        let response = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "120"])!
+        let empty = SeriesDetails(info: nil, episodes: [:])
+        let now = Date()
+        let deadline = now.addingTimeInterval(120)
+        var networkCalls = 0
+
+        do {
+            _ = try await requests.load(scope: "provider-a", seriesID: "one", generation: 1) {
+                networkCalls += 1
+                try ProviderHTTPStatusError.validate(response, reportStatus: true, now: now)
+                return empty
+            }
+            preconditionFailure("The first 429 must surface to the viewer")
+        } catch let error as ProviderHTTPStatusError {
+            precondition(error.retryAt == deadline)
+        }
+
+        let reloaded = ProviderEpisodeRequests(defaults: UserDefaults(suiteName: suite)!)
+        do {
+            _ = try await reloaded.load(scope: "provider-a", seriesID: "two", generation: 1) {
+                networkCalls += 1
+                return empty
+            }
+            preconditionFailure("Reopening a series before Retry-After must not hit the provider again")
+        } catch let error as ProviderHTTPStatusError {
+            precondition(error.statusCode == 429 && error.retryAt == deadline && networkCalls == 1)
+        }
+
+        _ = try await requests.load(scope: "provider-b", seriesID: "one", generation: 1) {
+            networkCalls += 1
+            return empty
+        }
+        precondition(networkCalls == 2, "Throttling one provider must not block another")
+        precondition(ProviderEpisodeRequests.retryAt(for: "provider-a", defaults: defaults, now: deadline) == nil)
+        _ = try await requests.load(scope: "provider-a", seriesID: "one", generation: 1) {
+            networkCalls += 1
+            return empty
+        }
+        precondition(networkCalls == 3, "The next explicit request should reach the provider after the cooldown")
+    }
+
+    @MainActor
+    private static func testSharedEpisodeRequest() async throws {
+        let requests = ProviderEpisodeRequests()
+        let scope = "episode-sharing-\(UUID().uuidString)"
+        var networkCalls = 0
+        let fetch: @MainActor () async throws -> SeriesDetails = {
+            networkCalls += 1
+            try await Task.sleep(for: .milliseconds(150))
+            return SeriesDetails(info: nil, episodes: ["1": [StreamItem(id: "ep-1", name: "Episode 1")]])
+        }
+        let first = Task { try await requests.load(scope: scope, seriesID: "1", generation: 1, fetch: fetch) }
+        let second = Task { try await requests.load(scope: scope, seriesID: "1", generation: 1, fetch: fetch) }
+        let (a, b) = try await (first.value, second.value)
+        precondition(networkCalls == 1 && a.allEpisodes.first?.id == "ep-1" && b.allEpisodes == a.allEpisodes,
+                     "Opening a series during a background check must share its episode request")
+    }
+
+    @MainActor
+    private static func testReconnectTimer() async throws {
+        let timer = StreamReconnectTimer()
+        var retries: [Int] = []
+        timer.schedule(after: .seconds(60)) { retries.append(-1) }
+        precondition(timer.isPending)
+        timer.cancel()
+        precondition(!timer.isPending, "Pausing or restarting playback must free the retry slot immediately")
+
+        timer.schedule(after: .zero) {
+            retries.append(1)
+            timer.schedule(after: .zero) { retries.append(2) }
+        }
+        timer.schedule(after: .zero) { retries.append(-2) }
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while timer.isPending && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        precondition(retries == [1, 2] && !timer.isPending,
+                     "A cancelled retry must not run or clear its replacement; a fired retry must free the slot for the next drop")
+    }
+
+    private static func testIOSWatchGestures() {
+        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 8, vertical: -100) == .enterLandscape)
+        precondition(IOSWatchLayout.portraitFullscreen.videoSwipe(horizontal: 8, vertical: -100) == .enterLandscape)
+        precondition(IOSWatchLayout.landscapeFullscreen.videoSwipe(horizontal: 8, vertical: -100) == nil)
+        for layout in [IOSWatchLayout.inline, .portraitFullscreen, .landscapeFullscreen] {
+            precondition(layout.videoSwipe(horizontal: 8, vertical: 100) == .pictureInPicture)
+        }
+        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 110, vertical: 100) == nil)
+        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 8, vertical: 40) == nil)
+
+        var pull = IOSWatchLayout.DetailsPull()
+        pull.begin(at: 120)
+        pull.crossedTopOverscroll()
+        precondition(!pull.finish(at: -50), "Scrolling back to the top in one gesture must not enter fullscreen")
+        pull.begin(at: 0)
+        precondition(!pull.finish(at: -12), "A small bounce must not enter fullscreen")
+        pull.begin(at: 0)
+        pull.crossedTopOverscroll()
+        precondition(pull.finish(at: -32), "A deliberate pull must work even if the scroll view is already bouncing back at release")
+        pull.begin(at: 0)
+        pull.crossedTopOverscroll()
+        precondition(!pull.finish(at: 45), "Reversing a pull into episode scrolling must leave the watch page inline")
     }
 
     private static func testCompressedGuide() {
@@ -112,6 +510,11 @@ enum PlaybackCoverageTests {
     private static func testChannelAndTrackNavigation() {
         precondition(MultiViewLayout.forChannelCount(1).slotCount == 2 && MultiViewLayout.forChannelCount(3).slotCount == 3)
         precondition(MultiViewLayout.forChannelCount(5).slotCount == 4, "A seeded Multi-View launch must stay within four decoders")
+        precondition(MultiViewLayout.quad.limited(to: 2) == .sideBySide
+                     && MultiViewLayout.quad.limited(to: 3) == .mainPlusTwo
+                     && MultiViewLayout.sideBySide.playableSlotCount(providerLimit: 1) == 1
+                     && MultiViewLayout.quad.limited(to: nil) == .quad,
+                     "Use only layouts and active slots that fit the known provider limit")
 
         let audioChoices = [nil, 0, 1].map { TrackLanguageMatcher.nextTrackIndex(after: $0, count: 2, includesOff: false) }
         let subtitleChoices = [nil, 0, 1].map { TrackLanguageMatcher.nextTrackIndex(after: $0, count: 2, includesOff: true) }

@@ -36,10 +36,12 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -81,7 +83,9 @@ import java.util.Locale
 @Composable
 fun OzOTVRootApp(
     viewModel: OzOTVViewModel,
-    state: OzOTVUiState
+    state: OzOTVUiState,
+    inPictureInPicture: Boolean,
+    onPlaybackRunning: (Boolean) -> Unit
 ) {
     val palette = LocalOzPalette.current
 
@@ -98,7 +102,17 @@ fun OzOTVRootApp(
 
     // Full-screen player overlay
     if (state.activePlayback != null) {
-        PlayerScreen(request = state.activePlayback, state = state, viewModel = viewModel)
+        PlayerScreen(
+            request = state.activePlayback,
+            state = state,
+            viewModel = viewModel,
+            inPictureInPicture = inPictureInPicture,
+            onPlaybackRunning = onPlaybackRunning
+        )
+        return
+    }
+    if (inPictureInPicture) {
+        Box(Modifier.fillMaxSize().background(Color.Black))
         return
     }
 
@@ -160,6 +174,26 @@ fun OzOTVRootApp(
                 )
             }
         }
+    }
+
+    val switchSummary = state.providerSwitchSummary
+    if (switchSummary != null) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissProviderSwitchSummary() },
+            title = { Text(switchSummary.headline, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    switchSummary.details.forEach { line ->
+                        Text(line, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.dismissProviderSwitchSummary() }) {
+                    Text("OK")
+                }
+            }
+        )
     }
 }
 

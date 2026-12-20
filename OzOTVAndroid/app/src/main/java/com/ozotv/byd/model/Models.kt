@@ -1,6 +1,7 @@
 package com.ozotv.byd.model
 
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Serializable
 enum class LibrarySection(val label: String) {
@@ -29,17 +30,83 @@ data class ProviderProfile(
     val accountKey: String
         get() = when (sourceType) {
             ProviderSourceType.DEMO -> "demo"
-            ProviderSourceType.M3U -> "m3u:${m3uUrl.trim().lowercase()}"
-            ProviderSourceType.XTREAM -> "xtream:${server.trim().trimEnd('/').lowercase()}:${username.trim().lowercase()}"
+            ProviderSourceType.M3U -> "m3u:${normalizeUrlPreservePathCase(m3uUrl)}"
+            ProviderSourceType.XTREAM -> "xtream:${normalizeUrlPreservePathCase(server)}:${username.trim()}"
         }
 
-    val isValid: Boolean
-        get() = when (sourceType) {
-            ProviderSourceType.DEMO -> true
-            ProviderSourceType.M3U -> m3uUrl.trim().startsWith("http://") || m3uUrl.trim().startsWith("https://")
-            ProviderSourceType.XTREAM -> (server.trim().startsWith("http://") || server.trim().startsWith("https://")) &&
-                username.isNotBlank() && password.isNotBlank()
+    private val endpoint: String
+        get() = if (sourceType == ProviderSourceType.M3U) m3uUrl.trim() else server.trim()
+
+    val defaultName: String
+        get() = endpoint.toHttpUrlOrNull()?.host ?: if (sourceType == ProviderSourceType.M3U) "M3U Playlist" else "Xtream Provider"
+
+    fun hasSameConnection(other: ProviderProfile): Boolean =
+        copy(id = other.id, name = other.name) == other
+
+    val savedIdentity: Triple<ProviderSourceType, String, String>
+        get() {
+            val url = endpoint.toHttpUrlOrNull()
+            val canonical = url?.newBuilder()?.fragment(null)?.apply {
+                if (sourceType == ProviderSourceType.XTREAM) {
+                    encodedPath(url.encodedPath.trimEnd('/').ifEmpty { "/" })
+                }
+            }?.toString() ?: endpoint
+            return Triple(sourceType, canonical, if (sourceType == ProviderSourceType.XTREAM) username.trim() else "")
         }
+
+    val connectionLabel: String
+        get() {
+            val url = endpoint.toHttpUrlOrNull()
+            val address = url?.let { "${it.scheme}://${it.host}:${it.port}" }.orEmpty()
+            return when (sourceType) {
+                ProviderSourceType.DEMO -> "Built-in demo streams"
+                ProviderSourceType.M3U -> "M3U · $address"
+                ProviderSourceType.XTREAM -> "Xtream · $address · $username"
+            }
+        }
+
+    companion object {
+        fun migrateSaved(providers: List<ProviderProfile>, selectedId: String?): List<ProviderProfile> =
+            providers.groupBy { it.savedIdentity }.values.map { matches ->
+                matches.firstOrNull { it.id == selectedId } ?: matches.first()
+            }
+
+        fun saveError(profile: ProviderProfile, original: ProviderProfile?, saved: List<ProviderProfile>): String? =
+            profile.validationError ?: when {
+                original != null && original !in saved -> "This provider changed. Close the form and open it again."
+                saved.any { it.id != original?.id && it.savedIdentity == profile.savedIdentity } ->
+                    "This connection is already saved. Use Edit on its row to change it."
+                else -> null
+            }
+
+        /** Normalizes only case-insensitive URL components (scheme & host), preserving path & query case. */
+        fun normalizeUrlPreservePathCase(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return trimmed.trimEnd('/')
+            val scheme = uri.scheme?.lowercase() ?: return trimmed.trimEnd('/')
+            val host = uri.host?.lowercase() ?: return trimmed.trimEnd('/')
+            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            val rawPath = uri.rawPath.orEmpty()
+            val cleanPath = if (rawPath == "/") "" else rawPath.trimEnd('/')
+            val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
+            return "$scheme://$host$portPart$cleanPath$queryPart"
+        }
+    }
+
+    val validationError: String?
+        get() = when {
+            sourceType == ProviderSourceType.DEMO -> null
+            !(endpoint.startsWith("http://", ignoreCase = true) || endpoint.startsWith("https://", ignoreCase = true)) ||
+                endpoint.any { it.isWhitespace() } || endpoint.toHttpUrlOrNull() == null ->
+                if (sourceType == ProviderSourceType.M3U) "Enter a playlist link that starts with http:// or https://."
+                else "Enter a server address that starts with http:// or https://."
+            sourceType == ProviderSourceType.XTREAM && username.isBlank() -> "Enter the username from your provider."
+            sourceType == ProviderSourceType.XTREAM && password.isEmpty() -> "Enter the password from your provider."
+            else -> null
+        }
+
+    val isValid: Boolean get() = validationError == null
 }
 
 @Serializable
@@ -187,6 +254,20 @@ enum class LowDataMode(val displayName: String, val subtitle: String) {
     ALWAYS_ON("Always On", "Save mobile data on every stream")
 }
 
+enum class VehicleGear {
+    UNKNOWN, PARK, NOT_PARKED;
+
+    companion object {
+        internal fun fromDiLink5(value: Int?): VehicleGear = when (value) {
+            1 -> PARK
+            2, 3, 4 -> NOT_PARKED
+            else -> UNKNOWN
+        }
+    }
+}
+
+enum class VehiclePlaybackMode { VIDEO, AUDIO_ONLY, PAUSED }
+
 @Serializable
 data class AppSettings(
     val theme: OzAccentTheme = OzAccentTheme.CYAN,
@@ -195,7 +276,8 @@ data class AppSettings(
     val parentalPin: String = "0000",
     val activeProviderId: String? = null,
     val activeProfileId: String = "profile-main",
-    val carModeEnabled: Boolean? = null
+    val carModeEnabled: Boolean? = null,
+    val automaticDriveAudio: Boolean = true
 )
 
 @Serializable
@@ -227,5 +309,231 @@ data class PlaybackRequest(
     val seasonNumber: Int? = null,
     val episodeQueue: List<StreamItem> = emptyList(),
     val lowDataLabel: String? = null,
-    val usedLowDataSibling: Boolean = false
+    val usedLowDataSibling: Boolean = false,
+    val providerAccountKey: String = "",
+    val profileId: String = "",
+    val liveHlsFallbackUrl: String? = null
 )
+
+enum class ProviderSwitchAction {
+    KEEP,
+    ATTACH_TO_PROVIDER,
+    RECALCULATE,
+    CLEAR
+}
+
+enum class ProviderDataSurface {
+    PREFERENCES_AND_PROFILES,
+    FAVOURITES,
+    WATCH_LATER,
+    WATCH_HISTORY_AND_CONTINUE_WATCHING,
+    CATALOG_AND_EPG_CACHE
+}
+
+data class ProviderSurfacePolicy(
+    val surface: ProviderDataSurface,
+    val action: ProviderSwitchAction,
+    val plainLanguageRule: String
+)
+
+object ProviderSwitchPolicy {
+    val rules: List<ProviderSurfacePolicy> = listOf(
+        ProviderSurfacePolicy(
+            surface = ProviderDataSurface.PREFERENCES_AND_PROFILES,
+            action = ProviderSwitchAction.KEEP,
+            plainLanguageRule = "App settings, theme, low-data mode, parental PIN, and profiles stay intact."
+        ),
+        ProviderSurfacePolicy(
+            surface = ProviderDataSurface.FAVOURITES,
+            action = ProviderSwitchAction.ATTACH_TO_PROVIDER,
+            plainLanguageRule = "Favourites stay attached to each provider (restored if you switch back; deleted if you remove that provider)."
+        ),
+        ProviderSurfacePolicy(
+            surface = ProviderDataSurface.WATCH_LATER,
+            action = ProviderSwitchAction.ATTACH_TO_PROVIDER,
+            plainLanguageRule = "Watch Later stays attached to each provider (restored if you switch back; deleted if you remove that provider)."
+        ),
+        ProviderSurfacePolicy(
+            surface = ProviderDataSurface.WATCH_HISTORY_AND_CONTINUE_WATCHING,
+            action = ProviderSwitchAction.ATTACH_TO_PROVIDER,
+            plainLanguageRule = "Watch history and Continue Watching stay attached to each provider (restored if you switch back; deleted if you remove that provider)."
+        ),
+        ProviderSurfacePolicy(
+            surface = ProviderDataSurface.CATALOG_AND_EPG_CACHE,
+            action = ProviderSwitchAction.CLEAR,
+            plainLanguageRule = "Short EPG cache and open player/detail views from the previous provider were cleared."
+        )
+    )
+
+    fun rule(surface: ProviderDataSurface): ProviderSurfacePolicy =
+        rules.first { it.surface == surface }
+}
+
+data class ProviderSwitchSummary(
+    val targetProviderName: String,
+    val restoredFavouritesCount: Int = 0,
+    val restoredWatchLaterCount: Int = 0,
+    val restoredHistoryCount: Int = 0,
+    val prunedUnavailableCount: Int = 0,
+    val clearedEpgCount: Int = 0
+) {
+    val headline: String
+        get() = "Switched to $targetProviderName"
+
+    val details: List<String>
+        get() {
+            val lines = mutableListOf<String>()
+            lines.add("Kept: your settings, theme, low-data mode, parental PIN, and user profiles.")
+            val restoredParts = mutableListOf<String>()
+            if (restoredFavouritesCount > 0) {
+                restoredParts.add("$restoredFavouritesCount favourite${if (restoredFavouritesCount == 1) "" else "s"}")
+            }
+            if (restoredWatchLaterCount > 0) {
+                restoredParts.add("$restoredWatchLaterCount Watch Later item${if (restoredWatchLaterCount == 1) "" else "s"}")
+            }
+            if (restoredHistoryCount > 0) {
+                restoredParts.add("$restoredHistoryCount watch history item${if (restoredHistoryCount == 1) "" else "s"}")
+            }
+            if (restoredParts.isNotEmpty()) {
+                lines.add("Loaded for this provider: ${restoredParts.joinToString(", ")}.")
+            } else {
+                lines.add("Favourites, Watch Later, and watch history are saved per provider — this provider starts fresh, and your previous provider's lists remain attached to it if you switch back.")
+            }
+            if (prunedUnavailableCount > 0) {
+                lines.add("Removed $prunedUnavailableCount unavailable item${if (prunedUnavailableCount == 1) "" else "s"} no longer offered by this provider.")
+            }
+            if (clearedEpgCount > 0) {
+                lines.add("Cleared cached EPG guide data from the previous provider.")
+            }
+            return lines
+        }
+}
+
+object ProviderCatalogReconciler {
+    data class ReconciledBundle(
+        val bundle: ProfileDataBundle,
+        val prunedCount: Int
+    )
+
+    data class CatalogLookup(
+        val byId: Map<LibrarySection, Map<String, StreamItem>>,
+        val byUniqueDirectUrl: Map<LibrarySection, Map<String, StreamItem>>
+    )
+
+    fun buildLookup(items: Map<LibrarySection, List<StreamItem>>): CatalogLookup {
+        val byId = HashMap<LibrarySection, Map<String, StreamItem>>(items.size)
+        val byUniqueUrl = HashMap<LibrarySection, Map<String, StreamItem>>(items.size)
+        for ((section, list) in items) {
+            val map = HashMap<String, StreamItem>(list.size * 2)
+            val urlCounts = HashMap<String, Int>()
+            val urlFirst = HashMap<String, StreamItem>()
+            for (item in list) {
+                map.putIfAbsent(item.id, item)
+                val sid = item.streamId
+                if (!sid.isNullOrBlank()) {
+                    map.putIfAbsent(sid, item)
+                }
+                val direct = item.directSource
+                if (!direct.isNullOrBlank()) {
+                    urlCounts[direct] = (urlCounts[direct] ?: 0) + 1
+                    urlFirst.putIfAbsent(direct, item)
+                }
+            }
+            val uniqueMap = HashMap<String, StreamItem>()
+            for ((url, count) in urlCounts) {
+                if (count == 1) {
+                    urlFirst[url]?.let { uniqueMap[url] = it }
+                }
+            }
+            byId[section] = map
+            byUniqueUrl[section] = uniqueMap
+        }
+        return CatalogLookup(byId, byUniqueUrl)
+    }
+
+    fun indexCatalog(items: Map<LibrarySection, List<StreamItem>>): Map<LibrarySection, Map<String, StreamItem>> =
+        buildLookup(items).byId
+
+    fun findInCatalog(
+        section: LibrarySection,
+        item: StreamItem,
+        lookup: CatalogLookup
+    ): StreamItem? {
+        val map = lookup.byId[section]
+        val byKey = map?.get(item.id) ?: item.streamId?.let { map?.get(it) }
+        if (byKey != null) return byKey
+        // Unambiguous exact directSource URL fallback so M3U row reordering never loses bookmarks/history within the same provider.
+        val direct = item.directSource
+        if (!direct.isNullOrBlank()) {
+            return lookup.byUniqueDirectUrl[section]?.get(direct)
+        }
+        return null
+    }
+
+    fun findInCatalog(
+        section: LibrarySection,
+        item: StreamItem,
+        index: Map<LibrarySection, Map<String, StreamItem>>
+    ): StreamItem? {
+        val map = index[section] ?: return null
+        return map[item.id] ?: item.streamId?.let { map[it] }
+    }
+
+    fun reconcileBundle(
+        bundle: ProfileDataBundle,
+        catalog: Map<LibrarySection, List<StreamItem>>
+    ): ReconciledBundle {
+        val hasCatalog = catalog.values.any { it.isNotEmpty() }
+        if (!hasCatalog) return ReconciledBundle(bundle, 0)
+        val lookup = buildLookup(catalog)
+        var pruned = 0
+
+        val keptFavs = ArrayList<SavedItemEntry>(bundle.favourites.size)
+        for (fav in bundle.favourites) {
+            val fresh = findInCatalog(fav.section, fav.item, lookup)
+            if (fresh != null) {
+                keptFavs.add(fav.copy(entryId = fresh.entryId(fav.section), item = fresh))
+            } else {
+                pruned++
+            }
+        }
+
+        val keptWatchLater = ArrayList<SavedItemEntry>(bundle.watchLater.size)
+        for (wl in bundle.watchLater) {
+            val fresh = findInCatalog(wl.section, wl.item, lookup)
+            if (fresh != null) {
+                keptWatchLater.add(wl.copy(entryId = fresh.entryId(wl.section), item = fresh))
+            } else {
+                pruned++
+            }
+        }
+
+        val keptHistory = ArrayList<WatchHistoryEntry>(bundle.watchHistory.size)
+        for (entry in bundle.watchHistory) {
+            if (entry.section == LibrarySection.SERIES && !entry.seriesId.isNullOrBlank()) {
+                val seriesExists = lookup.byId[LibrarySection.SERIES]?.containsKey(entry.seriesId) == true
+                if (seriesExists) {
+                    keptHistory.add(entry)
+                } else {
+                    pruned++
+                }
+            } else {
+                val fresh = findInCatalog(entry.section, entry.item, lookup)
+                if (fresh != null) {
+                    keptHistory.add(entry.copy(entryId = fresh.entryId(entry.section), item = fresh))
+                } else {
+                    pruned++
+                }
+            }
+        }
+
+        return ReconciledBundle(
+            bundle = ProfileDataBundle(
+                watchHistory = keptHistory,
+                favourites = keptFavs,
+                watchLater = keptWatchLater
+            ),
+            prunedCount = pruned
+        )
+    }
+}

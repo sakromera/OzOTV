@@ -1,6 +1,8 @@
 package com.ozotv.byd.ui.screens
 
 import android.net.Uri
+import android.util.Log
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
@@ -65,6 +67,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,22 +94,33 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.ozotv.byd.data.PlaybackSourcePolicy
 import com.ozotv.byd.data.XtreamClient
 import com.ozotv.byd.model.LibrarySection
 import com.ozotv.byd.model.PlaybackRequest
+import com.ozotv.byd.model.VehicleGear
+import com.ozotv.byd.model.VehiclePlaybackMode
 import com.ozotv.byd.state.OzOTVUiState
 import com.ozotv.byd.state.OzOTVViewModel
 import com.ozotv.byd.ui.components.CarChip
@@ -115,13 +129,18 @@ import com.ozotv.byd.ui.components.CarSecondaryButton
 import com.ozotv.byd.ui.components.formatDurationSeconds
 import com.ozotv.byd.ui.theme.LocalOzPalette
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import java.io.IOException
 
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(
     request: PlaybackRequest,
     state: OzOTVUiState,
-    viewModel: OzOTVViewModel
+    viewModel: OzOTVViewModel,
+    inPictureInPicture: Boolean,
+    onPlaybackRunning: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -132,10 +151,13 @@ fun PlayerScreen(
     var isLocked by remember { mutableStateOf(false) }
     var showDrawer by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
-    var audioOnlyMode by remember(state.drivingAudioOnlyMode) { mutableStateOf(state.drivingAudioOnlyMode) }
+    val playbackMode = state.vehiclePlaybackMode
+    val audioOnlyMode = playbackMode != VehiclePlaybackMode.VIDEO
+    val playbackBlocked = playbackMode == VehiclePlaybackMode.PAUSED
+    val notifyPlaybackRunning by rememberUpdatedState(onPlaybackRunning)
     var lowDataCapEnabled by remember(request.resolvedUrl) { mutableStateOf(request.lowDataLabel != null) }
 
-    var isPlaying by remember { mutableStateOf(true) }
+    var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
     var positionMs by remember { mutableLongStateOf(request.startPositionMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
@@ -144,10 +166,12 @@ fun PlayerScreen(
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var currentTracks by remember { mutableStateOf(Tracks.EMPTY) }
-    var playerError by remember { mutableStateOf<String?>(null) }
+    var playerError by remember(request.resolvedUrl) { mutableStateOf<PlaybackSourcePolicy.Failure?>(null) }
     var errorGeneration by remember(request.resolvedUrl) { mutableIntStateOf(0) }
     var reconnectAttempt by remember(request.resolvedUrl) { mutableIntStateOf(0) }
     var pausedByLifecycle by remember { mutableStateOf(false) }
+    var pausedBackgroundDriveAudio by remember { mutableStateOf(false) }
+    var videoSurface by remember { mutableStateOf<PlayerView?>(null) }
 
     val trackSelector = remember { DefaultTrackSelector(context) }
 
@@ -170,12 +194,29 @@ fun PlayerScreen(
         ExoPlayer.Builder(context)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(dataSourceFactory).setLoadErrorHandlingPolicy(
+                    object : DefaultLoadErrorHandlingPolicy() {
+                        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                            val http = loadErrorInfo.exception as? HttpDataSource.InvalidResponseCodeException
+                            return if (http?.responseCode == 401 || http?.responseCode == 403) C.TIME_UNSET
+                            else super.getRetryDelayMsFor(loadErrorInfo)
+                        }
+                    }
+                )
+            )
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
     }
+
+    fun canPlay(): Boolean = when (viewModel.uiState.value.vehiclePlaybackMode) {
+        VehiclePlaybackMode.VIDEO -> lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        VehiclePlaybackMode.AUDIO_ONLY -> true
+        VehiclePlaybackMode.PAUSED -> false
+    }
+    fun updatePiPReadiness() = notifyPlaybackRunning(exoPlayer.isPlaying && exoPlayer.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO))
 
     // Bind MediaSession so BYD steering wheel media keys & dashboard media widget work natively.
     DisposableEffect(exoPlayer) {
@@ -185,6 +226,7 @@ fun PlayerScreen(
                 .build()
         }.getOrNull()
         onDispose {
+            notifyPlaybackRunning(false)
             session?.release()
             exoPlayer.release()
         }
@@ -192,7 +234,7 @@ fun PlayerScreen(
 
     // Pause video cleanly when BYD switches to reverse camera, navigation, phone call, or screen-off.
     // Keep audio playing in background when Audio-Only Drive Mode is active.
-    DisposableEffect(lifecycleOwner, exoPlayer, audioOnlyMode, request) {
+    DisposableEffect(lifecycleOwner, exoPlayer, request) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
@@ -202,7 +244,7 @@ fun PlayerScreen(
                         durationMs = exoPlayer.duration.coerceAtLeast(0L),
                         forcePersist = true
                     )
-                    if (!audioOnlyMode && exoPlayer.playWhenReady) {
+                    if (viewModel.uiState.value.vehiclePlaybackMode != VehiclePlaybackMode.AUDIO_ONLY && exoPlayer.playWhenReady) {
                         pausedByLifecycle = true
                         exoPlayer.pause()
                     }
@@ -210,7 +252,8 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_START -> {
                     if (pausedByLifecycle) {
                         pausedByLifecycle = false
-                        exoPlayer.play()
+                        pausedBackgroundDriveAudio = false
+                        if (canPlay()) exoPlayer.play()
                     }
                 }
                 else -> Unit
@@ -221,21 +264,53 @@ fun PlayerScreen(
     }
 
     // Apply Low Data cap & Audio-Only video disable via Media3 TrackSelector.
-    LaunchedEffect(lowDataCapEnabled, audioOnlyMode) {
-        val builder = trackSelector.buildUponParameters()
-        if (audioOnlyMode) {
-            builder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
-        } else {
-            builder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
-            if (lowDataCapEnabled) {
-                builder.setMaxVideoSize(854, 480)
-                builder.setMaxVideoBitrate(1_500_000)
-            } else {
-                builder.clearVideoSizeConstraints()
-                builder.setMaxVideoBitrate(Int.MAX_VALUE)
+    LaunchedEffect(exoPlayer, lowDataCapEnabled) {
+        var previousMode: VehiclePlaybackMode? = null
+        viewModel.uiState.map { it.vehiclePlaybackMode }.distinctUntilChanged().collect { mode ->
+            val allowVideo = viewModel.canShowVideoNow()
+            videoSurface?.apply {
+                visibility = if (allowVideo) View.VISIBLE else View.INVISIBLE
+                player = if (allowVideo) exoPlayer else null
             }
+            if (mode == VehiclePlaybackMode.PAUSED) {
+                pausedByLifecycle = false
+                pausedBackgroundDriveAudio = false
+                exoPlayer.pause()
+            } else if (!canPlay() && exoPlayer.playWhenReady) {
+                pausedByLifecycle = true
+                pausedBackgroundDriveAudio = previousMode == VehiclePlaybackMode.AUDIO_ONLY
+                exoPlayer.pause()
+            } else if (mode == VehiclePlaybackMode.AUDIO_ONLY && pausedBackgroundDriveAudio) {
+                pausedByLifecycle = false
+                pausedBackgroundDriveAudio = false
+                exoPlayer.play()
+            }
+            previousMode = mode
+            trackSelector.parameters = trackSelector.buildUponParameters()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, !allowVideo)
+                .setMaxVideoSize(if (lowDataCapEnabled) 854 else Int.MAX_VALUE, if (lowDataCapEnabled) 480 else Int.MAX_VALUE)
+                .setMaxVideoBitrate(if (lowDataCapEnabled) 1_500_000 else Int.MAX_VALUE)
+                .build()
+            updatePiPReadiness()
         }
-        trackSelector.parameters = builder.build()
+    }
+
+    fun prepareMedia(url: String, asHls: Boolean = false, playWhenReady: Boolean = true) {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(request.item.name)
+            .setSubtitle(request.seriesName ?: request.section.label)
+            .build()
+        val mediaItem = MediaItem.Builder()
+            .setUri(Uri.parse(url))
+            .setMimeType(if (asHls) MimeTypes.APPLICATION_M3U8 else null)
+            .setMediaMetadata(metadata)
+            .build()
+        exoPlayer.setMediaItem(mediaItem)
+        if (request.startPositionMs > 0L && !isLive) {
+            exoPlayer.seekTo(request.startPositionMs)
+        }
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = playWhenReady && canPlay()
     }
 
     // Prepare media item when request changes.
@@ -244,24 +319,26 @@ fun PlayerScreen(
         errorGeneration = 0
         reconnectAttempt = 0
         isBuffering = true
-        val metadata = MediaMetadata.Builder()
-            .setTitle(request.item.name)
-            .setSubtitle(request.seriesName ?: request.section.label)
-            .build()
-        val mediaItem = MediaItem.Builder()
-            .setUri(Uri.parse(request.resolvedUrl))
-            .setMediaMetadata(metadata)
-            .build()
-        exoPlayer.setMediaItem(mediaItem)
-        if (request.startPositionMs > 0L && !isLive) {
-            exoPlayer.seekTo(request.startPositionMs)
-        }
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        prepareMedia(request.resolvedUrl)
     }
 
     // Player listener (state, track updates, auto-play next episode, error generation).
     DisposableEffect(exoPlayer, request) {
+        var triedHls = false
+        var loadFailure: LoadEventInfo? = null
+        val analyticsListener = object : AnalyticsListener {
+            override fun onLoadError(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+                error: IOException,
+                wasCanceled: Boolean
+            ) {
+                if (error is UnrecognizedInputFormatException && loadEventInfo.dataSpec.uri.toString() == request.resolvedUrl) {
+                    loadFailure = loadEventInfo
+                }
+            }
+        }
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
@@ -290,19 +367,54 @@ fun PlayerScreen(
 
             override fun onTracksChanged(tracks: Tracks) {
                 currentTracks = tracks
+                updatePiPReadiness()
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                updatePiPReadiness()
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (playWhenReady && !canPlay()) exoPlayer.pause()
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val causes = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
+                val status = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
+                val unrecognized = causes.any { it is UnrecognizedInputFormatException }
+                if (isLive && unrecognized && status == null && !triedHls) {
+                    triedHls = true
+                    val contentType = loadFailure?.responseHeaders?.entries
+                        ?.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value?.firstOrNull()
+                    val retryUrl = PlaybackSourcePolicy.liveHlsRetry(
+                        request.resolvedUrl, request.liveHlsFallbackUrl, loadFailure?.uri?.toString(), contentType
+                    )
+                    if (retryUrl != null) {
+                        Log.i("OzOTVPlayback", "Retrying an unrecognized live response as HLS")
+                        playerError = null
+                        isBuffering = true
+                        prepareMedia(retryUrl, asHls = true, playWhenReady = exoPlayer.playWhenReady)
+                        return
+                    }
+                }
+
+                val invalidFormat = unrecognized || error.errorCode in setOf(
+                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+                    PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE
+                )
                 isBuffering = false
-                playerError = error.localizedMessage ?: "Stream playback interrupted"
+                playerError = PlaybackSourcePolicy.failure(status, invalidFormat)
+                Log.w("OzOTVPlayback", "Playback failed: ${error.errorCodeName}${status?.let { " (HTTP $it)" }.orEmpty()}")
                 errorGeneration += 1
             }
         }
+        exoPlayer.addAnalyticsListener(analyticsListener)
         exoPlayer.addListener(listener)
+        updatePiPReadiness()
         currentTracks = exoPlayer.currentTracks
         onDispose {
             viewModel.recordPlaybackProgress(
@@ -312,19 +424,21 @@ fun PlayerScreen(
                 forcePersist = true
             )
             exoPlayer.removeListener(listener)
+            exoPlayer.removeAnalyticsListener(analyticsListener)
         }
     }
 
     // Smart exponential-backoff reconnect (1.5s -> 3s -> 6s) keyed on errorGeneration so an in-flight retry
     // is never interrupted prematurely by a second scheduled prepare().
-    LaunchedEffect(errorGeneration) {
-        if (errorGeneration > 0 && playerError != null && reconnectAttempt < 3) {
+    LaunchedEffect(request.resolvedUrl, errorGeneration, playbackBlocked) {
+        if (!playbackBlocked && errorGeneration > 0 && playerError?.retryable == true && reconnectAttempt < 3) {
             val backoffMs = when (reconnectAttempt) {
                 0 -> 1500L
                 1 -> 3000L
                 else -> 6000L
             }
             delay(backoffMs)
+            if (!canPlay() || playerError?.retryable != true) return@LaunchedEffect
             reconnectAttempt += 1
             isBuffering = true
             exoPlayer.prepare()
@@ -388,7 +502,7 @@ fun PlayerScreen(
             .focusRequester(playerFocusRequester)
             .focusTarget()
             .onPreviewKeyEvent { keyEvent ->
-                if (keyEvent.type != KeyEventType.KeyDown || isLocked || audioOnlyMode) {
+                if (keyEvent.type != KeyEventType.KeyDown || isLocked || audioOnlyMode || inPictureInPicture) {
                     return@onPreviewKeyEvent false
                 }
                 when (keyEvent.key) {
@@ -456,7 +570,10 @@ fun PlayerScreen(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         useController = false
-                        player = exoPlayer
+                        videoSurface = this
+                        val allowVideo = viewModel.canShowVideoNow()
+                        player = if (allowVideo) exoPlayer else null
+                        visibility = if (allowVideo) View.VISIBLE else View.INVISIBLE
                         layoutParams = FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
@@ -466,8 +583,30 @@ fun PlayerScreen(
                 update = { view ->
                     view.resizeMode = resizeMode
                     view.keepScreenOn = isPlaying
+                },
+                onRelease = { view ->
+                    view.player = null
+                    if (videoSurface === view) videoSurface = null
                 }
             )
+        }
+
+        if (inPictureInPicture) return@Box
+
+        if (playbackBlocked) {
+            Column(
+                modifier = Modifier.align(Alignment.Center).safeDrawingPadding().padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text("Playback paused until Park is confirmed", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    if (state.vehicleGear == VehicleGear.UNKNOWN) "OzOTV cannot verify the vehicle gear."
+                    else "Video is only available in Park. Automatic driving audio is off."
+                )
+                CarSecondaryButton(text = "Close", onClick = { viewModel.closePlayback() })
+            }
+            return@Box
         }
 
         // Audio-Only Drive Mode Calm Surface
@@ -498,17 +637,20 @@ fun PlayerScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(Icons.Rounded.DirectionsCar, contentDescription = null, tint = palette.warning)
-                            Text("Audio-Only Drive Mode · Video Paused for Safety", color = palette.textPrimary)
+                            Text(
+                                if (state.isCarHardware && state.vehicleGear == VehicleGear.UNKNOWN) "Audio only · Park could not be verified"
+                                else "Audio only · Video is off",
+                                color = palette.textPrimary
+                            )
                         }
                     }
-                    CarPrimaryButton(
-                        text = "Parked · Show Video",
-                        icon = Icons.Rounded.PlayArrow,
-                        onClick = {
-                            audioOnlyMode = false
-                            viewModel.setDrivingAudioOnlyMode(false)
-                        }
-                    )
+                    if (state.isVideoParked) {
+                        CarPrimaryButton(
+                            text = "Show Video",
+                            icon = Icons.Rounded.PlayArrow,
+                            onClick = { viewModel.setDrivingAudioOnlyMode(false) }
+                        )
+                    }
                 }
 
                 Column(
@@ -571,7 +713,6 @@ fun PlayerScreen(
                     }
                 }
             }
-            return
         }
 
         // Buffering indicator
@@ -598,12 +739,12 @@ fun PlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        if (reconnectAttempt < 3) "Reconnecting (${reconnectAttempt + 1}/3)..." else "Stream Interrupted",
+                        if (playerError?.retryable == true && reconnectAttempt < 3) "Reconnecting (${reconnectAttempt + 1}/3)..." else "Stream Interrupted",
                         style = MaterialTheme.typography.titleLarge,
                         color = palette.textPrimary
                     )
                     Text(
-                        playerError ?: "",
+                        playerError?.message.orEmpty(),
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textSecondary
                     )
@@ -616,7 +757,7 @@ fun PlayerScreen(
                                 reconnectAttempt = 0
                                 isBuffering = true
                                 exoPlayer.prepare()
-                                exoPlayer.playWhenReady = true
+                                exoPlayer.playWhenReady = canPlay()
                             }
                         )
                         CarSecondaryButton(
@@ -629,7 +770,7 @@ fun PlayerScreen(
         }
 
         // Screen-locked minimal unlock button
-        if (isLocked && showControls) {
+        if (isLocked && showControls && !audioOnlyMode) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -645,7 +786,7 @@ fun PlayerScreen(
 
         // Main Car HUD Overlay
         AnimatedVisibility(
-            visible = showControls && !isLocked,
+            visible = showControls && !isLocked && !audioOnlyMode,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -734,10 +875,7 @@ fun PlayerScreen(
                         CarSecondaryButton(
                             text = "Audio-Only",
                             icon = Icons.Rounded.Headphones,
-                            onClick = {
-                                audioOnlyMode = true
-                                viewModel.setDrivingAudioOnlyMode(true)
-                            }
+                            onClick = { viewModel.setDrivingAudioOnlyMode(true) }
                         )
                         CarSecondaryButton(
                             text = "Options",

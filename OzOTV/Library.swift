@@ -1,5 +1,7 @@
+import CryptoKit
 import Foundation
 import ImageIO
+import OSLog
 import Security
 
 nonisolated enum LibrarySection: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
@@ -253,31 +255,74 @@ nonisolated struct ProviderCategory: Identifiable, Codable, Hashable, Sendable {
         try container.encode(id, forKey: .id)
         try container.encode(name, forKey: .name)
     }
+
+    static func distinctIDs(_ categories: [Self]) -> [Self] {
+        var seen: Set<String> = []
+        return categories.filter { seen.insert($0.id).inserted }
+    }
 }
 
 nonisolated struct CachedLibrarySnapshot: Codable, Sendable {
-    let accountKey: String
+    var accountKey: String
     let savedAt: Date
     let live: [StreamItem]
     let movies: [StreamItem]
     let series: [StreamItem]
-    let liveCategories: [ProviderCategory]
-    let movieCategories: [ProviderCategory]
-    let seriesCategories: [ProviderCategory]
+    var liveCategories: [ProviderCategory]
+    var movieCategories: [ProviderCategory]
+    var seriesCategories: [ProviderCategory]
+    var embeddedEPGURL: URL? = nil
+
+    mutating func removeDuplicateCategoryIDs() {
+        liveCategories = ProviderCategory.distinctIDs(liveCategories)
+        movieCategories = ProviderCategory.distinctIDs(movieCategories)
+        seriesCategories = ProviderCategory.distinctIDs(seriesCategories)
+    }
 }
 
 nonisolated enum LibraryCacheStore {
-    private static let fileName = "ozotv-library-cache-v1.json"
+    private static let legacyFileName = "ozotv-library-cache-v1.json"
+    private static let filePrefix = "ozotv-library-cache-"
+    private static let fileSuffix = ".json"
+
+    /// Normalizes only case-insensitive URL components (scheme & host), preserving path and query case
+    /// so case-sensitive playlist URLs like `/Playlist.m3u` and `/playlist.m3u` stay distinct.
+    static func normalizeServerURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard var comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme,
+              let host = comps.host else {
+            return trimmed
+        }
+        comps.scheme = scheme.lowercased()
+        comps.host = host.lowercased()
+        if comps.path == "/" {
+            comps.path = ""
+        }
+        return comps.string ?? trimmed
+    }
 
     static func accountKey(server: String, username: String) -> String {
-        let normServer = server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normServer = normalizeServerURL(server)
         let normUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return "\(normServer)|\(normUser)"
     }
 
+    private static func scopedFileName(forAccountKey accountKey: String) -> String {
+        let digest = SHA256.hash(data: Data(accountKey.utf8))
+        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "\(filePrefix)\(hex)\(fileSuffix)"
+    }
+
     static func cacheFileURL(in directory: URL? = nil) -> URL? {
         let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-        return base?.appendingPathComponent(fileName)
+        return base?.appendingPathComponent(legacyFileName)
+    }
+
+    static func cacheFileURL(forAccountKey accountKey: String, in directory: URL? = nil) -> URL? {
+        let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        return base?.appendingPathComponent(scopedFileName(forAccountKey: accountKey))
     }
 
     static func isFresh(savedAt: Date, refreshIntervalHours: Int, now: Date = .now) -> Bool {
@@ -288,26 +333,68 @@ nonisolated enum LibraryCacheStore {
     }
 
     static func load(forAccountKey accountKey: String, directory: URL? = nil) -> CachedLibrarySnapshot? {
-        guard let url = cacheFileURL(in: directory),
-              let data = try? Data(contentsOf: url),
-              let snapshot = try? JSONDecoder().decode(CachedLibrarySnapshot.self, from: data),
+        if let scopedURL = cacheFileURL(forAccountKey: accountKey, in: directory),
+           let data = try? Data(contentsOf: scopedURL),
+           var snapshot = try? JSONDecoder().decode(CachedLibrarySnapshot.self, from: data),
+           snapshot.accountKey == accountKey {
+            snapshot.removeDuplicateCategoryIDs()
+            return snapshot
+        }
+
+        // Fallback & one-time migration from legacy single-file cache
+        guard let legacyURL = cacheFileURL(in: directory),
+              let data = try? Data(contentsOf: legacyURL),
+              var snapshot = try? JSONDecoder().decode(CachedLibrarySnapshot.self, from: data),
               snapshot.accountKey == accountKey else {
             return nil
         }
+        snapshot.removeDuplicateCategoryIDs()
+        save(snapshot, directory: directory)
+        try? FileManager.default.removeItem(at: legacyURL)
+        return snapshot
+    }
+
+    static func load(for credentials: ProviderCredentials, directory: URL? = nil) -> CachedLibrarySnapshot? {
+        let accountKey = ProviderScopeKey.cacheAccountKey(from: credentials)
+        if let snapshot = load(forAccountKey: accountKey, directory: directory) {
+            return snapshot
+        }
+        guard let alias = ProviderScopeKey.defaultPortAlias(from: credentials),
+              var snapshot = load(forAccountKey: alias.cacheKey, directory: directory) else { return nil }
+        snapshot.accountKey = accountKey
+        save(snapshot, directory: directory)
         return snapshot
     }
 
     static func save(_ snapshot: CachedLibrarySnapshot, directory: URL? = nil) {
-        guard let url = cacheFileURL(in: directory),
+        guard let url = cacheFileURL(forAccountKey: snapshot.accountKey, in: directory),
               let data = try? JSONEncoder().encode(snapshot) else {
             return
         }
         try? data.write(to: url, options: .atomic)
     }
 
+    static func clear(forAccountKey accountKey: String, directory: URL? = nil) {
+        if let scopedURL = cacheFileURL(forAccountKey: accountKey, in: directory) {
+            try? FileManager.default.removeItem(at: scopedURL)
+        }
+        if let legacyURL = cacheFileURL(in: directory),
+           let data = try? Data(contentsOf: legacyURL),
+           let snapshot = try? JSONDecoder().decode(CachedLibrarySnapshot.self, from: data),
+           snapshot.accountKey == accountKey {
+            try? FileManager.default.removeItem(at: legacyURL)
+        }
+    }
+
     static func clear(directory: URL? = nil) {
-        guard let url = cacheFileURL(in: directory) else { return }
-        try? FileManager.default.removeItem(at: url)
+        let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        guard let base else { return }
+        if let files = try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) {
+            for file in files where file.lastPathComponent.hasPrefix(filePrefix) && file.lastPathComponent.hasSuffix(fileSuffix) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+        try? FileManager.default.removeItem(at: base.appendingPathComponent(legacyFileName))
     }
 }
 
@@ -352,6 +439,11 @@ nonisolated enum MediaInfoDiskCache {
         let env = Envelope(order: keptKeys, entries: trimmed)
         guard let data = try? JSONEncoder().encode(env) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    static func clear(directory: URL? = nil) {
+        guard let url = cacheFileURL(in: directory) else { return }
+        try? FileManager.default.removeItem(at: url)
     }
 }
 
@@ -416,6 +508,13 @@ nonisolated enum RecommendationFatigueStore {
         var records = loadRecords(profilePrefix: profilePrefix, defaults: defaults)
         guard records.removeValue(forKey: entryID) != nil else { return }
         saveRecords(records, profilePrefix: profilePrefix, defaults: defaults)
+    }
+
+    static func clearAll(
+        profilePrefix: String = "",
+        defaults: UserDefaults = .standard
+    ) {
+        defaults.removeObject(forKey: profilePrefix + storageKey)
     }
 
     private static func loadRecords(profilePrefix: String, defaults: UserDefaults) -> [String: Record] {
@@ -523,6 +622,10 @@ nonisolated struct SeriesDetails: Decodable, Sendable {
         seasons.first { season in
             (episodes[season] ?? []).contains { $0.id == episodeID }
         }
+    }
+
+    func episode(matching saved: StreamItem) -> StreamItem? {
+        allEpisodes.first { $0.id == saved.id || (saved.streamID != nil && $0.streamID == saved.streamID) }
     }
 }
 
@@ -1064,16 +1167,18 @@ nonisolated enum MediaInfoParser {
     static func decodeScreenwiseSearch(
         from data: Data,
         preferredIMDbID: String? = nil,
-        preferredType: String = "movie"
+        preferredType: String = "movie",
+        requireIMDbIDMatch: Bool = false
     ) -> ScreenwiseSearchHit? {
         guard let envelope = try? JSONDecoder().decode(ScreenwiseSearchEnvelope.self, from: data),
               let results = envelope.results, !results.isEmpty else {
             return nil
         }
-        let chosen = results.first { result in
+        let exact = results.first { result in
             guard let preferredIMDbID, !preferredIMDbID.isEmpty else { return false }
             return result.media?.externalIds?.imdbId == preferredIMDbID
-        } ?? results.first(where: { $0.media?.type == preferredType }) ?? results.first
+        }
+        let chosen = requireIMDbIDMatch ? exact : (exact ?? results.first(where: { $0.media?.type == preferredType }) ?? results.first)
         guard let slug = nonEmpty(chosen?.media?.slug) else { return nil }
         return ScreenwiseSearchHit(slug: slug, watchFor: nonEmpty(chosen?.media?.wise?.watchFor))
     }
@@ -1316,6 +1421,47 @@ nonisolated enum PlaybackQueue {
         let nextIndex = queue.index(after: index)
         let next = nextIndex < queue.endIndex ? queue[nextIndex] : nil
         return (previous, next)
+    }
+}
+
+nonisolated enum IOSWatchLayout {
+    case inline
+    case portraitFullscreen
+    case landscapeFullscreen
+
+    var isFullscreen: Bool { self != .inline }
+
+    enum VideoSwipe {
+        case enterLandscape
+        case pictureInPicture
+    }
+
+    func videoSwipe(horizontal: CGFloat, vertical: CGFloat) -> VideoSwipe? {
+        guard abs(vertical) > 1.25 * abs(horizontal) else { return nil }
+        if vertical >= 70 { return .pictureInPicture }
+        if vertical <= -65 && self != .landscapeFullscreen { return .enterLandscape }
+        return nil
+    }
+
+    struct DetailsPull {
+        static let threshold: CGFloat = -40
+        private var startedAtTop = false
+        private var crossedThreshold = false
+
+        mutating func begin(at offset: CGFloat) {
+            startedAtTop = offset <= 1
+            crossedThreshold = false
+        }
+
+        mutating func crossedTopOverscroll() {
+            if startedAtTop { crossedThreshold = true }
+        }
+
+        mutating func finish(at offset: CGFloat) -> Bool {
+            let expand = startedAtTop && offset <= 0 && (crossedThreshold || offset <= Self.threshold)
+            self = DetailsPull()
+            return expand
+        }
     }
 }
 
@@ -1695,7 +1841,7 @@ nonisolated enum WatchLaterList {
 }
 
 nonisolated struct DownloadedMediaItem: Identifiable, Codable, Hashable, Sendable {
-    let id: String
+    var id: String
     let section: LibrarySection
     var item: StreamItem
     var parentSeries: StreamItem?
@@ -1704,6 +1850,53 @@ nonisolated struct DownloadedMediaItem: Identifiable, Codable, Hashable, Sendabl
     var artworkFileName: String?
     var fileSizeBytes: Int64
     var downloadedAt: Date
+    var providerScopeKey: String? = nil
+    var isDetachedOffline: Bool = false
+
+    init(
+        id: String,
+        section: LibrarySection,
+        item: StreamItem,
+        parentSeries: StreamItem? = nil,
+        seasonNumber: String? = nil,
+        fileName: String,
+        artworkFileName: String? = nil,
+        fileSizeBytes: Int64,
+        downloadedAt: Date,
+        providerScopeKey: String? = nil,
+        isDetachedOffline: Bool = false
+    ) {
+        self.id = id
+        self.section = section
+        self.item = item
+        self.parentSeries = parentSeries
+        self.seasonNumber = seasonNumber
+        self.fileName = fileName
+        self.artworkFileName = artworkFileName
+        self.fileSizeBytes = fileSizeBytes
+        self.downloadedAt = downloadedAt
+        self.providerScopeKey = providerScopeKey
+        self.isDetachedOffline = isDetachedOffline
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, section, item, parentSeries, seasonNumber, fileName, artworkFileName, fileSizeBytes, downloadedAt, providerScopeKey, isDetachedOffline
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        section = try c.decode(LibrarySection.self, forKey: .section)
+        item = try c.decode(StreamItem.self, forKey: .item)
+        parentSeries = try c.decodeIfPresent(StreamItem.self, forKey: .parentSeries)
+        seasonNumber = try c.decodeIfPresent(String.self, forKey: .seasonNumber)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        artworkFileName = try c.decodeIfPresent(String.self, forKey: .artworkFileName)
+        fileSizeBytes = try c.decode(Int64.self, forKey: .fileSizeBytes)
+        downloadedAt = try c.decode(Date.self, forKey: .downloadedAt)
+        providerScopeKey = try c.decodeIfPresent(String.self, forKey: .providerScopeKey)
+        isDetachedOffline = try c.decodeIfPresent(Bool.self, forKey: .isDetachedOffline) ?? false
+    }
 
     var displayTitle: String {
         if section == .series, let parent = parentSeries {
@@ -1719,6 +1912,47 @@ nonisolated struct DownloadedMediaItem: Identifiable, Codable, Hashable, Sendabl
 
     static func entryID(section: LibrarySection, itemID: String) -> String {
         "\(section.id)-\(itemID)"
+    }
+
+    /// Removes all provider-scoped stream URLs, panel IDs, and remote artwork URLs while keeping
+    /// the local offline file, local cached artwork, and display title intact.
+    /// Marks the item detached so it can never hijack a colliding item ID from a different provider.
+    func strippingProviderLinks() -> DownloadedMediaItem {
+        func sanitize(_ src: StreamItem, offlineID: String) -> StreamItem {
+            StreamItem(
+                id: offlineID,
+                name: src.name,
+                streamID: nil,
+                categoryID: nil,
+                containerExtension: src.containerExtension,
+                episodeNumber: src.episodeNumber,
+                directSource: nil,
+                artwork: nil,
+                backdrop: nil,
+                rating: src.rating,
+                addedTimestamp: src.addedTimestamp,
+                releaseYear: src.releaseYear,
+                genreText: src.genreText,
+                country: src.country,
+                epgChannelID: nil,
+                tvArchive: nil,
+                tvArchiveDurationDays: nil,
+                catchupSourceTemplate: nil
+            )
+        }
+        var copy = self
+        let detachedID = id.hasPrefix("offline-") ? id : "offline-\(id)"
+        let offlineItemID = item.id.hasPrefix("offline-") ? item.id : "offline-\(id)"
+        copy.id = detachedID
+        copy.item = sanitize(item, offlineID: offlineItemID)
+        copy.parentSeries = parentSeries.map { p in
+            // Use a stable show-level offline ID derived from the series ID so downloaded episodes of the same show stay grouped in playback queues
+            let offlineParentID = p.id.hasPrefix("offline-series-") ? p.id : "offline-series-\(p.id)"
+            return sanitize(p, offlineID: offlineParentID)
+        }
+        copy.providerScopeKey = nil
+        copy.isDetachedOffline = true
+        return copy
     }
 }
 
@@ -1774,6 +2008,24 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
     var seasonNumber: String?
     var resumeSeconds: Double = 0
     var hubID: String? = nil
+    var providerScopeKey: String? = nil
+
+    var isQuickNavigation: Bool {
+        switch action {
+        case .playSomething, .openTVGuide, .openSearch, .openHub, .openSection:
+            return true
+        case .play, .openMovie, .openSeries:
+            return false
+        }
+    }
+
+    /// Ensures item-backed Top Shelf deep links from a previous provider can never open or play after a switch.
+    func isValidForProvider(scopeKey activeScopeKey: String) -> Bool {
+        if isQuickNavigation { return true }
+        guard !activeScopeKey.isEmpty else { return false }
+        guard let stamped = providerScopeKey, !stamped.isEmpty else { return false }
+        return stamped == activeScopeKey
+    }
 
     static func makeQuickURL(action: Action, section: LibrarySection? = nil, hubID: String? = nil) -> URL? {
         var components = URLComponents()
@@ -1814,7 +2066,8 @@ nonisolated struct TopShelfPlayPayload: Codable, Hashable, Sendable {
             episode: episode.map(slim),
             seasonNumber: seasonNumber,
             resumeSeconds: resumeSeconds,
-            hubID: hubID
+            hubID: hubID,
+            providerScopeKey: providerScopeKey
         )
         guard let data = try? JSONEncoder().encode(compact) else { return nil }
         let base64 = data.base64EncodedString()
@@ -2086,6 +2339,7 @@ nonisolated enum TopShelfCurator {
         restrictToFamilySafe: Bool = false,
         tasteProfile: TasteProfile = .default,
         newEpisodeHints: [TopShelfNewEpisodeHint] = [],
+        providerScopeKey: String? = nil,
         now: Date = .now
     ) -> TopShelfCuratedResult {
         var entries: [TopShelfEntry] = []
@@ -2167,7 +2421,12 @@ nonisolated enum TopShelfCurator {
             guard seenContinueIDs.insert(entryID).inserted else { continue }
             seenIDs.insert(entryID)
             _ = reserveTitle(seriesItem.name)
-            let payload = TopShelfPlayPayload(action: .openSeries, section: .series, item: seriesItem)
+            let payload = TopShelfPlayPayload(
+                action: .openSeries,
+                section: .series,
+                item: seriesItem,
+                providerScopeKey: providerScopeKey
+            )
             guard let primaryURL = payload.makeURL() else { continue }
             let catName = categoryName(for: seriesItem, in: .series)
             entries.append(
@@ -2209,14 +2468,15 @@ nonisolated enum TopShelfCurator {
                 item: entry.item,
                 episode: entry.episode,
                 seasonNumber: entry.seasonNumber,
-                resumeSeconds: entry.resumeSeconds
+                resumeSeconds: entry.resumeSeconds,
+                providerScopeKey: providerScopeKey
             )
             guard let playURL = payload.makeURL() else { continue }
             let displayURL: URL? = switch entry.section {
             case .series:
-                TopShelfPlayPayload(action: .openSeries, section: .series, item: entry.item).makeURL()
+                TopShelfPlayPayload(action: .openSeries, section: .series, item: entry.item, providerScopeKey: providerScopeKey).makeURL()
             case .movies:
-                TopShelfPlayPayload(action: .openMovie, section: .movies, item: entry.item).makeURL()
+                TopShelfPlayPayload(action: .openMovie, section: .movies, item: entry.item, providerScopeKey: providerScopeKey).makeURL()
             case .live:
                 nil
             }
@@ -2287,7 +2547,7 @@ nonisolated enum TopShelfCurator {
             guard seenLiveIDs.insert(cand.id).inserted else { continue }
             seenIDs.insert(cand.id)
             _ = reserveTitle(cand.item.name)
-            let payload = TopShelfPlayPayload(action: .play, section: .live, item: cand.item)
+            let payload = TopShelfPlayPayload(action: .play, section: .live, item: cand.item, providerScopeKey: providerScopeKey)
             guard let primaryURL = payload.makeURL() else { continue }
             let catName = categoryName(for: cand.item, in: .live)
             let tags = TopShelfEntry.inferQualityTags(from: cand.item.name)
@@ -2325,7 +2585,7 @@ nonisolated enum TopShelfCurator {
             seenIDs.insert(saved.id)
             _ = reserveTitle(saved.item.name)
             let action: TopShelfPlayPayload.Action = saved.section == .series ? .openSeries : .openMovie
-            let payload = TopShelfPlayPayload(action: action, section: saved.section, item: saved.item)
+            let payload = TopShelfPlayPayload(action: action, section: saved.section, item: saved.item, providerScopeKey: providerScopeKey)
             guard let primaryURL = payload.makeURL() else { continue }
             let streamURL = saved.section == .series ? nil : playbackURLProvider(saved.item, saved.section)
             let catName = categoryName(for: saved.item, in: saved.section)
@@ -2364,11 +2624,11 @@ nonisolated enum TopShelfCurator {
             seenIDs.insert(fav.id)
             _ = reserveTitle(fav.item.name)
             let action: TopShelfPlayPayload.Action = fav.section == .series ? .openSeries : .play
-            let payload = TopShelfPlayPayload(action: action, section: fav.section, item: fav.item)
+            let payload = TopShelfPlayPayload(action: action, section: fav.section, item: fav.item, providerScopeKey: providerScopeKey)
             guard let primaryURL = payload.makeURL() else { continue }
             let displayURL: URL? = switch fav.section {
             case .series: primaryURL
-            case .movies: TopShelfPlayPayload(action: .openMovie, section: .movies, item: fav.item).makeURL()
+            case .movies: TopShelfPlayPayload(action: .openMovie, section: .movies, item: fav.item, providerScopeKey: providerScopeKey).makeURL()
             case .live: nil
             }
             let streamURL = fav.section == .series ? nil : playbackURLProvider(fav.item, fav.section)
@@ -2512,11 +2772,11 @@ nonisolated enum TopShelfCurator {
         func makeFeaturedEntry(for candidate: StreamItem, in section: LibrarySection, reason: String? = nil) -> TopShelfEntry? {
             let entryID = "\(section.id)-\(candidate.id)"
             let action: TopShelfPlayPayload.Action = section == .series ? .openSeries : .play
-            let payload = TopShelfPlayPayload(action: action, section: section, item: candidate)
+            let payload = TopShelfPlayPayload(action: action, section: section, item: candidate, providerScopeKey: providerScopeKey)
             guard let primaryURL = payload.makeURL() else { return nil }
             let displayURL: URL? = section == .series
                 ? primaryURL
-                : TopShelfPlayPayload(action: .openMovie, section: .movies, item: candidate).makeURL()
+                : TopShelfPlayPayload(action: .openMovie, section: .movies, item: candidate, providerScopeKey: providerScopeKey).makeURL()
             let streamURL = section == .series ? nil : playbackURLProvider(candidate, section)
             let catName = categoryName(for: candidate, in: section)
             let tags = TopShelfEntry.inferQualityTags(from: candidate.name)
@@ -2701,11 +2961,23 @@ nonisolated struct TopShelfSnapshot: Codable, Hashable, Sendable {
     var languageCode: String? = nil
     var isKidsProfile: Bool? = nil
     var showSmartRecommendations: Bool? = nil
+    var showTVGuide: Bool? = nil
+    var providerScopeKey: String? = nil
 }
 
 nonisolated enum SharedTopShelfStore {
     private static let service = "com.sakromera.ozotv.topshelf"
     private static let account = "snapshot.v1"
+
+    static func clear() {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecAttrSynchronizable: kCFBooleanFalse!
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
 
     static func save(_ snapshot: TopShelfSnapshot) {
         let query: [CFString: Any] = [
@@ -2765,8 +3037,17 @@ nonisolated enum SharedTopShelfStore {
     }
 
     /// Deterministically merges previously verified HTTPS artwork into newly curated entries so progress ticks or relaunches never revert to raw `http://` URLs.
-    static func carryForwardVerifiedArtwork(into entries: [TopShelfEntry], from previous: TopShelfSnapshot?) -> [TopShelfEntry] {
+    /// Never carries artwork across different providers when `expectedProviderScopeKey` is provided.
+    static func carryForwardVerifiedArtwork(
+        into entries: [TopShelfEntry],
+        from previous: TopShelfSnapshot?,
+        expectedProviderScopeKey: String? = nil
+    ) -> [TopShelfEntry] {
         guard let previous, !previous.items.isEmpty else { return entries }
+        if let expected = expectedProviderScopeKey, !expected.isEmpty,
+           previous.providerScopeKey != expected {
+            return entries
+        }
         let prevByID = Dictionary(previous.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return entries.map { entry in
             guard let old = prevByID[entry.id] else { return entry }
@@ -3207,6 +3488,161 @@ actor TopShelfArtworkResolver {
     }
 }
 
+nonisolated struct ProviderHTTPStatusError: Error, Sendable {
+    let statusCode: Int
+    var retryAt: Date? = nil
+
+    static func permitsCatalogCache(after error: Error, allowEmptyCatalog: Bool) -> Bool {
+        if let status = (error as? Self)?.statusCode {
+            return status == 408 || status == 429 || (500..<600).contains(status)
+        }
+        switch (error as? URLError)?.code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .networkConnectionLost, .notConnectedToInternet:
+            return true
+        case .cannotParseResponse:
+            return allowEmptyCatalog
+        default:
+            return false
+        }
+    }
+
+    static func validate(_ response: URLResponse, reportStatus: Bool, now: Date = .now) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if reportStatus {
+                let retry = http.statusCode == 429
+                    ? retryDeadline(from: http.value(forHTTPHeaderField: "Retry-After"), now: now)
+                    : nil
+                throw Self(statusCode: http.statusCode, retryAt: retry)
+            }
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    private static func retryDeadline(from header: String?, now: Date) -> Date {
+        guard let value = header?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return now.addingTimeInterval(60)
+        }
+        if let seconds = Int(value), seconds >= 0 {
+            return now.addingTimeInterval(TimeInterval(max(seconds, 1)))
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.twoDigitStartDate = formatter.calendar.date(byAdding: .year, value: -50, to: now)
+        let dateText = value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        for format in ["EEE, dd MMM yyyy HH:mm:ss 'GMT'", "EEEE, dd-MMM-yy HH:mm:ss 'GMT'", "EEE MMM d HH:mm:ss yyyy"] {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: dateText) {
+                return max(date, now.addingTimeInterval(1))
+            }
+        }
+        return now.addingTimeInterval(60)
+    }
+
+    func episodeListMessage(language: AppLanguage) -> String {
+        if let retryAt {
+            let time = retryAt.formatted(.dateTime.month().day().hour().minute().second().locale(Locale(identifier: language.localeIdentifier)))
+            return L10n.format("The provider is limiting episode requests (HTTP 429). Try again after {1}.", time, language: language)
+        }
+        return L10n.format("Could not load episodes (HTTP {1}).", "\(statusCode)", language: language)
+    }
+}
+
+@MainActor
+final class ProviderEpisodeRequests {
+    private static let keyPrefix = "ozotv.episodeList.retryAt.v1."
+
+    private struct Key: Hashable, Sendable {
+        let scope: String
+        let seriesID: String
+        let generation: Int
+    }
+
+    private struct Request {
+        let id = UUID()
+        let task: Task<SeriesDetails, Error>
+        var clients: Set<UUID>
+    }
+
+    private let defaults: UserDefaults
+    private var requests: [Key: Request] = [:]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    static func retryAt(for scope: String, defaults: UserDefaults = .standard, now: Date = .now) -> Date? {
+        guard !scope.isEmpty else { return nil }
+        let key = keyPrefix + scope
+        guard let date = defaults.object(forKey: key) as? Date else { return nil }
+        guard date > now else {
+            defaults.removeObject(forKey: key)
+            return nil
+        }
+        return date
+    }
+
+    func load(
+        scope: String,
+        seriesID: String,
+        generation: Int,
+        fetch: @escaping @MainActor () async throws -> SeriesDetails
+    ) async throws -> SeriesDetails {
+        try Task.checkCancellation()
+        if let cooldown = Self.retryAt(for: scope, defaults: defaults) {
+            throw ProviderHTTPStatusError(statusCode: 429, retryAt: cooldown)
+        }
+        let key = Key(scope: scope, seriesID: seriesID, generation: generation)
+        let client = UUID()
+        let request: Request
+        if var inFlight = requests[key] {
+            inFlight.clients.insert(client)
+            request = inFlight
+        } else {
+            let task = Task { [defaults] in
+                try Task.checkCancellation()
+                if let cooldown = Self.retryAt(for: scope, defaults: defaults) {
+                    throw ProviderHTTPStatusError(statusCode: 429, retryAt: cooldown)
+                }
+                do {
+                    return try await fetch()
+                } catch let error as ProviderHTTPStatusError where error.statusCode == 429 {
+                    guard !scope.isEmpty, let newDeadline = error.retryAt else { throw error }
+                    let deadline = max(newDeadline, Self.retryAt(for: scope, defaults: defaults) ?? newDeadline)
+                    defaults.set(deadline, forKey: Self.keyPrefix + scope)
+                    throw ProviderHTTPStatusError(statusCode: 429, retryAt: deadline)
+                }
+            }
+            request = Request(task: task, clients: [client])
+        }
+        requests[key] = request
+        let requestID = request.id
+        defer { leave(key, requestID: requestID, client: client) }
+        return try await withTaskCancellationHandler {
+            let result = await request.task.result
+            try Task.checkCancellation()
+            return try result.get()
+        } onCancel: {
+            Task { @MainActor in
+                self.leave(key, requestID: requestID, client: client)
+            }
+        }
+    }
+
+    private func leave(_ key: Key, requestID: UUID, client: UUID) {
+        guard var request = requests[key], request.id == requestID, request.clients.remove(client) != nil else { return }
+        if request.clients.isEmpty {
+            requests[key] = nil
+            request.task.cancel()
+        } else {
+            requests[key] = request
+        }
+    }
+}
+
 nonisolated enum ProviderSourceType: String, Codable, Hashable, Sendable {
     case xtream
     case m3u
@@ -3277,7 +3713,8 @@ nonisolated struct ProviderCredentials: Codable, Equatable, Hashable, Sendable {
     var isComplete: Bool {
         let clean = normalized
         if clean.isM3U {
-            return !clean.server.isEmpty && (clean.server.hasPrefix("http://") || clean.server.hasPrefix("https://") || clean.server.hasPrefix("file://") || clean.server.hasPrefix("#EXTM3U"))
+            let prefix = clean.server.prefix(8).lowercased()
+            return prefix.hasPrefix("http://") || prefix.hasPrefix("https://") || prefix.hasPrefix("file://") || clean.server.hasPrefix("#EXTM3U")
         }
         return !clean.server.isEmpty && !clean.username.isEmpty && !clean.password.isEmpty
     }
@@ -3333,32 +3770,24 @@ nonisolated enum ProviderCredentialsStore {
         syncWithICloud: Bool = true,
         defaults: UserDefaults = .standard
     ) -> Bool {
-        setICloudSyncEnabled(syncWithICloud, defaults: defaults)
         let clean = credentials.normalized
         guard clean.isComplete else {
+            setICloudSyncEnabled(syncWithICloud, defaults: defaults)
             clear(defaults: defaults)
             return true
         }
         guard let data = try? JSONEncoder().encode(clean) else { return false }
 
-        var status: OSStatus
-        if syncWithICloud {
-            writeUbiquitous(data: data)
-            deleteAllKeychainCopies()
-            status = addKeychain(data: data, synchronizable: true)
-            if status != errSecSuccess {
-                status = addKeychain(data: data, synchronizable: false)
-            }
-        } else {
-            // Keep other devices' iCloud copy intact while storing strictly device-local credentials here
+        if syncWithICloud && writeKeychain(data: data, synchronizable: true) == errSecSuccess {
             deleteKeychainCopy(synchronizable: false)
-            status = addKeychain(data: data, synchronizable: false)
+        } else {
+            guard writeKeychain(data: data, synchronizable: false) == errSecSuccess else { return false }
+            if syncWithICloud { deleteKeychainCopy(synchronizable: true) }
         }
-        if status == errSecSuccess {
-            clearLegacy(from: defaults)
-            return true
-        }
-        return false
+        if syncWithICloud { writeUbiquitous(data: data) }
+        setICloudSyncEnabled(syncWithICloud, defaults: defaults)
+        clearLegacy(from: defaults)
+        return true
     }
 
     static func clear(defaults: UserDefaults = .standard) {
@@ -3415,18 +3844,22 @@ nonisolated enum ProviderCredentialsStore {
         return try? JSONDecoder().decode(ProviderCredentials.self, from: data)
     }
 
-    private static func addKeychain(data: Data, synchronizable: Bool) -> OSStatus {
+    private static func writeKeychain(data: Data, synchronizable: Bool) -> OSStatus {
         let accessibility: CFString = synchronizable
             ? kSecAttrAccessibleAfterFirstUnlock
             : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let attributes: [CFString: Any] = [
+        let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
             kSecAttrAccount: account,
-            kSecAttrSynchronizable: synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!,
-            kSecAttrAccessible: accessibility,
-            kSecValueData: data
+            kSecAttrSynchronizable: synchronizable ? kCFBooleanTrue! : kCFBooleanFalse!
         ]
+        let update: [CFString: Any] = [kSecValueData: data]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        guard status == errSecItemNotFound else { return status }
+        var attributes = query
+        attributes[kSecAttrAccessible] = accessibility
+        attributes[kSecValueData] = data
         return SecItemAdd(attributes as CFDictionary, nil)
     }
 
@@ -3497,6 +3930,41 @@ nonisolated enum ScrubCalculator {
 }
 
 nonisolated enum PhoneSetupHTTP {
+    static let maxRequestBytes = 16_384
+
+    enum Request {
+        case waiting
+        case invalid
+        case complete(method: String, target: String, body: String)
+    }
+
+    static func decodeRequest(_ bytes: Data) -> Request {
+        guard bytes.count <= maxRequestBytes else { return .invalid }
+        guard let separator = bytes.range(of: Data([13, 10, 13, 10])) else {
+            return bytes.count == maxRequestBytes ? .invalid : .waiting
+        }
+        guard let header = String(data: bytes[..<separator.lowerBound], encoding: .utf8) else { return .invalid }
+        let lines = header.components(separatedBy: "\r\n")
+        let requestLine = (lines.first ?? "").split(separator: " ")
+        guard requestLine.count == 3 else { return .invalid }
+        let method = String(requestLine[0])
+        let target = String(requestLine[1])
+        if method == "GET" { return .complete(method: method, target: target, body: "") }
+        guard method == "POST" else { return .invalid }
+        let lengths = lines.dropFirst().compactMap { line -> String? in
+            let parts = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, parts[0].lowercased() == "content-length" else { return nil }
+            return parts[1].trimmingCharacters(in: .whitespaces)
+        }
+        let remainingCapacity = maxRequestBytes - bytes.distance(from: bytes.startIndex, to: separator.upperBound)
+        guard lengths.count == 1, let length = lengths.first.flatMap(Int.init),
+              length > 0, length <= remainingCapacity else { return .invalid }
+        let bodyBytes = bytes[separator.upperBound...]
+        guard bodyBytes.count >= length else { return .waiting }
+        guard let body = String(data: bodyBytes.prefix(length), encoding: .utf8) else { return .invalid }
+        return .complete(method: method, target: target, body: body)
+    }
+
     static func extractQueryToken(fromRequestTarget target: String) -> String? {
         guard let components = URLComponents(string: "http://localhost\(target)") else { return nil }
         return components.queryItems?.first(where: { $0.name == "t" })?.value
@@ -3517,12 +3985,19 @@ nonisolated enum PhoneSetupHTTP {
 
     static func parseCredentials(fromFormBody body: String) -> ProviderCredentials? {
         let fields = parseFormFields(body)
+        if fields["sourceType"] == ProviderSourceType.m3u.rawValue {
+            let credentials = ProviderCredentials(server: fields["playlist"] ?? "", username: "", password: "", sourceType: .m3u).normalized
+            guard let scheme = URLComponents(string: credentials.server)?.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  SavedProviderDraft(credentials: credentials).issue(in: []) == nil else { return nil }
+            return credentials
+        }
         let creds = ProviderCredentials(
             server: fields["server"] ?? "",
             username: fields["username"] ?? "",
             password: fields["password"] ?? ""
         ).normalized
-        return creds.isComplete ? creds : nil
+        return SavedProviderDraft(credentials: creds).issue(in: []) == nil ? creds : nil
     }
 
     private static func decodeFormComponent(_ raw: String) -> String {
@@ -3537,13 +4012,33 @@ nonisolated enum PhoneSetupHTTP {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    static func renderHTMLPage(current: ProviderCredentials, saved: Bool, token: String) -> String {
+    static func renderHTMLPage(current: ProviderCredentials, saved: Bool, token: String, invalid: Bool = false) -> String {
         let escapedServer = htmlEscaped(current.server)
         let escapedUser = htmlEscaped(current.username)
         let escapedToken = htmlEscaped(token)
         let banner = saved
-            ? #"<div class="ok">Saved! Your Apple TV is connecting now. You can close this page.</div>"#
-            : ""
+            ? #"<div class="ok" role="status">Sent. Review and save the provider on your Apple TV.</div>"#
+            : invalid ? #"<div class="error" role="alert">Check the address and sign-in details, then try again.</div>"# : ""
+        let forms = """
+          <form method="POST" action="/save?t=\(escapedToken)">
+            <label for="server">Server URL</label>
+            <input id="server" name="server" type="url" autocomplete="url" placeholder="http://example.com:8080" value="\(escapedServer)" required>
+            <label for="username">Username</label>
+            <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" value="\(escapedUser)" required>
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password" autocomplete="current-password" required>
+            <button type="submit">Send login to Apple TV</button>
+          </form>
+          <details>
+            <summary>Use a playlist link instead</summary>
+            <form method="POST" action="/save?t=\(escapedToken)">
+              <input name="sourceType" type="hidden" value="m3u">
+              <label for="playlist">M3U / M3U8 link</label>
+              <input id="playlist" name="playlist" type="url" placeholder="https://example.com/list.m3u" required>
+              <button type="submit">Send playlist to Apple TV</button>
+            </form>
+          </details>
+        """
         return """
         <!doctype html>
         <html lang="en">
@@ -3560,22 +4055,16 @@ nonisolated enum PhoneSetupHTTP {
           input{width:100%;box-sizing:border-box;padding:13px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:#0c1018;color:#fff;font-size:16px;}
           button{width:100%;margin-top:22px;padding:14px;border:0;border-radius:12px;background:#148ea8;color:#fff;font-size:17px;font-weight:700;}
           .ok{padding:12px 14px;border-radius:12px;background:rgba(46,224,112,.16);border:1px solid rgba(46,224,112,.45);color:#7ef2a9;font-size:14px;font-weight:600;margin-bottom:16px;}
+          .error{color:#ffd2d2;margin-bottom:16px;}
+          details{margin-top:22px;}
         </style>
         </head>
         <body>
         <div class="card">
           <h1>OzOTV</h1>
-          <p>Enter or AutoFill your Xtream Codes provider details to send them directly to your Apple TV.</p>
+          <p>Enter the server login or playlist link from your TV service.</p>
           \(banner)
-          <form method="POST" action="/save?t=\(escapedToken)">
-            <label for="server">Server URL</label>
-            <input id="server" name="server" type="url" autocomplete="url" placeholder="http://example.com:8080" value="\(escapedServer)" required>
-            <label for="username">Username</label>
-            <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" value="\(escapedUser)" required>
-            <label for="password">Password</label>
-            <input id="password" name="password" type="password" autocomplete="current-password" required>
-            <button type="submit">Send to Apple TV</button>
-          </form>
+          \(saved ? "" : forms)
         </div>
         </body>
         </html>
@@ -4279,8 +4768,6 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
     var preferredAudioLanguage: String = "system"
     var preferredSubtitleLanguage: String = "off"
     var subtitleSize: String = "medium"
-    var livePreviewEnabled: Bool = true
-    var livePreviewMuted: Bool = true
     var liveCachingMs: Int = 1500
     var hudAutoHideSeconds: Int = 6
     var defaultPlaybackSpeed: Double = 1.0
@@ -4335,7 +4822,7 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case appLanguage, accentTheme, startScreen, defaultSortAlphabetically, showContinueWatchingOnHome
         case skipStepSeconds, defaultAspectRatio, preferredAudioLanguage
-        case preferredSubtitleLanguage, subtitleSize, livePreviewEnabled, livePreviewMuted, liveCachingMs
+        case preferredSubtitleLanguage, subtitleSize, liveCachingMs
         case hudAutoHideSeconds, defaultPlaybackSpeed, hardwareDecoding, audioDelayMs, sleepTimerMinutes
         case autoPlayNextEpisode
         case showMovieDetailsScreen, parentalPIN, maxMovieRating
@@ -4359,8 +4846,6 @@ nonisolated struct AppSettings: Codable, Equatable, Sendable {
         preferredAudioLanguage = (try? c.decode(String.self, forKey: .preferredAudioLanguage)) ?? "system"
         preferredSubtitleLanguage = (try? c.decode(String.self, forKey: .preferredSubtitleLanguage)) ?? "off"
         subtitleSize = (try? c.decode(String.self, forKey: .subtitleSize)) ?? "medium"
-        livePreviewEnabled = (try? c.decode(Bool.self, forKey: .livePreviewEnabled)) ?? true
-        livePreviewMuted = (try? c.decode(Bool.self, forKey: .livePreviewMuted)) ?? true
         liveCachingMs = (try? c.decode(Int.self, forKey: .liveCachingMs)) ?? 1500
         hudAutoHideSeconds = (try? c.decode(Int.self, forKey: .hudAutoHideSeconds)) ?? 6
         defaultPlaybackSpeed = (try? c.decode(Double.self, forKey: .defaultPlaybackSpeed)) ?? 1.0
@@ -4619,6 +5104,28 @@ nonisolated enum StreamReconnectPolicy {
     }
 }
 
+@MainActor
+final class StreamReconnectTimer {
+    private var task: Task<Void, Never>?
+
+    var isPending: Bool { task != nil }
+
+    func schedule(after delay: Duration, retry: @escaping @MainActor () -> Void) {
+        guard !isPending else { return }
+        task = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.task = nil
+            retry()
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+}
+
 // MARK: - Saved Multi-Provider Profiles
 
 nonisolated struct SavedProviderProfile: Identifiable, Codable, Hashable, Sendable {
@@ -4629,58 +5136,340 @@ nonisolated struct SavedProviderProfile: Identifiable, Codable, Hashable, Sendab
 
     static func profileID(for credentials: ProviderCredentials) -> String {
         let clean = credentials.normalized
-        return "\(clean.server.lowercased())|\(clean.username.lowercased())"
+        let isM3U = clean.isM3U
+        var server = clean.server
+        if var url = URLComponents(string: server),
+           let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            url.scheme = scheme
+            url.host = host
+            url.fragment = nil
+            if (scheme == "https" && url.port == 443) || (scheme == "http" && url.port == 80) {
+                url.port = nil
+            }
+            if !isM3U {
+                while url.percentEncodedPath.hasSuffix("/") { url.percentEncodedPath.removeLast() }
+            } else if url.percentEncodedPath == "/" {
+                url.percentEncodedPath = ""
+            }
+            server = url.string ?? server
+        }
+        let user = isM3U ? "" : clean.username
+        let key = "\(isM3U ? "m3u" : "xtream")|\(user.utf8.count):\(user)\(server)"
+        return SHA256.hash(data: Data(key.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
     static func defaultName(for credentials: ProviderCredentials) -> String {
         let clean = credentials.normalized
-        if let host = URL(string: clean.server)?.host, !host.isEmpty {
-            return host
+        if let url = URL(string: clean.server) {
+            if url.isFileURL { return url.lastPathComponent }
+            if let host = url.host, !host.isEmpty { return host }
         }
-        return clean.server
+        return clean.isM3U ? "M3U Playlist" : "Xtream Codes"
+    }
+
+    static func displayName(for credentials: ProviderCredentials, in profiles: [Self]) -> String {
+        let id = profileID(for: credentials)
+        if let name = profiles.first(where: { $0.id == id })?.name, !name.isEmpty {
+            return name
+        }
+        return defaultName(for: credentials)
+    }
+
+    var connectionLabel: String {
+        Self.connectionLabel(for: credentials)
+    }
+
+    static func connectionLabel(for credentials: ProviderCredentials) -> String {
+        let url = URLComponents(string: credentials.normalized.server)
+        let host = url?.host.flatMap { $0.isEmpty ? nil : $0 } ?? defaultName(for: credentials)
+        let hostAndPort = url?.port.map { "\(host):\($0)" } ?? host
+        let address = if let scheme = url?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            "\(scheme)://\(hostAndPort)"
+        } else {
+            hostAndPort
+        }
+        return credentials.isM3U
+            ? "M3U · \(address)"
+            : "Xtream · \(address) · \(credentials.username)"
+    }
+
+    func hasSameDetails(as other: Self) -> Bool {
+        id == other.id && name == other.name && credentials.normalized == other.credentials.normalized
+    }
+}
+
+nonisolated enum SavedProviderIssue: String, Error, Sendable {
+    case server = "Enter a server address that starts with http:// or https://."
+    case playlist = "Enter a playlist link that starts with http:// or https://, or import a playlist file."
+    case username = "Enter the username from your provider."
+    case password = "Enter the password from your provider."
+    case guide = "Check the TV guide links. Each must start with http:// or https://."
+    case duplicate = "This connection is already saved. Use Edit on its row to change it."
+    case limit = "You can save up to 12 providers. Remove one before adding another."
+    case stale = "This provider changed while you were editing. Cancel and open it again."
+    case syncConflict = "This provider has different details in iCloud. Turn off the pending sync change to keep using your local details."
+    case connection = "Could not connect. Check the address, sign-in details, and internet connection. No changes were saved."
+    case storage = "OzOTV could not save the provider. Try again."
+}
+
+nonisolated struct SavedProviderDraft: Equatable, Sendable {
+    let original: SavedProviderProfile?
+    var name: String
+    var credentials: ProviderCredentials
+
+    init(editing original: SavedProviderProfile? = nil, credentials: ProviderCredentials = .empty, name: String = "") {
+        self.original = original
+        self.name = original?.name ?? name
+        self.credentials = original?.credentials ?? credentials
+        if self.credentials.isM3U { self.credentials.sourceType = .m3u }
+    }
+
+    var connection: ProviderCredentials {
+        var clean = credentials.normalized
+        if clean.sourceType == .m3u {
+            clean.username = ""
+            clean.password = ""
+        }
+        return clean
+    }
+
+    var resolvedName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? SavedProviderProfile.defaultName(for: connection) : trimmed
+    }
+
+    func withConnection(_ incoming: ProviderCredentials, includeGuideSettings: Bool) -> Self {
+        var result = self
+        let guideURL = credentials.xmltvURL
+        let guideOffset = credentials.epgOffsetMinutes
+        result.credentials = incoming.normalized
+        if result.credentials.isM3U { result.credentials.sourceType = .m3u }
+        if !includeGuideSettings {
+            result.credentials.xmltvURL = guideURL
+            result.credentials.epgOffsetMinutes = guideOffset
+        }
+        return result
+    }
+
+    func issue(in profiles: [SavedProviderProfile]) -> SavedProviderIssue? {
+        let clean = connection
+        if clean.sourceType == .m3u {
+            let isLocal = URL(string: clean.server).map { $0.isFileURL && !$0.path.isEmpty } ?? false
+            guard Self.isWebURL(clean.server) || isLocal || clean.server.hasPrefix("#EXTM3U") else { return .playlist }
+        } else {
+            guard Self.isWebURL(clean.server) else { return .server }
+            guard !clean.username.isEmpty else { return .username }
+            guard !clean.password.isEmpty else { return .password }
+        }
+        let guideURLs = clean.xmltvURL.components(separatedBy: CharacterSet(charactersIn: ",;").union(.whitespacesAndNewlines))
+        if guideURLs.contains(where: { !$0.isEmpty && !Self.isWebURL($0) }) { return .guide }
+        let id = SavedProviderProfile.profileID(for: clean)
+        if let original, !profiles.contains(original) { return .stale }
+        if profiles.contains(where: { $0.id == id && $0.id != original?.id }) { return .duplicate }
+        if original == nil && profiles.count >= 12 { return .limit }
+        return nil
+    }
+
+    func applying(to profiles: [SavedProviderProfile]) throws(SavedProviderIssue) -> [SavedProviderProfile] {
+        if let issue = issue(in: profiles) { throw issue }
+        let clean = connection
+        let saved = SavedProviderProfile(
+            id: SavedProviderProfile.profileID(for: clean), name: resolvedName, credentials: clean, addedAt: .now
+        )
+        return [saved] + profiles.filter { $0.id != original?.id }
+    }
+
+    private static func isWebURL(_ raw: String) -> Bool {
+        guard raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let url = URLComponents(string: raw), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", let host = url.host, !host.isEmpty else { return false }
+        return url.port.map { (1...65535).contains($0) } ?? true
+    }
+}
+
+nonisolated enum SavedProviderRequest: Sendable {
+    case save(SavedProviderDraft)
+    case use(SavedProviderProfile)
+
+    var credentials: ProviderCredentials {
+        switch self {
+        case .save(let draft): draft.connection
+        case .use(let profile): profile.credentials
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .save(let draft): draft.resolvedName
+        case .use(let profile): profile.name
+        }
+    }
+
+    func appliesToSelection(_ current: ProviderCredentials) -> Bool {
+        if case .save(let draft) = self, let original = draft.original {
+            return current.isComplete && original.id == SavedProviderProfile.profileID(for: current)
+        }
+        return true
     }
 }
 
 nonisolated enum SavedProvidersStore {
     private static let localKey = "ozotv.savedProviders.v1"
     private static let ubiquitousKey = "ozotv.savedProviders.icloud.v1"
+    private static let deletedKey = "ozotv.savedProviders.deleted.v1"
+    private static let logger = Logger(subsystem: "com.sakromera.ozotv", category: "SavedProviders")
 
-    static func load(defaults: UserDefaults = .standard, includeICloud: Bool = true) -> [SavedProviderProfile] {
-        var merged: [String: SavedProviderProfile] = [:]
-        if let data = defaults.data(forKey: localKey),
-           let local = try? JSONDecoder().decode([SavedProviderProfile].self, from: data) {
-            for p in local { merged[p.id] = p }
-        }
-        if includeICloud && ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults) {
-            let store = NSUbiquitousKeyValueStore.default
-            store.synchronize()
-            if let data = store.data(forKey: ubiquitousKey),
-               let remote = try? JSONDecoder().decode([SavedProviderProfile].self, from: data) {
-                for p in remote {
-                    if let existing = merged[p.id] {
-                        if p.addedAt > existing.addedAt { merged[p.id] = p }
-                    } else {
-                        merged[p.id] = p
-                    }
-                }
-            }
-        }
-        return merged.values.sorted { $0.addedAt > $1.addedAt }
+    static func cloudListChanged(_ notification: Notification) -> Bool {
+        guard let keys = notification.userInfo?[NSUbiquitousKeyValueStoreChangedKeysKey] as? [String] else { return true }
+        return keys.contains(ubiquitousKey) || keys.contains(deletedKey)
     }
 
-    static func save(
-        _ profiles: [SavedProviderProfile],
-        defaults: UserDefaults = .standard,
-        syncToICloud: Bool = true
-    ) {
-        let trimmed = Array(profiles.prefix(12))
-        guard let data = try? JSONEncoder().encode(trimmed) else { return }
+    private struct Snapshot {
+        var profiles: [SavedProviderProfile] = []
+        var deleted: [String: Date] = [:]
+
+        func merging(_ other: Snapshot) -> Snapshot {
+            let deleted = deleted.merging(other.deleted, uniquingKeysWith: max)
+            return Snapshot(profiles: coalesced(profiles + other.profiles, deleted: deleted), deleted: deleted)
+        }
+
+        mutating func delete(id: String) {
+            profiles.removeAll { $0.id == id }
+            deleted[id] = .now
+        }
+    }
+
+    static func load(defaults: UserDefaults = .standard, includeICloud: Bool = true) -> [SavedProviderProfile] {
+        let sync = includeICloud && ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults)
+        do {
+            return try snapshot(defaults: defaults, sync: sync).profiles
+        } catch {
+            logger.error("Could not load the saved provider list")
+            return []
+        }
+    }
+
+    static func isRemoved(_ credentials: ProviderCredentials, defaults: UserDefaults = .standard, includeICloud: Bool) -> Bool {
+        let sync = includeICloud && ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults)
+        do {
+            let list = try snapshot(defaults: defaults, sync: sync)
+            let id = SavedProviderProfile.profileID(for: credentials)
+            return list.deleted[id] != nil && !list.profiles.contains { $0.id == id }
+        } catch {
+            logger.error("Could not check whether the provider was removed")
+            return false
+        }
+    }
+
+    private static func snapshot(defaults: UserDefaults, sync: Bool) throws(SavedProviderIssue) -> Snapshot {
+        var local = try migrate(
+            profiles: defaults.data(forKey: localKey),
+            deleted: defaults.data(forKey: deletedKey)
+        ) { defaults.set($0, forKey: localKey) }
+        guard sync else { return local }
+        let remote = try cloudSnapshot()
+        let fromCloud = local.deleted.merging(remote.deleted, uniquingKeysWith: max)
+        if fromCloud != local.deleted {
+            local.deleted = fromCloud
+            local.profiles = coalesced(local.profiles, deleted: fromCloud)
+            try save(local, defaults: defaults, syncToICloud: false)
+        }
+        return local.merging(remote)
+    }
+
+    private static func cloudSnapshot() throws(SavedProviderIssue) -> Snapshot {
+        let cloud = NSUbiquitousKeyValueStore.default
+        cloud.synchronize()
+        return try migrate(profiles: cloud.data(forKey: ubiquitousKey), deleted: cloud.data(forKey: deletedKey)) {
+            cloud.set($0, forKey: ubiquitousKey)
+            cloud.synchronize()
+        }
+    }
+
+    static func coalesced(_ profiles: [SavedProviderProfile], deleted: [String: Date] = [:]) -> [SavedProviderProfile] {
+        var byID: [String: SavedProviderProfile] = [:]
+        for var profile in profiles {
+            profile.id = SavedProviderProfile.profileID(for: profile.credentials)
+            if let removedAt = deleted[profile.id], profile.addedAt <= removedAt { continue }
+            if let previous = byID[profile.id], previous.addedAt >= profile.addedAt { continue }
+            byID[profile.id] = profile
+        }
+        return byID.values.sorted { $0.addedAt == $1.addedAt ? $0.id < $1.id : $0.addedAt > $1.addedAt }
+    }
+
+    private static func migrate(profiles: Data?, deleted: Data?, write: (Data) -> Void) throws(SavedProviderIssue) -> Snapshot {
+        do {
+            let decoder = JSONDecoder()
+            let saved = try profiles.map { try decoder.decode([SavedProviderProfile].self, from: $0) } ?? []
+            let removals = try deleted.map { try decoder.decode([String: Date].self, from: $0) } ?? [:]
+            let migrated = coalesced(saved, deleted: removals)
+            if migrated != saved { write(try JSONEncoder().encode(migrated)) }
+            return Snapshot(profiles: migrated, deleted: removals)
+        } catch {
+            throw .storage
+        }
+    }
+
+    private static func save(
+        _ list: Snapshot,
+        defaults: UserDefaults,
+        syncToICloud: Bool
+    ) throws(SavedProviderIssue) {
+        let encoder = JSONEncoder()
+        guard let data = try? encoder.encode(list.profiles),
+              let deleted = try? encoder.encode(list.deleted) else { throw .storage }
+        defaults.set(deleted, forKey: deletedKey)
         defaults.set(data, forKey: localKey)
         if syncToICloud && ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults) {
             let store = NSUbiquitousKeyValueStore.default
+            store.set(deleted, forKey: deletedKey)
             store.set(data, forKey: ubiquitousKey)
             store.synchronize()
         }
+    }
+
+    @discardableResult
+    static func commit(
+        _ request: SavedProviderRequest,
+        syncToICloud: Bool,
+        updateSelection: Bool,
+        defaults: UserDefaults = .standard
+    ) throws(SavedProviderIssue) -> [SavedProviderProfile] {
+        let wasSyncing = ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults)
+        // Validate against the visible list; merge cloud-only entries before publishing when enabling sync.
+        let current = try snapshot(defaults: defaults, sync: wasSyncing && (syncToICloud || updateSelection))
+        var updated = current
+        let enablingSync = updateSelection && syncToICloud && !wasSyncing
+        if enablingSync {
+            updated = try current.merging(cloudSnapshot())
+            let reviewed: SavedProviderProfile?
+            switch request {
+            case .save(let draft): reviewed = draft.original
+            case .use(let profile): reviewed = profile
+            }
+            if let reviewed {
+                guard current.profiles.contains(reviewed) else { throw .stale }
+                guard let index = updated.profiles.firstIndex(where: { $0.hasSameDetails(as: reviewed) }) else { throw .syncConflict }
+                if case .save = request { updated.profiles[index] = reviewed }
+            }
+        }
+        switch request {
+        case .save(let draft):
+            if let original = draft.original, !current.profiles.contains(original) { throw .stale }
+            updated.profiles = try draft.applying(to: updated.profiles)
+            if let original = draft.original, original.id != updated.profiles.first?.id {
+                updated.delete(id: original.id)
+            }
+        case .use(let profile):
+            guard current.profiles.contains(profile),
+                  enablingSync || updated.profiles.contains(profile) else { throw .stale }
+        }
+        if updateSelection && !ProviderCredentialsStore.save(request.credentials, syncWithICloud: syncToICloud, defaults: defaults) {
+            throw .storage
+        }
+        try save(updated, defaults: defaults, syncToICloud: syncToICloud)
+        return updated.profiles
     }
 
     @discardableResult
@@ -4688,36 +5477,873 @@ nonisolated enum SavedProvidersStore {
         credentials: ProviderCredentials,
         name: String? = nil,
         defaults: UserDefaults = .standard,
-        syncToICloud: Bool = true
+        syncToICloud: Bool = true,
+        onlyIfMissing: Bool = false,
+        allowReAdd: Bool = false
     ) -> [SavedProviderProfile] {
         let clean = credentials.normalized
-        guard clean.isComplete else { return load(defaults: defaults, includeICloud: syncToICloud) }
-        var list = load(defaults: defaults, includeICloud: syncToICloud)
-        let id = SavedProviderProfile.profileID(for: clean)
-        let resolvedName: String
-        if let explicit = name?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-            resolvedName = explicit
-        } else if let existing = list.first(where: { $0.id == id }), !existing.name.isEmpty {
-            resolvedName = existing.name
-        } else {
-            resolvedName = SavedProviderProfile.defaultName(for: clean)
+        do {
+            let sync = syncToICloud && ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults)
+            var list = try snapshot(defaults: defaults, sync: sync)
+            guard clean.isComplete else {
+                logger.error("Cannot register incomplete provider credentials")
+                return list.profiles
+            }
+            let id = SavedProviderProfile.profileID(for: clean)
+            let existing = list.profiles.first(where: { $0.id == id })
+            if existing != nil && onlyIfMissing { return list.profiles }
+            if existing == nil && list.deleted[id] != nil && !allowReAdd { return list.profiles }
+            let explicit = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = explicit.flatMap { $0.isEmpty ? nil : $0 }
+                ?? existing.flatMap { $0.name.isEmpty ? nil : $0.name }
+                ?? SavedProviderProfile.defaultName(for: clean)
+            list.profiles.removeAll { $0.id == id }
+            list.profiles.insert(SavedProviderProfile(id: id, name: resolvedName, credentials: clean, addedAt: .now), at: 0)
+            try save(list, defaults: defaults, syncToICloud: syncToICloud)
+            return list.profiles
+        } catch {
+            logger.error("Could not register the provider")
+            return load(defaults: defaults, includeICloud: syncToICloud)
         }
-        list.removeAll { $0.id == id }
-        list.insert(SavedProviderProfile(id: id, name: resolvedName, credentials: clean, addedAt: .now), at: 0)
-        save(list, defaults: defaults, syncToICloud: syncToICloud)
-        return list
     }
 
     @discardableResult
     static func remove(
-        id: String,
+        _ profile: SavedProviderProfile,
         defaults: UserDefaults = .standard,
         syncToICloud: Bool = true
-    ) -> [SavedProviderProfile] {
-        var list = load(defaults: defaults, includeICloud: syncToICloud)
-        list.removeAll { $0.id == id }
-        save(list, defaults: defaults, syncToICloud: syncToICloud)
-        return list
+    ) throws(SavedProviderIssue) -> [SavedProviderProfile] {
+        let sync = syncToICloud && ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults)
+        var list = try snapshot(defaults: defaults, sync: sync)
+        guard list.profiles.contains(profile) else { throw .stale }
+        list.delete(id: profile.id)
+        try save(list, defaults: defaults, syncToICloud: syncToICloud)
+        return list.profiles
+    }
+}
+
+// MARK: - Provider-Scoped Reset, Attachment, Migration & Catalog Reconciliation
+
+nonisolated enum ProviderScopeKey {
+    static let demo = "demo"
+
+    private static func identityServer(_ raw: String) -> String {
+        let normalized = LibraryCacheStore.normalizeServerURL(raw)
+        guard var url = URLComponents(string: normalized), let port = defaultPort(for: url.scheme),
+              url.port == port else { return normalized }
+        url.port = nil
+        return url.string ?? normalized
+    }
+
+    private static func defaultPort(for scheme: String?) -> Int? {
+        switch scheme {
+        case "http": 80
+        case "https": 443
+        default: nil
+        }
+    }
+
+    private static func scope(server: String, source: ProviderSourceType, username: String) -> String {
+        let raw = "\(source.rawValue)|\(server)|\(username)"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func defaultPortAlias(from credentials: ProviderCredentials) -> (scopeKey: String, cacheKey: String)? {
+        let clean = credentials.normalized
+        guard clean.isComplete, var explicit = URLComponents(string: identityServer(clean.server)),
+              explicit.port == nil, let port = defaultPort(for: explicit.scheme), explicit.host != nil else { return nil }
+        explicit.port = port
+        guard let server = explicit.string else { return nil }
+        let source: ProviderSourceType = clean.isM3U ? .m3u : clean.sourceType
+        return (
+            scope(server: server, source: source, username: clean.isM3U ? "" : clean.username),
+            "\(source.rawValue)|\(server)|\(clean.isM3U ? "m3u" : clean.username)"
+        )
+    }
+
+    /// Canonical, collision-free scope key for a provider (normalized sourceType + server + username).
+    /// Preserves URL path and query case so distinct case-sensitive endpoints never collide.
+    /// Returns `""` when signed out / incomplete.
+    static func make(from credentials: ProviderCredentials, isDemoMode: Bool = false) -> String {
+        if isDemoMode { return demo }
+        let clean = credentials.normalized
+        guard clean.isComplete else { return "" }
+        let effectiveType: ProviderSourceType = clean.isM3U ? .m3u : clean.sourceType
+        let normalizedUser = effectiveType == .m3u ? "" : clean.username
+        return scope(server: identityServer(clean.server), source: effectiveType, username: normalizedUser)
+    }
+
+    /// Case-preserving cache key matching `ProviderScopeKey.make` identity so case-sensitive usernames
+    /// or URL paths never share an offline catalog cache across accounts.
+    static func cacheAccountKey(from credentials: ProviderCredentials) -> String {
+        let clean = credentials.normalized
+        let normServer = identityServer(clean.server)
+        let effectiveType: ProviderSourceType = clean.isM3U ? .m3u : clean.sourceType
+        let userPart = effectiveType == .m3u ? "m3u" : clean.username
+        return "\(effectiveType.rawValue)|\(normServer)|\(userPart)"
+    }
+}
+
+nonisolated enum ProviderSwitchAction: String, Codable, Hashable, Sendable {
+    /// Kept globally across all providers without requiring reconfiguration.
+    case keep
+    /// Attached to each provider: parked when switching away, restored & catalog-validated when returning, permanently deleted when that provider is removed.
+    case attachToProvider
+    /// Cleared immediately and recalculated from the new provider's catalog.
+    case recalculate
+    /// Cleared because it holds provider-specific links or identifiers with no stable cross-provider identity.
+    case clear
+}
+
+nonisolated enum ProviderDataSurface: String, CaseIterable, Codable, Hashable, Sendable {
+    case preferencesAndProfiles
+    case tastePreferences
+    case completedDownloads
+    case favourites
+    case watchHistoryAndContinueWatching
+    case topShelfOffers
+    case recommendations
+    case spotlightIndex
+    case lastPlayedAndResume
+    case newEpisodeRadar
+    case recentLiveChannels
+    case customChannelListEntries
+    case hiddenAndPinnedCategories
+    case tasteProviderSignals
+    case directEPGOverrides
+    case programReminders
+    case mediaInfoCache
+    case activeDownloadJobs
+}
+
+nonisolated struct ProviderSurfacePolicy: Equatable, Hashable, Sendable {
+    let surface: ProviderDataSurface
+    let action: ProviderSwitchAction
+    let plainLanguageRule: String
+}
+
+/// Explicit per-data-type rules for switching providers — single source of truth shared by code and UI copy.
+nonisolated enum ProviderSwitchPolicy {
+    static let rules: [ProviderSurfacePolicy] = [
+        ProviderSurfacePolicy(
+            surface: .preferencesAndProfiles,
+            action: .keep,
+            plainLanguageRule: "App settings, parental controls, profiles, and Trakt preferences stay intact."
+        ),
+        ProviderSurfacePolicy(
+            surface: .tastePreferences,
+            action: .keep,
+            plainLanguageRule: "Your languages, genres, moods, era, and rating preferences stay intact."
+        ),
+        ProviderSurfacePolicy(
+            surface: .completedDownloads,
+            action: .keep,
+            plainLanguageRule: "Completed offline downloads stay on your device with old provider links removed."
+        ),
+        ProviderSurfacePolicy(
+            surface: .favourites,
+            action: .attachToProvider,
+            plainLanguageRule: "Favourites stay attached to each provider (restored if you switch back; deleted if you remove that provider)."
+        ),
+        ProviderSurfacePolicy(
+            surface: .watchHistoryAndContinueWatching,
+            action: .attachToProvider,
+            plainLanguageRule: "Watch history and Continue Watching stay attached to each provider (restored if you switch back; deleted if you remove that provider)."
+        ),
+        ProviderSurfacePolicy(
+            surface: .topShelfOffers,
+            action: .recalculate,
+            plainLanguageRule: "Top Shelf offers are refreshed for the active provider."
+        ),
+        ProviderSurfacePolicy(
+            surface: .recommendations,
+            action: .recalculate,
+            plainLanguageRule: "Recommendations are recalculated against the new provider using your saved preferences."
+        ),
+        ProviderSurfacePolicy(
+            surface: .spotlightIndex,
+            action: .recalculate,
+            plainLanguageRule: "Spotlight search items are updated for the new provider."
+        ),
+        ProviderSurfacePolicy(
+            surface: .lastPlayedAndResume,
+            action: .clear,
+            plainLanguageRule: "Last played shortcut was cleared."
+        ),
+        ProviderSurfacePolicy(
+            surface: .newEpisodeRadar,
+            action: .clear,
+            plainLanguageRule: "New episode alerts from the previous provider were cleared."
+        ),
+        ProviderSurfacePolicy(
+            surface: .recentLiveChannels,
+            action: .clear,
+            plainLanguageRule: "Recent live channels were cleared."
+        ),
+        ProviderSurfacePolicy(
+            surface: .customChannelListEntries,
+            action: .clear,
+            plainLanguageRule: "Custom channel list names were kept; channels from the previous provider were cleared."
+        ),
+        ProviderSurfacePolicy(
+            surface: .hiddenAndPinnedCategories,
+            action: .clear,
+            plainLanguageRule: "Hidden and pinned categories were cleared."
+        ),
+        ProviderSurfacePolicy(
+            surface: .tasteProviderSignals,
+            action: .clear,
+            plainLanguageRule: "Previous provider title/category dismissals and reactions were cleared while keeping your preferences."
+        ),
+        ProviderSurfacePolicy(
+            surface: .directEPGOverrides,
+            action: .clear,
+            plainLanguageRule: "Stream-ID EPG overrides from the previous provider were cleared; channel-name matches were kept."
+        ),
+        ProviderSurfacePolicy(
+            surface: .programReminders,
+            action: .clear,
+            plainLanguageRule: "Scheduled program reminders from the previous provider were cancelled."
+        ),
+        ProviderSurfacePolicy(
+            surface: .mediaInfoCache,
+            action: .clear,
+            plainLanguageRule: "Cached metadata from the previous provider was cleared."
+        ),
+        ProviderSurfacePolicy(
+            surface: .activeDownloadJobs,
+            action: .clear,
+            plainLanguageRule: "In-progress downloads from the previous provider were cancelled."
+        )
+    ]
+
+    static func rule(for surface: ProviderDataSurface) -> ProviderSurfacePolicy {
+        rules.first { $0.surface == surface }!
+    }
+}
+
+/// Plain-language outcome produced once per completed provider switch to inform the user what was kept, switched, recalculated, or cleared.
+nonisolated struct ProviderSwitchSummary: Equatable, Identifiable, Sendable {
+    let id: UUID
+    let targetProviderName: String
+    let targetScopeKey: String
+    let profileID: String
+    var restoredFavouritesCount: Int
+    var restoredHistoryCount: Int
+    var unavailableSavedItemCount: Int
+    let clearedCustomListChannelsCount: Int
+    let clearedHiddenCategoriesCount: Int
+    let clearedPinnedCategoriesCount: Int
+    let clearedRecentLiveCount: Int
+    let clearedNewEpisodeAlertsCount: Int
+    let cancelledRemindersCount: Int
+    let cancelledActiveDownloadsCount: Int
+    let keptLocalDownloadsCount: Int
+    let clearedDirectEPGOverridesCount: Int
+    let clearedTasteSignalsCount: Int
+    let previousFavouritesParkedCount: Int
+    let previousHistoryParkedCount: Int
+
+    init(
+        id: UUID = UUID(),
+        targetProviderName: String,
+        targetScopeKey: String,
+        profileID: String,
+        restoredFavouritesCount: Int = 0,
+        restoredHistoryCount: Int = 0,
+        unavailableSavedItemCount: Int = 0,
+        clearedCustomListChannelsCount: Int = 0,
+        clearedHiddenCategoriesCount: Int = 0,
+        clearedPinnedCategoriesCount: Int = 0,
+        clearedRecentLiveCount: Int = 0,
+        clearedNewEpisodeAlertsCount: Int = 0,
+        cancelledRemindersCount: Int = 0,
+        cancelledActiveDownloadsCount: Int = 0,
+        keptLocalDownloadsCount: Int = 0,
+        clearedDirectEPGOverridesCount: Int = 0,
+        clearedTasteSignalsCount: Int = 0,
+        previousFavouritesParkedCount: Int = 0,
+        previousHistoryParkedCount: Int = 0
+    ) {
+        self.id = id
+        self.targetProviderName = targetProviderName
+        self.targetScopeKey = targetScopeKey
+        self.profileID = profileID
+        self.restoredFavouritesCount = restoredFavouritesCount
+        self.restoredHistoryCount = restoredHistoryCount
+        self.unavailableSavedItemCount = unavailableSavedItemCount
+        self.clearedCustomListChannelsCount = clearedCustomListChannelsCount
+        self.clearedHiddenCategoriesCount = clearedHiddenCategoriesCount
+        self.clearedPinnedCategoriesCount = clearedPinnedCategoriesCount
+        self.clearedRecentLiveCount = clearedRecentLiveCount
+        self.clearedNewEpisodeAlertsCount = clearedNewEpisodeAlertsCount
+        self.cancelledRemindersCount = cancelledRemindersCount
+        self.cancelledActiveDownloadsCount = cancelledActiveDownloadsCount
+        self.keptLocalDownloadsCount = keptLocalDownloadsCount
+        self.clearedDirectEPGOverridesCount = clearedDirectEPGOverridesCount
+        self.clearedTasteSignalsCount = clearedTasteSignalsCount
+        self.previousFavouritesParkedCount = previousFavouritesParkedCount
+        self.previousHistoryParkedCount = previousHistoryParkedCount
+    }
+
+    var headline: String {
+        "Switched to \(targetProviderName)"
+    }
+
+    func applies(to scopeKey: String, profileID: String) -> Bool {
+        !scopeKey.isEmpty && scopeKey == targetScopeKey && profileID == self.profileID
+    }
+
+    /// Plain-language bullet points reflecting every explicit per-surface rule that took effect.
+    var details: [String] {
+        var lines: [String] = []
+        lines.append("Kept: your settings, profiles, and taste preferences.")
+        if keptLocalDownloadsCount > 0 {
+            lines.append("Kept: \(keptLocalDownloadsCount) completed offline download\(keptLocalDownloadsCount == 1 ? "" : "s") (old provider links removed).")
+        }
+
+        // Provider-attached Favourites & Watch History
+        if restoredFavouritesCount > 0 || restoredHistoryCount > 0 {
+            var restoredParts: [String] = []
+            if restoredFavouritesCount > 0 {
+                restoredParts.append("\(restoredFavouritesCount) favourite\(restoredFavouritesCount == 1 ? "" : "s")")
+            }
+            if restoredHistoryCount > 0 {
+                restoredParts.append("\(restoredHistoryCount) watch history item\(restoredHistoryCount == 1 ? "" : "s")")
+            }
+            lines.append("Loaded for this provider: \(restoredParts.joined(separator: " and ")).")
+        } else {
+            lines.append("Favourites and watch history are saved per provider — this provider starts fresh, and your previous provider's lists remain attached to it if you switch back.")
+        }
+
+        if unavailableSavedItemCount > 0 {
+            lines.append("Kept \(unavailableSavedItemCount) saved item\(unavailableSavedItemCount == 1 ? "" : "s") not currently available from this provider.")
+        }
+
+        lines.append("Refreshed: recommendations and Top Shelf offers for the new provider.")
+
+        var clearedParts: [String] = []
+        if clearedRecentLiveCount > 0 { clearedParts.append("recent live channels") }
+        if clearedCustomListChannelsCount > 0 { clearedParts.append("channels inside custom lists (list names kept)") }
+        if clearedHiddenCategoriesCount > 0 || clearedPinnedCategoriesCount > 0 { clearedParts.append("hidden & pinned categories") }
+        if clearedNewEpisodeAlertsCount > 0 { clearedParts.append("new episode alerts") }
+        if cancelledRemindersCount > 0 { clearedParts.append("\(cancelledRemindersCount) program reminder\(cancelledRemindersCount == 1 ? "" : "s")") }
+        if cancelledActiveDownloadsCount > 0 { clearedParts.append("\(cancelledActiveDownloadsCount) in-progress download\(cancelledActiveDownloadsCount == 1 ? "" : "s")") }
+        if clearedDirectEPGOverridesCount > 0 { clearedParts.append("stream-ID EPG overrides") }
+        if clearedTasteSignalsCount > 0 { clearedParts.append("old title reactions/dismissals") }
+        if !clearedParts.isEmpty {
+            lines.append("Cleared from the previous provider: \(clearedParts.joined(separator: ", ")).")
+        }
+        return lines
+    }
+}
+
+/// Refreshes saved metadata without treating a missing catalog result as a user deletion.
+nonisolated enum ProviderCatalogReconciler {
+    struct ReconcileResult<Entry: Sendable>: Sendable {
+        let entries: [Entry]
+        let unavailableCount: Int
+    }
+
+    struct CatalogLookup: Sendable {
+        let byID: [LibrarySection: [String: StreamItem]]
+        /// Unambiguous exact `directSource` URL lookup per section so M3U playlists reordered by row index
+        /// do not lose saved favourites or watch history within the same provider.
+        let byUniqueDirectURL: [LibrarySection: [String: StreamItem]]
+    }
+
+    static func buildLookup(from items: [LibrarySection: [StreamItem]]) -> CatalogLookup {
+        var byID: [LibrarySection: [String: StreamItem]] = [:]
+        var byUniqueURL: [LibrarySection: [String: StreamItem]] = [:]
+        for (section, list) in items {
+            var map: [String: StreamItem] = [:]
+            var urlCounts: [String: Int] = [:]
+            var urlFirst: [String: StreamItem] = [:]
+            map.reserveCapacity(list.count)
+            for item in list {
+                map[item.id] = item
+                if let sid = item.streamID, map[sid] == nil {
+                    map[sid] = item
+                }
+                if let urlStr = item.directSource?.absoluteString, !urlStr.isEmpty {
+                    urlCounts[urlStr, default: 0] += 1
+                    if urlFirst[urlStr] == nil {
+                        urlFirst[urlStr] = item
+                    }
+                }
+            }
+            var uniqueURLMap: [String: StreamItem] = [:]
+            for (urlStr, count) in urlCounts where count == 1 {
+                if let item = urlFirst[urlStr] {
+                    uniqueURLMap[urlStr] = item
+                }
+            }
+            byID[section] = map
+            byUniqueURL[section] = uniqueURLMap
+        }
+        return CatalogLookup(byID: byID, byUniqueDirectURL: byUniqueURL)
+    }
+
+    static func catalogIndex(from items: [LibrarySection: [StreamItem]]) -> [LibrarySection: [String: StreamItem]] {
+        buildLookup(from: items).byID
+    }
+
+    /// Checks whether a given item belongs to the active provider's catalog.
+    /// Falls back to an unambiguous exact `directSource` URL match within the same section to survive M3U row reordering.
+    static func catalogItem(
+        for item: StreamItem,
+        in section: LibrarySection,
+        lookup: CatalogLookup
+    ) -> StreamItem? {
+        if let map = lookup.byID[section] {
+            if let exact = map[item.id] { return exact }
+            if let sid = item.streamID, let byStream = map[sid] { return byStream }
+        }
+        if let urlStr = item.directSource?.absoluteString,
+           let byURL = lookup.byUniqueDirectURL[section]?[urlStr] {
+            return byURL
+        }
+        return nil
+    }
+
+    static func catalogItem(
+        for item: StreamItem,
+        in section: LibrarySection,
+        index: [LibrarySection: [String: StreamItem]]
+    ) -> StreamItem? {
+        guard let map = index[section] else { return nil }
+        if let exact = map[item.id] { return exact }
+        if let sid = item.streamID, let byStream = map[sid] { return byStream }
+        return nil
+    }
+
+    static func reconcileFavourites(
+        _ entries: [FavouriteEntry],
+        using lookup: CatalogLookup
+    ) -> ReconcileResult<FavouriteEntry> {
+        var unavailable = 0
+        var seen: Set<String> = []
+        let updatedEntries = entries.compactMap { entry -> FavouriteEntry? in
+            let fresh = catalogItem(for: entry.item, in: entry.section, lookup: lookup)
+            var updated = entry
+            if let fresh { updated.item = fresh }
+            guard seen.insert(updated.id).inserted else { return nil }
+            if fresh == nil {
+                unavailable += 1
+            }
+            return updated
+        }
+        return ReconcileResult(entries: updatedEntries, unavailableCount: unavailable)
+    }
+
+    static func reconcileWatchHistory(
+        _ entries: [WatchHistoryEntry],
+        using lookup: CatalogLookup,
+        deletedIDs: [String: Date] = [:]
+    ) -> ReconcileResult<WatchHistoryEntry> {
+        var deletions = deletedIDs
+        var unavailableIDs: Set<String> = []
+        let updatedEntries = entries.map { entry in
+            guard let fresh = catalogItem(for: entry.item, in: entry.section, lookup: lookup) else {
+                unavailableIDs.insert(entry.id)
+                return entry
+            }
+            var updated = entry
+            updated.item = fresh
+            if updated.id != entry.id, let deletedAt = deletedIDs[entry.id] {
+                deletions[updated.id] = max(deletions[updated.id] ?? .distantPast, deletedAt)
+            }
+            return updated
+        }
+        let visible = updatedEntries.filter { entry in
+            deletions[entry.id].map { entry.watchedAt > $0 } ?? true
+        }
+        // A reordered playlist can bring old and new row IDs together after sync.
+        let reconciled = Set(visible.map(\.id)).count == visible.count ? visible : UserLibrarySyncMerger.mergeHistory(
+            local: visible,
+            localClearedAt: nil,
+            remote: SyncedHistoryPayload(updatedAt: .distantPast, clearedAt: nil, entries: []),
+            limit: visible.count
+        ).entries
+        return ReconcileResult(entries: reconciled, unavailableCount: reconciled.filter { unavailableIDs.contains($0.id) }.count)
+    }
+}
+
+/// Manages per-provider storage for attached user lists (Favourites & Watch History), one-time migration
+/// from legacy unscoped keys, and permanent purge when a saved provider is deleted.
+nonisolated enum ProviderScopeStorage {
+    static let currentMigrationVersion = 1
+
+    private static let migrationVersionKey = "ozotv.providerScope.migrationVersion.v1"
+    private static let activeScopeKeyDefaultsKey = "ozotv.providerScope.activeKey.v1"
+    private static let knownScopeKeysDefaultsKey = "ozotv.providerScope.knownKeys.v1"
+
+    // Legacy unscoped UserDefaults base keys (matching UserLibraryStore)
+    private static let legacyHistoryKey = "ozotv.watchHistory.v1"
+    private static let legacyHistoryClearedAtKey = "ozotv.watchHistoryClearedAt.v1"
+    private static let legacyDeletedHistoryIDsKey = "ozotv.deletedHistoryIDs.v1"
+    private static let legacyFavouritesKey = "ozotv.favourites.v1"
+    private static let legacyFavouritesUpdatedAtKey = "ozotv.favouritesUpdatedAt.v1"
+    private static let legacyWatchLaterKey = "ozotv.watchLater.v1"
+
+    struct AttachedHistorySnapshot: Equatable, Sendable {
+        var entries: [WatchHistoryEntry]
+        var clearedAt: Date?
+        var deletedIDs: [String: Date]
+    }
+
+    struct AttachedFavouritesSnapshot: Equatable, Sendable {
+        var entries: [FavouriteEntry]
+        var updatedAt: Date
+    }
+
+    static func scopedKey(profilePrefix: String, scopeKey: String, base: String) -> String {
+        guard !scopeKey.isEmpty else { return profilePrefix + base }
+        return "\(profilePrefix)ozotv.provider.\(scopeKey).\(base)"
+    }
+
+    static func activeScopeKey(defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: activeScopeKeyDefaultsKey) ?? ""
+    }
+
+    static func setActiveScopeKey(_ scopeKey: String, defaults: UserDefaults = .standard) {
+        defaults.set(scopeKey, forKey: activeScopeKeyDefaultsKey)
+        if !scopeKey.isEmpty {
+            registerKnownScopeKey(scopeKey, defaults: defaults)
+        }
+    }
+
+    static func knownScopeKeys(defaults: UserDefaults = .standard) -> Set<String> {
+        Set(defaults.stringArray(forKey: knownScopeKeysDefaultsKey) ?? [])
+    }
+
+    static func registerKnownScopeKey(_ scopeKey: String, defaults: UserDefaults = .standard) {
+        guard !scopeKey.isEmpty else { return }
+        var keys = knownScopeKeys(defaults: defaults)
+        if keys.insert(scopeKey).inserted {
+            defaults.set(Array(keys).sorted(), forKey: knownScopeKeysDefaultsKey)
+        }
+    }
+
+    // MARK: Favourites (Attached to Provider)
+
+    static func loadFavourites(
+        profilePrefix: String,
+        scopeKey: String,
+        defaults: UserDefaults = .standard
+    ) -> AttachedFavouritesSnapshot {
+        guard !scopeKey.isEmpty else {
+            return AttachedFavouritesSnapshot(entries: [], updatedAt: .distantPast)
+        }
+        let entriesKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "favourites.v1")
+        let updatedKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "favouritesUpdatedAt.v1")
+        let entries: [FavouriteEntry]
+        if let data = defaults.data(forKey: entriesKey),
+           let decoded = try? JSONDecoder().decode([FavouriteEntry].self, from: data) {
+            entries = decoded
+        } else {
+            entries = []
+        }
+        let updatedAt = (defaults.object(forKey: updatedKey) as? Date) ?? .distantPast
+        return AttachedFavouritesSnapshot(entries: entries, updatedAt: updatedAt)
+    }
+
+    static func saveFavourites(
+        _ entries: [FavouriteEntry],
+        updatedAt: Date,
+        profilePrefix: String,
+        scopeKey: String,
+        defaults: UserDefaults = .standard
+    ) {
+        guard !scopeKey.isEmpty else { return }
+        registerKnownScopeKey(scopeKey, defaults: defaults)
+        let entriesKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "favourites.v1")
+        let updatedKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "favouritesUpdatedAt.v1")
+        if let data = try? JSONEncoder().encode(entries) {
+            defaults.set(data, forKey: entriesKey)
+        }
+        defaults.set(updatedAt, forKey: updatedKey)
+    }
+
+    // MARK: Watch History (Attached to Provider)
+
+    static func loadHistory(
+        profilePrefix: String,
+        scopeKey: String,
+        defaults: UserDefaults = .standard
+    ) -> AttachedHistorySnapshot {
+        guard !scopeKey.isEmpty else {
+            return AttachedHistorySnapshot(entries: [], clearedAt: nil, deletedIDs: [:])
+        }
+        let entriesKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "watchHistory.v1")
+        let clearedKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "watchHistoryClearedAt.v1")
+        let deletedKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "deletedHistoryIDs.v1")
+        let entries: [WatchHistoryEntry]
+        if let data = defaults.data(forKey: entriesKey),
+           let decoded = try? JSONDecoder().decode([WatchHistoryEntry].self, from: data) {
+            entries = decoded
+        } else {
+            entries = []
+        }
+        let clearedAt = defaults.object(forKey: clearedKey) as? Date
+        let deletedIDs: [String: Date]
+        if let data = defaults.data(forKey: deletedKey),
+           let decoded = try? JSONDecoder().decode([String: Date].self, from: data) {
+            deletedIDs = decoded
+        } else {
+            deletedIDs = [:]
+        }
+        return AttachedHistorySnapshot(entries: entries, clearedAt: clearedAt, deletedIDs: deletedIDs)
+    }
+
+    static func saveHistory(
+        _ entries: [WatchHistoryEntry],
+        clearedAt: Date?,
+        deletedIDs: [String: Date],
+        profilePrefix: String,
+        scopeKey: String,
+        defaults: UserDefaults = .standard
+    ) {
+        guard !scopeKey.isEmpty else { return }
+        registerKnownScopeKey(scopeKey, defaults: defaults)
+        let entriesKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "watchHistory.v1")
+        let clearedKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "watchHistoryClearedAt.v1")
+        let deletedKey = scopedKey(profilePrefix: profilePrefix, scopeKey: scopeKey, base: "deletedHistoryIDs.v1")
+        if let data = try? JSONEncoder().encode(entries) {
+            defaults.set(data, forKey: entriesKey)
+        }
+        if let clearedAt {
+            defaults.set(clearedAt, forKey: clearedKey)
+        } else {
+            defaults.removeObject(forKey: clearedKey)
+        }
+        if let data = try? JSONEncoder().encode(deletedIDs) {
+            defaults.set(data, forKey: deletedKey)
+        }
+    }
+
+    // MARK: One-Time Migration for Existing Users
+
+    static func migrateDefaultPortAlias(
+        credentials: ProviderCredentials,
+        profilePrefixes: [String],
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = nil
+    ) {
+        guard let alias = ProviderScopeKey.defaultPortAlias(from: credentials) else { return }
+        let scope = ProviderScopeKey.make(from: credentials)
+        guard !scope.isEmpty, alias.scopeKey != scope else { return }
+
+        for prefix in Set(profilePrefixes) {
+            let marker = scopedKey(profilePrefix: prefix, scopeKey: scope, base: "defaultPortAliasMerged.v1")
+            guard !defaults.bool(forKey: marker) else { continue }
+            func cloudKey(_ key: String, _ scopeKey: String) -> String {
+                scopedKey(profilePrefix: prefix, scopeKey: scopeKey, base: key)
+            }
+            func favourites(_ key: String) -> AttachedFavouritesSnapshot {
+                let local = loadFavourites(profilePrefix: prefix, scopeKey: key, defaults: defaults)
+                guard let data = cloud?.data(forKey: cloudKey("icloud.favourites.v1", key)),
+                      let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[FavouriteEntry]>.self, from: data),
+                      remote.updatedAt > local.updatedAt else { return local }
+                return AttachedFavouritesSnapshot(entries: remote.value, updatedAt: remote.updatedAt)
+            }
+            func history(_ key: String) -> AttachedHistorySnapshot {
+                let local = loadHistory(profilePrefix: prefix, scopeKey: key, defaults: defaults)
+                guard let data = cloud?.data(forKey: cloudKey("icloud.watchHistory.v1", key)),
+                      let remote = try? JSONDecoder().decode(SyncedHistoryPayload.self, from: data) else { return local }
+                let merged = UserLibrarySyncMerger.mergeHistory(
+                    local: local.entries, localClearedAt: local.clearedAt, localDeletedAt: local.deletedIDs, remote: remote
+                )
+                return AttachedHistorySnapshot(entries: merged.entries, clearedAt: merged.clearedAt, deletedIDs: merged.deletedEntryDates)
+            }
+
+            let previousFavs = favourites(alias.scopeKey)
+            let previousHistory = history(alias.scopeKey)
+            let hasFavourites = previousFavs.updatedAt > .distantPast || !previousFavs.entries.isEmpty
+            let hasHistory = !previousHistory.entries.isEmpty || previousHistory.clearedAt != nil || !previousHistory.deletedIDs.isEmpty
+            guard hasFavourites || hasHistory else { continue }
+
+            if hasFavourites {
+                let currentFavs = favourites(scope)
+                let sharedMarker = cloudKey("icloud.defaultPortFavouriteMigration.v1", scope)
+                let migratedRevision = cloud?.object(forKey: sharedMarker) as? Date
+                let canonicalCloud = cloud?.data(forKey: cloudKey("icloud.favourites.v1", scope))
+                    .flatMap { try? JSONDecoder().decode(SyncedCollectionEnvelope<[FavouriteEntry]>.self, from: $0) }
+                let alreadyMigrated = migratedRevision.map { $0 >= previousFavs.updatedAt } == true
+                    || canonicalCloud.map { $0.updatedAt >= previousFavs.updatedAt } == true
+                let (primary, secondary) = currentFavs.updatedAt >= previousFavs.updatedAt ? (currentFavs, previousFavs) : (previousFavs, currentFavs)
+                var seen: Set<String> = []
+                if alreadyMigrated {
+                    saveFavourites(currentFavs.entries, updatedAt: currentFavs.updatedAt, profilePrefix: prefix, scopeKey: scope, defaults: defaults)
+                } else {
+                    let favs = primary.entries.isEmpty && primary.updatedAt > secondary.updatedAt
+                        ? []
+                        : (primary.entries + secondary.entries).filter { seen.insert($0.id).inserted }
+                    let updatedAt = max(Date.now, primary.updatedAt)
+                    saveFavourites(favs, updatedAt: updatedAt, profilePrefix: prefix, scopeKey: scope, defaults: defaults)
+                    if let cloud, let data = try? JSONEncoder().encode(SyncedCollectionEnvelope(updatedAt: updatedAt, value: favs)) {
+                        cloud.set(data, forKey: cloudKey("icloud.favourites.v1", scope))
+                        cloud.set(previousFavs.updatedAt, forKey: sharedMarker)
+                    }
+                }
+            }
+
+            if hasHistory {
+                let currentHistory = history(scope)
+                let updatedAt = Date.now
+                let merged = UserLibrarySyncMerger.mergeHistory(
+                    local: currentHistory.entries,
+                    localClearedAt: currentHistory.clearedAt,
+                    localDeletedAt: currentHistory.deletedIDs,
+                    remote: SyncedHistoryPayload(
+                        updatedAt: updatedAt, clearedAt: previousHistory.clearedAt,
+                        entries: previousHistory.entries, deletedEntryDates: previousHistory.deletedIDs
+                    )
+                )
+                saveHistory(
+                    merged.entries, clearedAt: merged.clearedAt, deletedIDs: merged.deletedEntryDates,
+                    profilePrefix: prefix, scopeKey: scope, defaults: defaults
+                )
+                if let cloud, let data = try? JSONEncoder().encode(SyncedHistoryPayload(
+                    updatedAt: updatedAt, clearedAt: merged.clearedAt, entries: merged.entries, deletedEntryDates: merged.deletedEntryDates
+                )) {
+                    cloud.set(data, forKey: cloudKey("icloud.watchHistory.v1", scope))
+                }
+            }
+            defaults.set(true, forKey: marker)
+        }
+    }
+
+    /// Migrates pre-scoping unscoped favourites & watch history into the active provider's scope
+    /// across all user profiles without touching `AppSettings`, `UserProfiles`, or `TasteProfile`.
+    /// When launched signed out (`activeScopeKey.isEmpty`), leaves migration pending so legacy data
+    /// is never silently abandoned before the user reconnects.
+    @discardableResult
+    static func migrateLegacyDataIfNeeded(
+        activeScopeKey: String,
+        profilePrefixes: [String],
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        let current = defaults.integer(forKey: migrationVersionKey)
+        guard current < currentMigrationVersion else {
+            if !activeScopeKey.isEmpty && self.activeScopeKey(defaults: defaults).isEmpty {
+                setActiveScopeKey(activeScopeKey, defaults: defaults)
+            }
+            return false
+        }
+        guard !activeScopeKey.isEmpty else {
+            // Keep migration pending until a provider scope is established.
+            return false
+        }
+
+        let uniquePrefixes = Array(Set(profilePrefixes.isEmpty ? [""] : profilePrefixes))
+        for p in uniquePrefixes {
+            // Migrate Favourites (+ legacy Watch Later merged in)
+            let existingScopedFavs = loadFavourites(profilePrefix: p, scopeKey: activeScopeKey, defaults: defaults)
+            if existingScopedFavs.entries.isEmpty {
+                var legacyFavs: [FavouriteEntry] = []
+                if let data = defaults.data(forKey: p + legacyFavouritesKey),
+                   let decoded = try? JSONDecoder().decode([FavouriteEntry].self, from: data) {
+                    legacyFavs = decoded
+                }
+                if let wlData = defaults.data(forKey: p + legacyWatchLaterKey),
+                   let wlDecoded = try? JSONDecoder().decode([WatchLaterEntry].self, from: wlData) {
+                    var seen = Set(legacyFavs.map(\.id))
+                    for w in wlDecoded where seen.insert(w.id).inserted {
+                        legacyFavs.append(FavouriteEntry(section: w.section, item: w.item, addedAt: w.addedAt))
+                    }
+                }
+                let favUpdated = (defaults.object(forKey: p + legacyFavouritesUpdatedAtKey) as? Date) ?? (legacyFavs.isEmpty ? .distantPast : .now)
+                if !legacyFavs.isEmpty {
+                    saveFavourites(legacyFavs, updatedAt: favUpdated, profilePrefix: p, scopeKey: activeScopeKey, defaults: defaults)
+                }
+            }
+
+            // Migrate Watch History
+            let existingScopedHistory = loadHistory(profilePrefix: p, scopeKey: activeScopeKey, defaults: defaults)
+            if existingScopedHistory.entries.isEmpty {
+                var legacyHistory: [WatchHistoryEntry] = []
+                if let data = defaults.data(forKey: p + legacyHistoryKey),
+                   let decoded = try? JSONDecoder().decode([WatchHistoryEntry].self, from: data) {
+                    legacyHistory = decoded
+                }
+                let clearedAt = defaults.object(forKey: p + legacyHistoryClearedAtKey) as? Date
+                var deletedIDs: [String: Date] = [:]
+                if let data = defaults.data(forKey: p + legacyDeletedHistoryIDsKey),
+                   let decoded = try? JSONDecoder().decode([String: Date].self, from: data) {
+                    deletedIDs = decoded
+                }
+                if !legacyHistory.isEmpty || clearedAt != nil || !deletedIDs.isEmpty {
+                    saveHistory(
+                        legacyHistory,
+                        clearedAt: clearedAt,
+                        deletedIDs: deletedIDs,
+                        profilePrefix: p,
+                        scopeKey: activeScopeKey,
+                        defaults: defaults
+                    )
+                }
+            }
+        }
+        setActiveScopeKey(activeScopeKey, defaults: defaults)
+        defaults.set(currentMigrationVersion, forKey: migrationVersionKey)
+        return true
+    }
+
+    // MARK: Permanent Purge When a Saved Provider Is Deleted
+
+    /// Permanently deletes all provider-attached favourites & watch history across every profile (and iCloud KVS)
+    /// when the user removes a saved provider.
+    static func purgeProviderData(
+        scopeKey: String,
+        profilePrefixes: [String],
+        cacheAccountKey: String? = nil,
+        cacheDirectory: URL? = nil,
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = nil
+    ) {
+        guard !scopeKey.isEmpty else { return }
+        let uniquePrefixes = Array(Set(profilePrefixes.isEmpty ? [""] : profilePrefixes))
+        let bases = [
+            "favourites.v1",
+            "favouritesUpdatedAt.v1",
+            "watchHistory.v1",
+            "watchHistoryClearedAt.v1",
+            "deletedHistoryIDs.v1"
+        ]
+        let cloudBases = [
+            "icloud.favourites.v1",
+            "icloud.watchHistory.v1",
+            "icloud.watchLater.v1",
+            "icloud.hiddenCategories.v1",
+            "icloud.pinnedCategories.v1",
+            "icloud.customChannelLists.v1",
+            "icloud.recentLive.v1",
+            "icloud.newEpisodeAlerts.v1"
+        ]
+        for p in uniquePrefixes {
+            for base in bases {
+                defaults.removeObject(forKey: scopedKey(profilePrefix: p, scopeKey: scopeKey, base: base))
+            }
+            if let cloud {
+                for base in cloudBases {
+                    cloud.removeObject(forKey: scopedKey(profilePrefix: p, scopeKey: scopeKey, base: base))
+                }
+            }
+        }
+        cloud?.synchronize()
+
+        var keys = knownScopeKeys(defaults: defaults)
+        if keys.remove(scopeKey) != nil {
+            defaults.set(Array(keys).sorted(), forKey: knownScopeKeysDefaultsKey)
+        }
+        if activeScopeKey(defaults: defaults) == scopeKey {
+            defaults.removeObject(forKey: activeScopeKeyDefaultsKey)
+        }
+        if let cacheAccountKey, !cacheAccountKey.isEmpty {
+            LibraryCacheStore.clear(forAccountKey: cacheAccountKey, directory: cacheDirectory)
+        }
     }
 }
 
@@ -5152,6 +6778,25 @@ nonisolated struct TasteProfile: Codable, Equatable, Sendable {
         watchedCategoryKeys = (try? c.decode([String: Int].self, forKey: .watchedCategoryKeys)) ?? [:]
         updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? .distantPast
         preferencesUpdatedAt = (try? c.decode(Date.self, forKey: .preferencesUpdatedAt)) ?? updatedAt
+    }
+
+    /// Returns a copy that keeps all user-configured taste preferences (languages, countries, genres,
+    /// moods, era, rating floor, sports, directors/actors, kids settings) while clearing every
+    /// provider-scoped item ID and category key.
+    func clearingProviderScopedSignals(at now: Date = .now) -> TasteProfile {
+        var copy = self
+        copy.seedCategoryKeys = []
+        copy.seedItemIDs = []
+        copy.boostedCategoryKeys = []
+        copy.excludedCategoryKeys = []
+        copy.lovedItemIDs = []
+        copy.dislikedItemIDs = []
+        copy.dismissedItemIDs = []
+        copy.downvotedCategoryKeys = [:]
+        copy.watchedItemIDs = []
+        copy.watchedCategoryKeys = [:]
+        copy.updatedAt = now
+        return copy
     }
 
     /// True if any explicit preference field (languages, countries, genres, era, rating, moods, studios, sports, kids) differs.

@@ -11,6 +11,7 @@ final class ContentProvider: TVTopShelfContentProvider {
         let style = snapshot?.style ?? "poster"
         let isKids = snapshot?.isKidsProfile ?? false
         let showSmartRecs = snapshot?.showSmartRecommendations ?? false
+        let showTVGuide = snapshot?.showTVGuide ?? false
         let rawEntries = Array((snapshot?.items ?? []).prefix(24))
 
         // tvOS HeadBoard enforces ATS (HTTPS) for remote images and reads local files only from Bundle.main.
@@ -23,6 +24,7 @@ final class ContentProvider: TVTopShelfContentProvider {
                 language: language,
                 isKids: isKids,
                 showSmartRecs: showSmartRecs,
+                showTVGuide: showTVGuide,
                 fallbackURL: bundledFallbackURL,
                 liveFallbackURL: bundledLiveFallbackURL
             ) {
@@ -31,14 +33,10 @@ final class ContentProvider: TVTopShelfContentProvider {
             return nil
         }
 
-        // Self-healing HTTPS artwork rescue inside the extension so even cold/un-enriched snapshots render real title posters
+        // Self-healing HTTPS artwork rescue inside the extension (strictly read-only on SharedTopShelfStore
+        // so the extension can never write back or resurrect a snapshot cleared by a provider switch/sign-out)
         let resolved = await TopShelfArtworkResolver.shared.enrichEntries(rawEntries)
         let entries = resolved.entries
-        if resolved.didChange, var updatedSnapshot = snapshot {
-            updatedSnapshot.items = entries
-            updatedSnapshot.updatedAt = Date()
-            SharedTopShelfStore.save(updatedSnapshot)
-        }
 
         if style == "poster" {
             return Self.makeFixedSectionedContent(
@@ -46,6 +44,7 @@ final class ContentProvider: TVTopShelfContentProvider {
                 language: language,
                 isKids: isKids,
                 showSmartRecs: showSmartRecs,
+                showTVGuide: showTVGuide,
                 fallbackURL: bundledFallbackURL,
                 liveFallbackURL: bundledLiveFallbackURL
             )
@@ -63,6 +62,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             language: language,
             isKids: isKids,
             showSmartRecs: showSmartRecs,
+            showTVGuide: showTVGuide,
             fallbackURL: bundledFallbackURL,
             liveFallbackURL: bundledLiveFallbackURL
         ) {
@@ -78,6 +78,7 @@ final class ContentProvider: TVTopShelfContentProvider {
         language: AppLanguage,
         isKids: Bool,
         showSmartRecs: Bool,
+        showTVGuide: Bool,
         fallbackURL: URL?,
         liveFallbackURL: URL?
     ) -> TVTopShelfSectionedContent? {
@@ -155,6 +156,7 @@ final class ContentProvider: TVTopShelfContentProvider {
                language: language,
                isKids: isKids,
                showSmartRecs: showSmartRecs,
+               showTVGuide: showTVGuide,
                fallbackURL: fallbackURL,
                liveFallbackURL: liveFallbackURL
            ) {
@@ -240,6 +242,7 @@ final class ContentProvider: TVTopShelfContentProvider {
         language: AppLanguage,
         isKids: Bool,
         showSmartRecs: Bool,
+        showTVGuide: Bool,
         fallbackURL: URL?,
         liveFallbackURL: URL?
     ) -> TVTopShelfItemCollection<TVTopShelfSectionedItem>? {
@@ -278,7 +281,7 @@ final class ContentProvider: TVTopShelfContentProvider {
                 hubID: nil
             )
         ]
-        if !isKids {
+        if showTVGuide && !isKids {
             specs.append(
                 QuickSpec(
                     id: "quick-tv-guide",

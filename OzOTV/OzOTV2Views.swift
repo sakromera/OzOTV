@@ -357,7 +357,7 @@ struct SmartHubBrowserSheet: View {
                                     }
                                     .overlay(alignment: .topTrailing) {
                                         if let ratingText {
-                                            Text("★ \(ratingText)")
+                                            Text(ratingText)
                                                 .font(.system(size: 19, weight: .bold, design: .rounded))
                                                 .foregroundStyle(.yellow)
                                                 .padding(.horizontal, 9)
@@ -495,13 +495,15 @@ struct OzCardButtonStyle: ButtonStyle {
     var cornerRadius: CGFloat = 18
     var focusScale: CGFloat = 1.05
     var fillOnFocus: Bool = false
+    var focusBorderColor: Color = Color.white.opacity(0.95)
 
     func makeBody(configuration: Configuration) -> some View {
         BodyView(
             configuration: configuration,
             cornerRadius: cornerRadius,
             focusScale: focusScale,
-            fillOnFocus: fillOnFocus
+            fillOnFocus: fillOnFocus,
+            focusBorderColor: focusBorderColor
         )
     }
 
@@ -511,6 +513,7 @@ struct OzCardButtonStyle: ButtonStyle {
         let cornerRadius: CGFloat
         let focusScale: CGFloat
         let fillOnFocus: Bool
+        let focusBorderColor: Color
 
         var body: some View {
             configuration.label
@@ -521,7 +524,7 @@ struct OzCardButtonStyle: ButtonStyle {
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(isFocused ? Color.white.opacity(0.95) : Color.clear, lineWidth: 3.5)
+                        .strokeBorder(isFocused ? focusBorderColor : Color.clear, lineWidth: 3.5)
                 )
                 .shadow(
                     color: isFocused ? .black.opacity(0.55) : .clear,
@@ -772,6 +775,7 @@ enum TVSidebarDestination: String, CaseIterable, Identifiable, Hashable {
     case myStuff
     case playSomething
     case profiles
+    case providers
     case settings
 
     var id: String { rawValue }
@@ -787,6 +791,7 @@ enum TVSidebarDestination: String, CaseIterable, Identifiable, Hashable {
         case .myStuff: return "My Stuff"
         case .playSomething: return "Play Something"
         case .profiles: return "Profiles"
+        case .providers: return "Providers"
         case .settings: return "Settings"
         }
     }
@@ -802,6 +807,7 @@ enum TVSidebarDestination: String, CaseIterable, Identifiable, Hashable {
         case .myStuff: return "bookmark.fill"
         case .playSomething: return "shuffle.circle.fill"
         case .profiles: return "person.crop.circle.fill"
+        case .providers: return "server.rack"
         case .settings: return "gearshape.fill"
         }
     }
@@ -814,29 +820,31 @@ struct TVFloatingGlassNavBar: View {
 
     let activeDestination: TVSidebarDestination
     let activeProfileName: String
+    let activeProviderName: String?
+    let hasProviderSwitchResult: Bool
     let isKidsProfile: Bool
     let badgeCountMyStuff: Int
-    var showSmartRecommendations: Bool = false
     let onSelect: (TVSidebarDestination) -> Void
     var onMoveDown: (() -> Void)? = nil
 
     @FocusState private var focusedItem: TVSidebarDestination?
+    @State private var tabSwitchTask: Task<Void, Never>?
     @Namespace private var navFocusScope
 
     private var mainTabs: [TVSidebarDestination] {
-        if showSmartRecommendations {
-            return [.search, .home, .discover, .liveTV, .movies, .series, .myStuff, .playSomething]
-        }
-        return [.search, .home, .liveTV, .movies, .series, .myStuff]
+        [.search, .home, .liveTV, .movies, .series, .myStuff]
+    }
+
+    private var autoSwitchTabs: Set<TVSidebarDestination> {
+        [.home, .liveTV, .movies, .series, .myStuff]
     }
 
     var body: some View {
         let barHasFocus = focusedItem != nil
-        let isDense = showSmartRecommendations
-        let tabFontSize: CGFloat = isDense ? 24 : 28
-        let tabIconSize: CGFloat = isDense ? 22 : 26
-        let tabHPad: CGFloat = isDense ? 18 : 24
-        let searchHPad: CGFloat = isDense ? 16 : 20
+        let tabFontSize: CGFloat = 28
+        let tabIconSize: CGFloat = 26
+        let tabHPad: CGFloat = 24
+        let searchHPad: CGFloat = 20
 
         HStack(spacing: 16) {
             // Frameless sleek brand mark (saves width in Arabic / German / French)
@@ -854,11 +862,12 @@ struct TVFloatingGlassNavBar: View {
             Spacer(minLength: 10)
 
             // Center Floating Glass Pill (TV-scale typography & touch targets)
-            HStack(spacing: isDense ? 6 : 10) {
+            HStack(spacing: 10) {
                 ForEach(mainTabs) { item in
                     let isSelected = activeDestination == item
                     let isFocused = focusedItem == item
                     Button {
+                        tabSwitchTask?.cancel()
                         let staysInBar = item != .search && item != .playSomething && item != .profiles && item != .settings
                         onSelect(item)
                         if staysInBar {
@@ -923,38 +932,13 @@ struct TVFloatingGlassNavBar: View {
                     )
             )
             .shadow(color: .black.opacity(0.45), radius: 18, y: 7)
+            .layoutPriority(activeProviderName == nil ? 0 : 1)
 
             Spacer(minLength: 10)
 
-            // Right Cluster: Profile Chip + Settings Gear
+            // The Home viewing context groups two direct destinations without adding a menu.
             HStack(spacing: 12) {
-                let profileFocused = focusedItem == .profiles
-                Button {
-                    onSelect(.profiles)
-                } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: isKidsProfile ? "figure.and.child.holdinghands" : "person.crop.circle.fill")
-                            .font(.system(size: 25, weight: .bold))
-                            .foregroundStyle(profileFocused ? .black : (isKidsProfile ? .orange : theme.accent))
-                        Text(activeProfileName)
-                            .font(.system(size: 25, weight: .bold, design: .rounded))
-                            .foregroundStyle(profileFocused ? .black : .white)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 13)
-                    .background(
-                        Capsule()
-                            .fill(profileFocused ? Color.white : Color.black.opacity(0.54))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(isKidsProfile ? Color.orange.opacity(0.55) : Color.white.opacity(0.16), lineWidth: 1.2)
-                    )
-                    .animation(.easeOut(duration: 0.12), value: profileFocused)
-                }
-                .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
-                .focused($focusedItem, equals: .profiles)
+                viewingContext
 
                 let settingsFocused = focusedItem == .settings
                 let settingsSelected = activeDestination == .settings
@@ -977,6 +961,7 @@ struct TVFloatingGlassNavBar: View {
                 }
                 .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
                 .focused($focusedItem, equals: .settings)
+                .accessibilityLabel(L10n.t("Settings", language: lang))
             }
         }
         .opacity(barHasFocus ? 1.0 : 0.78)
@@ -988,7 +973,8 @@ struct TVFloatingGlassNavBar: View {
         .focusScope(navFocusScope)
         .focusSection()
         .onChange(of: focusedItem) { oldValue, newValue in
-            // Whenever focus enters the top nav bar from page content below, land on the active page's tab.
+            tabSwitchTask?.cancel()
+            // Whenever focus enters the top nav bar from page content below, land on the active page's tab without switching sections.
             if oldValue == nil, let newValue, newValue != activeDestination {
                 let isInBar = mainTabs.contains(activeDestination)
                     || activeDestination == .profiles
@@ -1000,15 +986,114 @@ struct TVFloatingGlassNavBar: View {
                             focusedItem = activeDestination
                         }
                     }
+                    return
+                }
+            }
+            // Auto-switch primary tabs after a brief dwell so swiping across the top bar loads sections without requiring a click.
+            if oldValue != nil,
+               let target = newValue,
+               autoSwitchTabs.contains(target),
+               target != activeDestination {
+                tabSwitchTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard !Task.isCancelled, focusedItem == target, activeDestination != target else { return }
+                    onSelect(target)
+                    focusedItem = target
+                    DispatchQueue.main.async {
+                        if focusedItem == target {
+                            focusedItem = target
+                        }
+                    }
                 }
             }
         }
+        .onDisappear {
+            tabSwitchTask?.cancel()
+        }
         .onMoveCommand { direction in
             if direction == .down {
-                focusedItem = nil
-                onMoveDown?()
+                tabSwitchTask?.cancel()
+                if let target = focusedItem, autoSwitchTabs.contains(target), target != activeDestination {
+                    onSelect(target)
+                    focusedItem = nil
+                    DispatchQueue.main.async {
+                        onMoveDown?()
+                    }
+                } else {
+                    focusedItem = nil
+                    onMoveDown?()
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private var viewingContext: some View {
+        if let activeProviderName {
+            HStack(spacing: 4) {
+                viewingButton(.profiles, name: activeProfileName, role: "Profile")
+                Rectangle()
+                    .fill(.white.opacity(0.20))
+                    .frame(width: 1, height: 28)
+                    .accessibilityHidden(true)
+                viewingButton(.providers, name: activeProviderName, role: "Provider")
+            }
+            .padding(4)
+            .background(.black.opacity(0.54), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1.2)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        } else {
+            viewingButton(.profiles, name: activeProfileName)
+        }
+    }
+
+    private func viewingButton(_ destination: TVSidebarDestination, name: String, role: String? = nil) -> some View {
+        let isFocused = focusedItem == destination
+        let kids = destination == .profiles && isKidsProfile
+        let grouped = role != nil
+        return Button {
+            onSelect(destination)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: kids ? "figure.and.child.holdinghands" : destination.icon)
+                    .font(.system(size: grouped ? 21 : 25, weight: .bold))
+                    .foregroundStyle(isFocused ? .black : (kids ? .orange : theme.accent))
+                VStack(alignment: .leading, spacing: 1) {
+                    if let role {
+                        Text(L10n.t(role, language: lang))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(isFocused ? Color.black.opacity(0.75) : .white.opacity(0.74))
+                    }
+                    Text(name)
+                        .font(.system(size: grouped ? 22 : 25, weight: .bold, design: .rounded))
+                        .foregroundStyle(isFocused ? .black : .white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(grouped ? 0.88 : 1)
+                }
+                if destination == .providers && hasProviderSwitchResult {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(isFocused ? .black : theme.accent)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, grouped ? 12 : 20)
+            .padding(.vertical, grouped ? 7 : 13)
+            .background(isFocused ? Color.white : (grouped ? .clear : .black.opacity(0.54)), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(kids ? Color.orange.opacity(0.55) : (grouped ? .clear : .white.opacity(0.16)), lineWidth: 1.2)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Capsule())
+            .animation(.easeOut(duration: 0.12), value: isFocused)
+        }
+        .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
+        .focused($focusedItem, equals: destination)
+        .accessibilityLabel(L10n.format(destination == .providers ? "Provider: {1}" : "Profile: {1}", name, language: lang))
+        .accessibilityHint(destination == .providers && hasProviderSwitchResult ? L10n.t("Review provider switch details", language: lang) : "")
     }
 }
 
@@ -1065,22 +1150,11 @@ struct TVLivingFocusStage: View {
                     .clipped()
                 }
                 .overlay(
-                    // Top scrim so Floating Glass Nav Bar always pops cleanly
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.84),
-                            Color.clear
-                        ],
-                        startPoint: .top,
-                        endPoint: .center
-                    )
-                )
-                .overlay(
                     LinearGradient(
                         colors: [
                             Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.95),
-                            Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.60),
-                            Color.clear
+                            Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.68),
+                            Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.22)
                         ],
                         startPoint: .leading,
                         endPoint: .trailing
@@ -1088,7 +1162,7 @@ struct TVLivingFocusStage: View {
                 )
                 .overlay(
                     LinearGradient(
-                        colors: [.clear, Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.48), Color(red: 0.035, green: 0.045, blue: 0.075)],
+                        colors: [.clear, Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.45), Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.88)],
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -1114,7 +1188,7 @@ struct TVLivingFocusStage: View {
                 let countryLabel = details?.country?.trimmingCharacters(in: .whitespacesAndNewlines)
                     ?? focused.item.country?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-                HStack(alignment: .bottom, spacing: 26) {
+                HStack(alignment: .center, spacing: 22) {
                     if richDetailsMode {
                         OzResilientImage(
                             urls: [focused.item.artwork, details?.artwork, focused.item.backdrop],
@@ -1122,24 +1196,24 @@ struct TVLivingFocusStage: View {
                             fallbackTitle: focused.item.name,
                             allowIMDbRescue: focused.section != .live
                         ) {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(Color.white.opacity(0.08))
                                 .overlay(
                                     Image(systemName: focused.section.icon)
-                                        .font(.system(size: 42, weight: .light))
+                                        .font(.system(size: 32, weight: .light))
                                         .foregroundStyle(.white.opacity(0.65))
                                 )
                         }
-                        .frame(width: 138, height: 204)
-                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .frame(width: 102, height: 150)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .strokeBorder(.white.opacity(0.18), lineWidth: 1)
                         )
-                        .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+                        .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
                     }
 
-                    VStack(alignment: .leading, spacing: richDetailsMode ? 8 : 10) {
+                    VStack(alignment: .leading, spacing: richDetailsMode ? 6 : 10) {
                         HStack(spacing: 10) {
                             Text(focused.section.localizedName(in: lang).uppercased())
                                 .font(.system(size: 18, weight: .heavy, design: .rounded))
@@ -1232,32 +1306,32 @@ struct TVLivingFocusStage: View {
                         }
 
                         Text(details?.title ?? TopShelfEntry.cleanDisplayTitle(focused.item.name))
-                            .font(.system(size: richDetailsMode ? 44 : 48, weight: .bold, design: .rounded))
+                            .font(.system(size: richDetailsMode ? 36 : 48, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                             .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
 
                         if richDetailsMode, let genreLabel, !genreLabel.isEmpty {
                             Text(genreLabel)
-                                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                .font(.system(size: 20, weight: .semibold, design: .rounded))
                                 .foregroundStyle(theme.accent.opacity(0.95))
                                 .lineLimit(1)
                         }
 
                         if let plot = details?.plot, !plot.isEmpty {
                             Text(plot)
-                                .font(.system(size: richDetailsMode ? 24 : 26, weight: .regular))
+                                .font(.system(size: richDetailsMode ? 22 : 26, weight: .regular))
                                 .foregroundStyle(.white.opacity(0.88))
                                 .lineLimit(2)
                                 .frame(maxWidth: richDetailsMode ? 1140 : 1040, alignment: .leading)
                         } else if let subtitle = focused.subtitle, !subtitle.isEmpty {
                             Text(subtitle)
-                                .font(.system(size: 26, weight: .medium))
+                                .font(.system(size: richDetailsMode ? 22 : 26, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.78))
                                 .lineLimit(2)
                         }
 
-                        if richDetailsMode || !compact {
+                        if !richDetailsMode && !compact {
                             let directorText = details?.director?.trimmingCharacters(in: .whitespacesAndNewlines)
                             let castList = details?.cast?
                                 .split(separator: ",")
@@ -1267,7 +1341,7 @@ struct TVLivingFocusStage: View {
                                 .joined(separator: " · ")
                             let creditsLine: String? = {
                                 var parts: [String] = []
-                                if richDetailsMode, let directorText, !directorText.isEmpty {
+                                if let directorText, !directorText.isEmpty {
                                     parts.append("\(L10n.t("Director", language: lang)): \(directorText)")
                                 }
                                 if let castList, !castList.isEmpty {
@@ -1291,8 +1365,9 @@ struct TVLivingFocusStage: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 54)
-                .padding(.bottom, compact && !richDetailsMode ? 14 : 20)
+                .padding(.horizontal, richDetailsMode ? 26 : 54)
+                .padding(.vertical, richDetailsMode ? 16 : 0)
+                .padding(.bottom, richDetailsMode ? 0 : (compact ? 14 : 20))
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 HStack(spacing: 18) {
@@ -1308,12 +1383,18 @@ struct TVLivingFocusStage: View {
                             .foregroundStyle(.white.opacity(0.72))
                     }
                 }
-                .padding(.horizontal, 54)
-                .padding(.bottom, 22)
+                .padding(.horizontal, richDetailsMode ? 26 : 54)
+                .padding(.bottom, richDetailsMode ? 16 : 22)
             }
         }
-        .frame(height: richDetailsMode ? 350 : (compact ? 280 : 365))
-        .clipped()
+        .frame(height: richDetailsMode ? 200 : (compact ? 280 : 365))
+        .clipShape(RoundedRectangle(cornerRadius: richDetailsMode ? 20 : 0, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: richDetailsMode ? 20 : 0, style: .continuous)
+                .strokeBorder(richDetailsMode ? Color.white.opacity(0.10) : Color.clear, lineWidth: 1)
+        )
+        .padding(.horizontal, richDetailsMode ? 54 : 0)
+        .padding(.bottom, richDetailsMode ? 10 : 0)
         .animation(.easeInOut(duration: 0.22), value: compact)
         .onChange(of: focused?.item.id) { _, _ in
             loadDetailsAndColor(for: focused)
@@ -1376,11 +1457,6 @@ struct TVWideUpNextCard: View {
 
     var body: some View {
         let progress = min(max(entry.progress ?? 0.06, 0.03), 0.98)
-        let remainingMins = OzMatchAndClockEngine.remainingMinutesLabel(
-            durationSeconds: entry.durationSeconds,
-            progress: entry.progress,
-            runtimeMinutes: nil
-        )
         let endsAt = OzMatchAndClockEngine.endsAtClockString(
             remainingSeconds: entry.durationSeconds > 120 ? entry.durationSeconds * (1.0 - progress) : nil
         )
@@ -1443,11 +1519,6 @@ struct TVWideUpNextCard: View {
                                 .font(.system(size: 21, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.84))
                                 .lineLimit(1)
-                            if let remainingMins {
-                                Text("· \(remainingMins)")
-                                    .font(.system(size: 19, weight: .medium))
-                                    .foregroundStyle(theme.accent)
-                            }
                             if let endsAt {
                                 Text("· \(L10n.t("Ends", language: lang)) \(endsAt)")
                                     .font(.system(size: 18, weight: .medium))
@@ -1486,7 +1557,6 @@ struct TVTopTenCard: View {
     let isFavourite: Bool
 
     var body: some View {
-        let ratingText = TopShelfEntry.formatRating(entry.item.rating)
         HStack(alignment: .bottom, spacing: -20) {
             Text("\(entry.rank)")
                 .font(.system(size: 138, weight: .black, design: .rounded))
@@ -1527,24 +1597,14 @@ struct TVTopTenCard: View {
                         .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                 )
 
-                HStack(spacing: 5) {
-                    if let ratingText {
-                        Text("★ \(ratingText)")
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
-                            .foregroundStyle(.yellow)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.black.opacity(0.76), in: Capsule())
-                    }
-                    if isFavourite {
-                        Image(systemName: "heart.fill")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(.pink)
-                            .padding(6)
-                            .background(.black.opacity(0.70), in: Circle())
-                    }
+                if isFavourite {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.pink)
+                        .padding(7)
+                        .background(Color(red: 0.035, green: 0.045, blue: 0.075).opacity(0.68), in: Circle())
+                        .padding(10)
                 }
-                .padding(9)
             }
             .zIndex(1)
         }
@@ -1621,6 +1681,244 @@ struct TVConciergeVibeBar: View {
     }
 }
 
+/// Shared Poster Wall split-fade category tile: quiet page-navy leading zone for crisp English/Arabic titles + trailing 3-poster collage.
+private struct TVPosterWallCategoryTile: View {
+    @Environment(\.ozTheme) private var theme
+    let title: String
+    let countText: String
+    let artworkURLs: [URL]
+    let fallbackIcon: String
+    let isPinned: Bool
+    let isHidden: Bool
+    var isLiveLogos: Bool = false
+    var height: CGFloat = 172
+
+    private static let pageNavy = Color(red: 0.035, green: 0.045, blue: 0.075)
+    private static let cardBase = Color(red: 0.055, green: 0.070, blue: 0.115)
+
+    var body: some View {
+        let samples = Array(artworkURLs.prefix(3))
+        ZStack(alignment: .leading) {
+            Self.cardBase
+
+            // Trailing artwork collage (58% width)
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                if !samples.isEmpty {
+                    if isLiveLogos {
+                        HStack(spacing: 10) {
+                            ForEach(Array(samples.enumerated()), id: \.offset) { _, url in
+                                OzResilientImage(urls: [url], contentMode: .fit, maxPixelSize: 280) {
+                                    Image(systemName: fallbackIcon)
+                                        .font(.system(size: 28, weight: .semibold))
+                                        .foregroundStyle(theme.accent.opacity(0.75))
+                                }
+                                .padding(10)
+                                .frame(width: 96, height: 74)
+                                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        }
+                        .padding(.trailing, 20)
+                    } else {
+                        HStack(spacing: 3) {
+                            ForEach(Array(samples.enumerated()), id: \.offset) { _, url in
+                                OzResilientImage(urls: [url], contentMode: .fill, maxPixelSize: 360) {
+                                    Self.cardBase
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .clipped()
+                            }
+                        }
+                        .frame(width: 340, height: height + 16)
+                        .projectionEffect(ProjectionTransform(CGAffineTransform(a: 1, b: 0, c: -0.08, d: 1, tx: 14, ty: 0)))
+                    }
+                } else {
+                    LinearGradient(
+                        colors: [Self.cardBase, (isHidden ? Color.orange : theme.accent).opacity(0.18)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .overlay(alignment: .trailing) {
+                        Image(systemName: isHidden ? "eye.slash.fill" : fallbackIcon)
+                            .font(.system(size: 46, weight: .semibold))
+                            .foregroundStyle((isHidden ? Color.orange : theme.accent).opacity(0.32))
+                            .padding(.trailing, 28)
+                    }
+                }
+            }
+            .saturation(isHidden ? 0.15 : 1.0)
+            .opacity(isHidden ? 0.55 : 1.0)
+
+            // Horizontal page-navy scrim keeping the leading 52% quiet and high-contrast
+            LinearGradient(
+                stops: [
+                    .init(color: Self.pageNavy.opacity(0.98), location: 0.0),
+                    .init(color: Self.pageNavy.opacity(0.95), location: 0.48),
+                    .init(color: Self.pageNavy.opacity(isLiveLogos ? 0.25 : 0.36), location: 0.76),
+                    .init(color: Self.pageNavy.opacity(0.05), location: 1.0)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+
+            // Leading title + count
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                    .font(.system(size: 27, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .shadow(color: .black.opacity(0.5), radius: 4, y: 1)
+
+                Text(countText)
+                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                    .foregroundStyle(isHidden ? Color.orange : theme.accent.opacity(0.92))
+                    .lineLimit(1)
+            }
+            .padding(.leading, 22)
+            .padding(.trailing, 16)
+            .frame(maxWidth: 310, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+        )
+        .overlay(alignment: .topTrailing) {
+            if isPinned || isHidden {
+                Image(systemName: isHidden ? "eye.slash.fill" : "pin.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(isHidden ? .orange : .white)
+                    .padding(8)
+                    .background(Self.pageNavy.opacity(0.76), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                    .padding(10)
+            }
+        }
+    }
+}
+
+/// True 2:3 Clean-Art Focus-Reveal poster card: isolates `@Environment(\.isFocused)` so focus hops redraw only the 2 changing cards.
+private struct TVFocusRevealPosterCard: View {
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.ozTheme) private var theme
+
+    let item: StreamItem
+    let section: LibrarySection
+    let cleanTitle: String
+    let metaLine: String
+    let is4K: Bool
+    let isFavourite: Bool
+    let progress: Double?
+
+    private static let pageNavy = Color(red: 0.035, green: 0.045, blue: 0.075)
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            OzResilientImage(
+                urls: [item.artwork, item.backdrop],
+                contentMode: .fill,
+                fallbackTitle: item.name,
+                allowIMDbRescue: section != .live
+            ) {
+                ZStack(alignment: .bottomLeading) {
+                    LinearGradient(
+                        colors: [theme.primaryIdle, Self.pageNavy],
+                        startPoint: .topTrailing,
+                        endPoint: .bottomLeading
+                    )
+                    Image(systemName: section.icon)
+                        .font(.system(size: 46, weight: .light))
+                        .foregroundStyle(.white.opacity(0.35))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text(cleanTitle)
+                        .font(.system(size: 21, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .lineLimit(2)
+                        .padding(14)
+                }
+            }
+
+            LinearGradient(
+                stops: isFocused
+                    ? [
+                        .init(color: .clear, location: 0.36),
+                        .init(color: Self.pageNavy.opacity(0.68), location: 0.66),
+                        .init(color: Self.pageNavy.opacity(0.96), location: 1.0)
+                    ]
+                    : [
+                        .init(color: .clear, location: 0.72),
+                        .init(color: Self.pageNavy.opacity(0.45), location: 1.0)
+                    ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .animation(.easeOut(duration: 0.16), value: isFocused)
+
+            if isFocused {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(cleanTitle)
+                        .font(.system(size: 21, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+
+                    if !metaLine.isEmpty {
+                        Text(metaLine)
+                            .font(.system(size: 16, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, progress != nil ? 14 : 12)
+                .transition(.opacity)
+            }
+
+            if let progress, progress > 0.02, progress < 0.96 {
+                GeometryReader { bar in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.white.opacity(0.18))
+                        Rectangle().fill(theme.accent).frame(width: max(8, bar.size.width * progress))
+                    }
+                }
+                .frame(height: 4)
+            }
+        }
+        .aspectRatio(2 / 3, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+        )
+        .overlay(alignment: .topLeading) {
+            if is4K {
+                Text("4K")
+                    .font(.system(size: 15, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Self.pageNavy.opacity(0.72), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                    .padding(10)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if isFavourite {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(.pink)
+                    .padding(7)
+                    .background(Self.pageNavy.opacity(0.68), in: Circle())
+                    .padding(10)
+            }
+        }
+    }
+}
+
 /// OzOTV Movies & Series Provider Categories browser with Rich Top Details Stage and persistent focus memory.
 struct TVMediaStorefrontView: View {
     @Environment(\.appLanguage) private var lang
@@ -1648,6 +1946,8 @@ struct TVMediaStorefrontView: View {
     @State private var folderSortOrder: CategorySortOrder = .provider
     @State private var focusedStage: FocusedStageItem?
     @State private var stageDebounceTask: Task<Void, Never>?
+    @State private var enteredFolderFromCategories = false
+    @State private var returnedToCategoriesFromFolder = false
     @FocusState private var focusedCardKey: String?
     @FocusState private var focusedFolderID: String?
 
@@ -1713,22 +2013,22 @@ struct TVMediaStorefrontView: View {
     var body: some View {
         let folderItems: [StreamItem] = {
             guard let folderID = selectedFolderID else { return [] }
-            let groups = store.stackedGroups(in: section, categoryID: folderID)
-            let unwatched = store.filteredUnwatchedGroups(groups, in: section, tasteProfile: userStore.tasteProfile)
-            return folderSortOrder.sort(unwatched)
+            return store.storefrontFolderItems(section: section, categoryID: folderID, order: folderSortOrder, tasteProfile: userStore.tasteProfile)
         }()
 
         VStack(spacing: 0) {
-            TVLivingFocusStage(
-                focused: focusedStage ?? makeDefaultStage(folderItems: folderItems),
-                store: store,
-                credentials: credentials,
-                tasteProfile: userStore.tasteProfile,
-                compact: false,
-                richDetailsMode: true,
-                showMatchBadge: appSettings.showSmartRecommendations,
-                ambientColor: $ambientColor
-            )
+            if selectedFolderID != nil {
+                TVLivingFocusStage(
+                    focused: focusedStage ?? makeDefaultStage(folderItems: folderItems),
+                    store: store,
+                    credentials: credentials,
+                    tasteProfile: userStore.tasteProfile,
+                    compact: false,
+                    richDetailsMode: true,
+                    showMatchBadge: appSettings.showSmartRecommendations,
+                    ambientColor: $ambientColor
+                )
+            }
 
             inlineCategoriesBrowsePane(folderItems: folderItems)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1784,6 +2084,7 @@ struct TVMediaStorefrontView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 14) {
                     Button {
+                        returnedToCategoriesFromFolder = true
                         selectedFolderID = nil
                     } label: {
                         Label(t("Categories"), systemImage: "chevron.left")
@@ -1841,8 +2142,8 @@ struct TVMediaStorefrontView: View {
                     ScrollViewReader { proxy in
                         ScrollView(.vertical) {
                             LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 215, maximum: 255), spacing: 26)],
-                                spacing: 30
+                                columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 7),
+                                spacing: 26
                             ) {
                                 ForEach(folderItems) { item in
                                     storefrontPosterButton(item: item, queue: folderItems, focusKey: "cat-\(item.id)")
@@ -1850,16 +2151,23 @@ struct TVMediaStorefrontView: View {
                                 }
                             }
                             .padding(.horizontal, 54)
-                            .padding(.vertical, 18)
+                            .padding(.vertical, 24)
                         }
                         .onAppear {
+                            let shouldFocus = enteredFolderFromCategories || autoFocusOnAppear
+                            enteredFolderFromCategories = false
                             let targetID = lastFocusedItemID.flatMap { saved in
                                 folderItems.contains(where: { $0.id == saved }) ? saved : nil
                             } ?? folderItems.first?.id
                             if let targetID {
+                                if shouldFocus {
+                                    focusedCardKey = "cat-\(targetID)"
+                                }
                                 DispatchQueue.main.async {
-                                    proxy.scrollTo("mitem-\(targetID)", anchor: .center)
-                                    if autoFocusOnAppear {
+                                    if targetID != folderItems.first?.id {
+                                        proxy.scrollTo("mitem-\(targetID)", anchor: .center)
+                                    }
+                                    if shouldFocus {
                                         focusedCardKey = "cat-\(targetID)"
                                     }
                                 }
@@ -1870,8 +2178,10 @@ struct TVMediaStorefrontView: View {
                                 folderItems.contains(where: { $0.id == saved }) ? saved : nil
                             } ?? folderItems.first?.id
                             if let targetID {
-                                proxy.scrollTo("mitem-\(targetID)", anchor: .center)
-                                focusedCardKey = "cat-\(targetID)"
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo("mitem-\(targetID)", anchor: .center)
+                                    focusedCardKey = "cat-\(targetID)"
+                                }
                             }
                         }
                     }
@@ -1936,45 +2246,20 @@ struct TVMediaStorefrontView: View {
                                 Button {
                                     lastFocusedFolderID = category.id
                                     lastFocusedItemID = nil
+                                    enteredFolderFromCategories = true
                                     selectedFolderID = category.id
                                 } label: {
-                                    HStack(spacing: 16) {
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(Color.white.opacity(0.08))
-                                            OzResilientImage(urls: [preview?.artworkURLs.first], contentMode: .fill) {
-                                                Image(systemName: isHidden ? "eye.slash.fill" : section.icon)
-                                                    .font(.system(size: 28, weight: .semibold))
-                                                    .foregroundStyle(isHidden ? .orange : theme.accent)
-                                            }
-                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                        }
-                                        .frame(width: 66, height: 82)
-
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            Text(isPinned ? "📌 \(category.name)" : category.name)
-                                                .font(.system(size: 26, weight: .bold, design: .rounded))
-                                                .foregroundStyle(.white)
-                                                .lineLimit(2)
-                                            Text(isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()))
-                                                .font(.system(size: 21, weight: .medium))
-                                                .foregroundStyle(isHidden ? .orange : .white.opacity(0.58))
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 21, weight: .bold))
-                                            .foregroundStyle(.white.opacity(0.45))
-                                    }
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 12)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                            .fill(Color.white.opacity(isHidden ? 0.04 : 0.07))
+                                    TVPosterWallCategoryTile(
+                                        title: category.name,
+                                        countText: isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()),
+                                        artworkURLs: preview?.artworkURLs ?? [],
+                                        fallbackIcon: section.icon,
+                                        isPinned: isPinned,
+                                        isHidden: isHidden,
+                                        height: 172
                                     )
                                 }
-                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
+                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.04, fillOnFocus: false, focusBorderColor: theme.accent))
                                 .focused($focusedFolderID, equals: category.id)
                                 .id("mfolder-\(category.id)")
                                 .contextMenu {
@@ -2002,13 +2287,20 @@ struct TVMediaStorefrontView: View {
                     }
                 }
                 .onAppear {
+                    let shouldFocus = returnedToCategoriesFromFolder || autoFocusOnAppear
+                    returnedToCategoriesFromFolder = false
                     let target = lastFocusedFolderID.flatMap { saved in
                         categories.contains(where: { $0.id == saved }) ? saved : nil
                     } ?? categories.first?.id
                     if let target {
+                        if shouldFocus {
+                            focusedFolderID = target
+                        }
                         DispatchQueue.main.async {
-                            proxy.scrollTo("mfolder-\(target)", anchor: .center)
-                            if autoFocusOnAppear {
+                            if target != categories.first?.id {
+                                proxy.scrollTo("mfolder-\(target)", anchor: .center)
+                            }
+                            if shouldFocus {
                                 focusedFolderID = target
                             }
                         }
@@ -2019,8 +2311,10 @@ struct TVMediaStorefrontView: View {
                         categories.contains(where: { $0.id == saved }) ? saved : nil
                     } ?? categories.first?.id
                     if let target {
-                        proxy.scrollTo("mfolder-\(target)", anchor: .center)
-                        focusedFolderID = target
+                        DispatchQueue.main.async {
+                            proxy.scrollTo("mfolder-\(target)", anchor: .center)
+                            focusedFolderID = target
+                        }
                     }
                 }
             }
@@ -2031,88 +2325,30 @@ struct TVMediaStorefrontView: View {
     @ViewBuilder
     private func storefrontPosterButton(item: StreamItem, queue: [StreamItem], focusKey: String) -> some View {
         let fav = userStore.isFavourite(item, in: section)
-        let ratingText = TopShelfEntry.formatRating(item.rating)
-        let quality = TopShelfEntry.inferQualityTags(from: item.name).first
+        let cleanTitle = TopShelfEntry.cleanDisplayTitle(item.name)
+        let ratingText = TopShelfEntry.formatRating(item.rating)?
+            .replacingOccurrences(of: "/ 10", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let yearText = item.releaseYear.map(String.init) ?? TopShelfEntry.inferReleaseYear(from: item.name).map(String.init)
+        let metaLine = [yearText, ratingText].compactMap { $0 }.joined(separator: " · ")
+        let is4K = TopShelfEntry.inferQualityTags(from: item.name).contains("4K")
         let prog = userStore.historyEntry(for: item.id, in: section)?.progress
 
         Button {
             lastFocusedItemID = item.id
             onSelectItem(section, item, queue)
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                ZStack(alignment: .bottomLeading) {
-                    OzResilientImage(
-                        urls: [item.artwork, item.backdrop],
-                        contentMode: .fill,
-                        fallbackTitle: item.name,
-                        allowIMDbRescue: section != .live
-                    ) {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(theme.primaryIdle)
-                            .overlay(
-                                Image(systemName: section.icon)
-                                    .font(.system(size: 48, weight: .light))
-                                    .foregroundStyle(.white.opacity(0.7))
-                            )
-                    }
-                    .frame(height: 245)
-                    .frame(maxWidth: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                    if let prog, prog > 0.02, prog < 0.96 {
-                        GeometryReader { bar in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(.black.opacity(0.6))
-                                Capsule().fill(theme.accent).frame(width: max(8, bar.size.width * prog))
-                            }
-                        }
-                        .frame(height: 5)
-                        .padding(10)
-                    }
-                }
-                .overlay(alignment: .topLeading) {
-                    if let quality {
-                        Text(quality)
-                            .font(.system(size: 17, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(theme.accent, in: Capsule())
-                            .padding(9)
-                    }
-                }
-                .overlay(alignment: .topTrailing) {
-                    HStack(spacing: 5) {
-                        if let ratingText {
-                            Text("★ \(ratingText)")
-                                .font(.system(size: 18, weight: .bold, design: .rounded))
-                                .foregroundStyle(.yellow)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(.black.opacity(0.76), in: Capsule())
-                        }
-                        if fav {
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(.pink)
-                                .padding(6)
-                                .background(.black.opacity(0.70), in: Circle())
-                        }
-                    }
-                    .padding(9)
-                }
-
-                Text(TopShelfEntry.cleanDisplayTitle(item.name))
-                    .font(.system(size: 25, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.94))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 6)
-            }
+            TVFocusRevealPosterCard(
+                item: item,
+                section: section,
+                cleanTitle: cleanTitle,
+                metaLine: metaLine,
+                is4K: is4K,
+                isFavourite: fav,
+                progress: prog
+            )
         }
-        .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+        .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.07, fillOnFocus: false))
         .focused($focusedCardKey, equals: focusKey)
         .contextMenu {
             Button {
@@ -2138,12 +2374,15 @@ struct TVMediaStorefrontView: View {
     }
 }
 
-/// OzOTV 3.0 Peacock × YouTube TV "Live Broadcast Desk" (live mini-canvas + EPG progress + Multi-View + smart channel surf).
 private struct DeskLiveVideoSurface: UIViewRepresentable {
     let player: VLCMediaPlayer
 
     func makeUIView(context: Context) -> OzVLCAutoLayoutView {
         let view = OzVLCAutoLayoutView()
+        view.onVideoSubviewAttachedOrResized = { [weak player, weak view] in
+            guard let player else { return }
+            OzVLCPlayerConfig.syncVideoOutputGeometry(player: player, aspectRatio: "default", drawableView: view)
+        }
         player.drawable = view
         return view
     }
@@ -2156,44 +2395,15 @@ private struct DeskLiveVideoSurface: UIViewRepresentable {
 }
 
 struct TVLiveBroadcastDeskView: View {
-    private enum PreviewAudioLevel: Int {
-        case muted = 0
-        case low = 25
-        case full = 100
-
-        func next() -> PreviewAudioLevel {
-            switch self {
-            case .muted: return .low
-            case .low: return .full
-            case .full: return .muted
-            }
-        }
-
-        var icon: String {
-            switch self {
-            case .muted: return "speaker.slash.fill"
-            case .low: return "speaker.wave.1.fill"
-            case .full: return "speaker.wave.2.fill"
-            }
-        }
-
-        var badgeText: String {
-            switch self {
-            case .muted: return "LIVE · MUTED"
-            case .low: return "LIVE · LOW VOL"
-            case .full: return "LIVE · AUDIO ON"
-            }
-        }
-    }
-
     @Environment(\.appLanguage) private var lang
     @Environment(\.ozTheme) private var theme
 
     let store: IPTVStore
     let userStore: UserLibraryStore
-    let credentials: ProviderCredentials
-    let appSettings: AppSettings
+    let hasParentalPIN: Bool
+    let liveCachingMs: Int
     let isLowDataActive: Bool
+    let isPreviewPaused: Bool
     @Binding var selectedFolderID: String?
     @Binding var showHiddenCategories: Bool
     @Binding var selectedPillID: String
@@ -2204,23 +2414,12 @@ struct TVLiveBroadcastDeskView: View {
     let resolvePlaybackURL: (StreamItem) -> URL?
     let onPlayFullscreen: (StreamItem, [StreamItem]) -> Void
     let onOpenMultiView: ([StreamItem]) -> Void
-    let onOpenTVGuide: () -> Void
+    let onOpenTVGuide: (() -> Void)?
     let onOpenCustomLists: () -> Void
     let onUnlockHiddenCategories: () -> Void
     let onToggleFavourite: (StreamItem) -> Void
-    var onSelectVODMovie: ((StreamItem) -> Void)? = nil
-
-    @State private var previewPlayer = VLCMediaPlayer()
-    @State private var activeChannelID: String?
-    @State private var isPreviewPlaying = false
-    @State private var previewAudioLevel: PreviewAudioLevel = .muted
-    @State private var previewStartedWithNoAudio = true
-    @State private var previewReloadToken = 0
-    @State private var lastLoadedStageID: String?
-    @State private var activeEPG: [EPGProgram] = []
-    @State private var rowEPGCache: [String: EPGNowNext] = [:]
-    @State private var overridingChannel: StreamItem?
-    @FocusState private var focusedChannelID: String?
+    @State private var enteredFolderFromCategories = false
+    @State private var returnedToCategoriesFromFolder = false
     @FocusState private var focusedFolderID: String?
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
@@ -2233,18 +2432,27 @@ struct TVLiveBroadcastDeskView: View {
         return text
     }
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateStyle = .none
-        f.timeStyle = .short
-        return f
-    }()
+    private var availableFavourites: [FavouriteEntry] {
+        userStore.favouriteLiveChannels.compactMap { entry in
+            guard let channel = store.catalogItem(matching: entry.item, in: .live) else { return nil }
+            var current = entry
+            current.item = channel
+            return current
+        }
+    }
 
-    private var pills: [LiveDeskPill] {
+    private var cachedAllowedLive: [StreamItem] {
+        store.liveAllowedChannels(
+            hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+            kidsMode: userStore.activeProfile.isKids
+        )
+    }
+
+    private func buildPills(allLive: [StreamItem]) -> [LiveDeskPill] {
         LiveBroadcastDeskEngine.buildPills(
-            allLive: store.items[.live] ?? [],
+            allLive: allLive,
             liveCategories: store.categories[.live] ?? [],
-            favourites: userStore.favourites,
+            favourites: availableFavourites,
             customLists: userStore.customChannelLists,
             recentChannelIDs: userStore.lastChannelRecall.recentChannelIDs,
             lastChannelID: userStore.lastChannelRecall.currentChannelID,
@@ -2254,9 +2462,7 @@ struct TVLiveBroadcastDeskView: View {
     }
 
     private var visibleLiveCategories: [ProviderCategory] {
-        LiveBroadcastDeskEngine.visibleCategories(
-            from: store.categories[.live] ?? [],
-            allLive: store.items[.live] ?? [],
+        store.liveVisibleCategories(
             pinnedCategoryKeys: userStore.pinnedCategoryKeys,
             hiddenCategoryKeys: userStore.hiddenCategoryKeys,
             includeHidden: showHiddenCategories,
@@ -2264,22 +2470,28 @@ struct TVLiveBroadcastDeskView: View {
         )
     }
 
-    private func channelsForPill(_ pill: LiveDeskPill) -> [StreamItem] {
-        if pill.kind == .categories, let folderID = selectedFolderID {
-            return LiveBroadcastDeskEngine.channelsInCategory(
-                folderID,
-                allLive: store.items(in: .live, categoryID: folderID),
-                liveCategories: store.categories[.live] ?? [],
-                hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                includeHidden: showHiddenCategories,
-                kidsMode: userStore.activeProfile.isKids
-            )
+    private func channelsForPill(_ pill: LiveDeskPill, allowedLive: [StreamItem]) -> [StreamItem] {
+        if pill.kind == .allChannels {
+            return allowedLive
+        }
+        if pill.kind == .categories {
+            if let folderID = selectedFolderID {
+                return LiveBroadcastDeskEngine.channelsInCategory(
+                    folderID,
+                    allLive: store.items(in: .live, categoryID: folderID),
+                    liveCategories: store.categories[.live] ?? [],
+                    hiddenCategoryKeys: userStore.hiddenCategoryKeys,
+                    includeHidden: showHiddenCategories,
+                    kidsMode: userStore.activeProfile.isKids
+                )
+            }
+            if visibleLiveCategories.count > 1 { return [] }
         }
         return LiveBroadcastDeskEngine.channels(
             for: pill,
-            allLive: store.items[.live] ?? [],
+            allLive: allowedLive,
             liveCategories: store.categories[.live] ?? [],
-            favourites: userStore.favourites,
+            favourites: availableFavourites,
             customLists: userStore.customChannelLists,
             recentChannelIDs: userStore.lastChannelRecall.recentChannelIDs,
             lastChannelID: userStore.lastChannelRecall.currentChannelID,
@@ -2289,278 +2501,33 @@ struct TVLiveBroadcastDeskView: View {
         )
     }
 
-    private func stopPreview() {
-        isPreviewPlaying = false
-        previewPlayer.stop()
-        previewPlayer.media = nil
-    }
-
-    private func applyPreviewAudioLevel(_ level: PreviewAudioLevel) {
-        previewPlayer.audio?.passthrough = false
-        switch level {
-        case .muted:
-            previewPlayer.equalizer = nil
-            previewPlayer.audio?.isMuted = true
-            previewPlayer.audio?.volume = 0
-        case .low:
-            // tvOS audiounit_ios ignores player.audio.volume over HDMI/AirPlay; apply true -22 dB DSP attenuation via VLCAudioEqualizer
-            let eq = VLCAudioEqualizer()
-            eq.preAmplification = -18.0
-            for band in eq.bands {
-                band.amplification = -4.0
-            }
-            previewPlayer.equalizer = eq
-            previewPlayer.audio?.isMuted = false
-            previewPlayer.audio?.volume = 25
-        case .full:
-            previewPlayer.equalizer = nil
-            previewPlayer.audio?.isMuted = false
-            previewPlayer.audio?.volume = 100
-        }
-    }
-
     var body: some View {
-        let deskPills = pills
+        let allowedLive = cachedAllowedLive
+        let deskPills = buildPills(allLive: allowedLive)
         let currentPill = deskPills.first(where: { $0.id == selectedPillID }) ?? deskPills[0]
-        let channels = channelsForPill(currentPill)
-        let stageChannel: StreamItem? = {
-            if let preferred = activeChannelID,
-               let direct = channels.first(where: { $0.id == preferred }) ?? store.item(withID: preferred, in: .live) {
-                return direct
-            }
-            return LiveBroadcastDeskEngine.stageChannel(
-                preferredID: activeChannelID,
-                allLive: store.items[.live] ?? [],
-                liveCategories: store.categories[.live] ?? [],
-                favourites: userStore.favourites,
-                lastChannelID: userStore.lastChannelRecall.currentChannelID,
-                hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                includeHidden: showHiddenCategories,
-                kidsMode: userStore.activeProfile.isKids
-            )
-        }()
-        let stagePrograms = !activeEPG.isEmpty ? activeEPG : (stageChannel.flatMap { store.xmltvPrograms(for: $0) } ?? [])
-        let nowNext = EPGNowNext.resolve(from: stagePrograms, at: .now)
-        let fullscreenQueue = channels.contains(where: { $0.id == stageChannel?.id }) ? channels : (stageChannel.map { [$0] } ?? [])
-
+        let channels = channelsForPill(currentPill, allowedLive: allowedLive)
         VStack(spacing: 16) {
-            // Upper Live Broadcast Stage (stays active across all tabs & inline Categories)
-            if let stageChannel {
-                HStack(alignment: .center, spacing: 32) {
-                    // Live Video Mini-Canvas (slim 480x270 so 2.5+ rows of channels/categories show below!)
-                    Button {
-                        stopPreview()
-                        onPlayFullscreen(stageChannel, fullscreenQueue)
-                    } label: {
-                        ZStack(alignment: .topLeading) {
-                            if appSettings.livePreviewEnabled && !isLowDataActive {
-                                DeskLiveVideoSurface(player: previewPlayer)
-                                    .frame(width: 480, height: 270)
-                            } else {
-                                Color.black.frame(width: 480, height: 270)
-                            }
-
-                            if !isPreviewPlaying {
-                                ZStack {
-                                    Color.black.opacity(0.76)
-                                    VStack(spacing: 10) {
-                                        OzResilientImage(urls: [stageChannel.artwork], contentMode: .fit) {
-                                            Image(systemName: "dot.radiowaves.left.and.right")
-                                                .font(.system(size: 46))
-                                                .foregroundStyle(theme.accent)
-                                        }
-                                        .frame(width: 120, height: 72)
-                                        Text(appSettings.livePreviewEnabled && !isLowDataActive ? t("Tuning live broadcast…") : t("Click to Watch Live"))
-                                            .font(.system(size: 22, weight: .semibold))
-                                            .foregroundStyle(.white.opacity(0.75))
-                                    }
-                                }
-                                .frame(width: 480, height: 270)
-                            }
-
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(Color.red)
-                                    .frame(width: 9, height: 9)
-                                Text(previewAudioLevel.badgeText)
-                                    .font(.system(size: 16, weight: .heavy, design: .rounded))
-                                    .foregroundStyle(.white)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.72), in: Capsule())
-                            .padding(12)
-                        }
-                        .frame(width: 480, height: 270)
-                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    }
-                    .buttonStyle(OzCardButtonStyle(cornerRadius: 20, focusScale: 1.03))
-
-                    // Right Broadcast Cockpit Info & Quick Actions
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 12) {
-                            if let catName = store.categoryName(for: stageChannel, in: .live) {
-                                Text(catName.uppercased())
-                                    .font(.system(size: 18, weight: .heavy, design: .rounded))
-                                    .foregroundStyle(.black)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 4)
-                                    .background(theme.accent, in: Capsule())
-                                    .lineLimit(1)
-                            }
-                            ForEach(TopShelfEntry.inferQualityTags(from: stageChannel.name).prefix(2), id: \.self) { tag in
-                                Text(tag)
-                                    .font(.system(size: 17, weight: .heavy))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 3)
-                                    .background(.white.opacity(0.16), in: Capsule())
-                            }
-                        }
-
-                        Text(stageChannel.name)
-                            .font(.system(size: 44, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-
-                        if let current = nowNext.current {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 10) {
-                                    Text(t("ON NOW"))
-                                        .font(.system(size: 17, weight: .heavy, design: .rounded))
-                                        .foregroundStyle(.black)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 3)
-                                        .background(Color.green, in: Capsule())
-                                    Text(current.title)
-                                        .font(.system(size: 28, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                    Text("\(Self.timeFormatter.string(from: current.start))–\(Self.timeFormatter.string(from: current.end))")
-                                        .font(.system(size: 22, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.65))
-                                }
-                                ProgressView(value: current.progress(at: .now))
-                                    .tint(theme.accent)
-                                    .frame(maxWidth: 520)
-                                if let next = nowNext.next {
-                                    Text("\(t("UP NEXT")): \(next.title) (\(Self.timeFormatter.string(from: next.start)))")
-                                        .font(.system(size: 22, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.68))
-                                        .lineLimit(1)
-                                }
-                            }
-                        } else {
-                            Text(t("Live broadcast ready · Select any channel below to preview or watch full-screen."))
-                                .font(.system(size: 25, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.68))
-                                .lineLimit(2)
-                        }
-
-                        HStack(spacing: 12) {
-                            Button {
-                                stopPreview()
-                                onPlayFullscreen(stageChannel, fullscreenQueue)
-                            } label: {
-                                Label(t("Watch Fullscreen"), systemImage: "play.fill")
-                                    .font(.system(size: 25, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.black)
-                                    .padding(.horizontal, 22)
-                                    .padding(.vertical, 12)
-                                    .background(theme.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.05))
-
-                            if let onSelectVODMovie,
-                               let current = nowNext.current,
-                               let vodHit = store.matchingVODMovie(
-                                    for: current,
-                                    hiddenCategoryKeys: userStore.hiddenCategoryKeys,
-                                    kidsMode: userStore.activeProfile.isKids
-                                ) {
-                                Button {
-                                    stopPreview()
-                                    onSelectVODMovie(vodHit)
-                                } label: {
-                                    Label("On-Demand", systemImage: "film.fill")
-                                        .font(.system(size: 24, weight: .bold, design: .rounded))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 18)
-                                        .padding(.vertical, 12)
-                                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                }
-                                .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.05))
-                            }
-
-                            Button {
-                                let nextLevel = previewAudioLevel.next()
-                                previewAudioLevel = nextLevel
-                                if nextLevel == .muted {
-                                    applyPreviewAudioLevel(.muted)
-                                } else if previewStartedWithNoAudio {
-                                    previewReloadToken &+= 1
-                                } else {
-                                    applyPreviewAudioLevel(nextLevel)
-                                }
-                            } label: {
-                                Image(systemName: previewAudioLevel.icon)
-                                    .font(.system(size: 25, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 12)
-                                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.05))
-
-                            Button {
-                                stopPreview()
-                                onOpenMultiView([stageChannel])
-                            } label: {
-                                Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
-                                    .font(.system(size: 24, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 12)
-                                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.05))
-
-                            Button {
-                                stopPreview()
-                                onOpenTVGuide()
-                            } label: {
-                                Label(t("TV Guide"), systemImage: "calendar.day.timeline.left")
-                                    .font(.system(size: 24, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 12)
-                                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.05))
-
-                            Button {
-                                stopPreview()
-                                onOpenCustomLists()
-                            } label: {
-                                Image(systemName: "list.star")
-                                    .font(.system(size: 25, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 12)
-                                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(OzCardButtonStyle(cornerRadius: 14, focusScale: 1.05))
-                        }
-                        .padding(.top, 4)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 14) {
+                Text(t("Live TV"))
+                    .font(.system(size: 42, weight: .bold, design: .rounded))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button(action: onOpenCustomLists) {
+                    Label(t("Lists"), systemImage: "list.star")
                 }
-                .padding(.horizontal, 54)
-                .padding(.top, 104) // Room for Floating Glass Nav Bar
-                .focusSection()
+                .accessibilityLabel(t("Custom Channel Lists"))
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 10))
+                if let onOpenTVGuide {
+                    Button(action: onOpenTVGuide) {
+                        Label(t("TV Guide"), systemImage: "calendar.day.timeline.left")
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 10))
+                }
             }
+            .font(.system(size: 24, weight: .semibold, design: .rounded))
+            .padding(.horizontal, 54)
+            .focusSection()
 
-            // Middle Clean Filter Bar: Recently Played · Favourites · Categories · (Custom Lists) (Search lives in Floating Glass Nav Bar)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 14) {
                     ForEach(deskPills) { pill in
@@ -2594,109 +2561,24 @@ struct TVLiveBroadcastDeskView: View {
                 .padding(.horizontal, 54)
                 .padding(.vertical, 8)
             }
+            .fixedSize(horizontal: false, vertical: true)
             .scrollClipDisabled()
             .focusSection()
 
-            // Lower Browse Pane (only lower pane swaps between Favourites, inline Categories/Folders, and Channels)
-            lowerBrowsePane(pill: currentPill, channels: channels, stageChannel: stageChannel)
+            lowerBrowsePane(pill: currentPill, channels: channels)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .onAppear {
-            previewAudioLevel = appSettings.livePreviewMuted ? .muted : .low
-            if activeChannelID == nil, let initial = stageChannel {
-                activeChannelID = initial.id
-            }
-            store.ensureSmartEPGReady(
-                credentials: credentials,
-                preferredLanguages: userStore.tasteProfile.contentLanguages
-            )
-        }
-        .onChange(of: stageChannel?.id) { _, newStageID in
-            if activeChannelID == nil, let newStageID {
-                activeChannelID = newStageID
-            }
-        }
-        .fullScreenCover(item: $overridingChannel) { target in
-            EPGChannelOverrideSheet(
-                channel: target,
-                store: store,
-                onApplied: {
-                    if let matched = store.xmltvPrograms(for: target) {
-                        rowEPGCache[target.id] = EPGNowNext.resolve(from: matched, at: .now)
-                        if stageChannel?.id == target.id {
-                            activeEPG = matched
-                        }
-                    } else {
-                        rowEPGCache.removeValue(forKey: target.id)
-                    }
-                }
-            )
-            .environment(\.appLanguage, lang)
-            .environment(\.ozTheme, theme)
-        }
-        .onChange(of: focusedChannelID) { _, newID in
-            if let newID {
-                activeChannelID = newID
-                lastFocusedChannelID = newID
-            }
-        }
-        .task(id: "\(stageChannel?.id ?? "")-\(previewReloadToken)") {
-            stopPreview()
-            guard let channel = stageChannel else {
-                activeEPG = []
-                lastLoadedStageID = nil
-                return
-            }
-            let isChannelSwitch = channel.id != lastLoadedStageID
-            if isChannelSwitch {
-                activeEPG = []
-                try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled else { return }
-                lastLoadedStageID = channel.id
-                let fetched = await store.fetchFullEPG(for: channel, credentials: credentials)
-                guard !Task.isCancelled else { return }
-                activeEPG = fetched
-                rowEPGCache[channel.id] = EPGNowNext.resolve(from: fetched, at: .now)
-            }
-
-            guard appSettings.livePreviewEnabled && !isLowDataActive,
-                  let url = resolvePlaybackURL(channel),
-                  let media = VLCMedia(url: url) else { return }
-            media.addOption(":network-caching=\(appSettings.liveCachingMs)")
-            media.addOption(":live-caching=\(appSettings.liveCachingMs)")
-            media.addOption(":spdif=0")
-            let startMuted = previewAudioLevel == .muted
-            previewStartedWithNoAudio = startMuted
-            if startMuted {
-                media.addOption(":no-audio")
-            }
-            previewPlayer.media = media
-            applyPreviewAudioLevel(previewAudioLevel)
-            previewPlayer.play()
-
-            for _ in 0..<80 {
-                try? await Task.sleep(for: .milliseconds(100))
-                guard !Task.isCancelled else { return }
-                if previewPlayer.isPlaying {
-                    applyPreviewAudioLevel(previewAudioLevel)
-                    isPreviewPlaying = true
-                    break
-                }
-            }
-        }
-        .onDisappear {
-            stopPreview()
         }
     }
 
     @ViewBuilder
-    private func lowerBrowsePane(pill: LiveDeskPill, channels: [StreamItem], stageChannel: StreamItem?) -> some View {
+    private func lowerBrowsePane(pill: LiveDeskPill, channels: [StreamItem]) -> some View {
         if pill.kind == .categories {
             if let folderID = selectedFolderID {
                 let folderName = (store.categories[.live] ?? []).first(where: { $0.id == folderID })?.name ?? t("Categories")
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 16) {
                         Button {
+                            returnedToCategoriesFromFolder = true
                             selectedFolderID = nil
                         } label: {
                             Label(t("Categories"), systemImage: "chevron.left")
@@ -2713,7 +2595,7 @@ struct TVLiveBroadcastDeskView: View {
                             .foregroundStyle(.white)
                             .lineLimit(1)
 
-                        Text(tf("{1} titles", channels.count.formatted()))
+                        Text(tf("{1} channels", channels.count.formatted()))
                             .font(.system(size: 21, weight: .semibold))
                             .foregroundStyle(theme.accent)
                             .padding(.horizontal, 12)
@@ -2738,16 +2620,16 @@ struct TVLiveBroadcastDeskView: View {
                         }
                         .frame(maxWidth: .infinity)
                     } else {
-                        channelGridView(pill: pill, channels: channels, stageChannel: stageChannel)
+                        channelBrowser(pill: pill, channels: channels)
                     }
                 }
             } else if visibleLiveCategories.count <= 1 && !channels.isEmpty {
-                channelGridView(pill: pill, channels: channels, stageChannel: stageChannel)
+                channelBrowser(pill: pill, channels: channels)
             } else {
                 inlineCategoriesGridView()
             }
         } else {
-            channelGridView(pill: pill, channels: channels, stageChannel: stageChannel)
+            channelBrowser(pill: pill, channels: channels)
         }
     }
 
@@ -2766,7 +2648,7 @@ struct TVLiveBroadcastDeskView: View {
                             Button {
                                 if showHiddenCategories {
                                     showHiddenCategories = false
-                                } else if appSettings.hasParentalPIN {
+                                } else if hasParentalPIN {
                                     onUnlockHiddenCategories()
                                 } else {
                                     showHiddenCategories = true
@@ -2798,45 +2680,21 @@ struct TVLiveBroadcastDeskView: View {
                             let isHidden = userStore.isCategoryHidden(category.id, in: .live)
                             Button {
                                 lastFocusedFolderID = category.id
+                                enteredFolderFromCategories = true
                                 selectedFolderID = category.id
                             } label: {
-                                HStack(spacing: 16) {
-                                    ZStack {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(Color.white.opacity(0.08))
-                                            OzResilientImage(urls: [preview?.artworkURLs.first], contentMode: .fit) {
-                                                Image(systemName: isHidden ? "eye.slash.fill" : "square.grid.2x2.fill")
-                                                    .font(.system(size: 28, weight: .semibold))
-                                                    .foregroundStyle(isHidden ? .orange : theme.accent)
-                                            }
-                                            .padding(8)
-                                    }
-                                    .frame(width: 76, height: 56)
-
-                                    VStack(alignment: .leading, spacing: 4) {
-                                            Text(isPinned ? "📌 \(category.name)" : category.name)
-                                                .font(.system(size: 26, weight: .bold, design: .rounded))
-                                                .foregroundStyle(.white)
-                                                .lineLimit(1)
-                                            Text(isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()))
-                                                .font(.system(size: 21, weight: .medium))
-                                                .foregroundStyle(isHidden ? .orange : .white.opacity(0.58))
-                                                .lineLimit(1)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                                    Image(systemName: "chevron.right")
-                                            .font(.system(size: 21, weight: .bold))
-                                            .foregroundStyle(.white.opacity(0.45))
-                                }
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 15)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                            .fill(Color.white.opacity(isHidden ? 0.04 : 0.07))
+                                TVPosterWallCategoryTile(
+                                    title: category.name,
+                                    countText: isHidden ? tf("Hidden · {1} channels", count.formatted()) : tf("{1} channels", count.formatted()),
+                                    artworkURLs: preview?.artworkURLs ?? [],
+                                    fallbackIcon: "tv.fill",
+                                    isPinned: isPinned,
+                                    isHidden: isHidden,
+                                    isLiveLogos: true,
+                                    height: 148
                                 )
                             }
-                            .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
+                            .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.04, fillOnFocus: false, focusBorderColor: theme.accent))
                             .focused($focusedFolderID, equals: category.id)
                             .id("folder-\(category.id)")
                             .contextMenu {
@@ -2867,11 +2725,19 @@ struct TVLiveBroadcastDeskView: View {
                 if let newValue { lastFocusedFolderID = newValue }
             }
             .onAppear {
-                if let restore = lastFocusedFolderID, categories.contains(where: { $0.id == restore }) {
+                let shouldFocus = returnedToCategoriesFromFolder || autoFocusOnAppear
+                returnedToCategoriesFromFolder = false
+                let target = lastFocusedFolderID.flatMap { saved in
+                    categories.contains(where: { $0.id == saved }) ? saved : nil
+                } ?? categories.first?.id
+                if let target {
+                    if shouldFocus { focusedFolderID = target }
                     DispatchQueue.main.async {
-                        proxy.scrollTo("folder-\(restore)", anchor: .center)
-                        if autoFocusOnAppear {
-                            focusedFolderID = restore
+                        if target != categories.first?.id {
+                            proxy.scrollTo("folder-\(target)", anchor: .center)
+                        }
+                        if shouldFocus {
+                            focusedFolderID = target
                         }
                     }
                 }
@@ -2881,138 +2747,404 @@ struct TVLiveBroadcastDeskView: View {
                     categories.contains(where: { $0.id == saved }) ? saved : nil
                 } ?? categories.first?.id
                 if let target {
-                    proxy.scrollTo("folder-\(target)", anchor: .center)
-                    focusedFolderID = target
+                    DispatchQueue.main.async {
+                        if target != categories.first?.id {
+                            proxy.scrollTo("folder-\(target)", anchor: .center)
+                        }
+                        focusedFolderID = target
+                    }
                 }
             }
         }
         .focusSection()
     }
 
-    private func channelGridView(pill: LiveDeskPill, channels: [StreamItem], stageChannel: StreamItem?) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 3),
-                    spacing: 20
-                ) {
-                    ForEach(Array(channels.enumerated()), id: \.element.id) { idx, channel in
-                        let fav = userStore.isFavourite(channel, in: .live)
-                        let isStage = stageChannel?.id == channel.id
-                        let cachedNow = rowEPGCache[channel.id]?.current
-                            ?? store.currentProgram(for: channel)
-                        Button {
-                            lastFocusedChannelID = channel.id
-                            stopPreview()
-                            onPlayFullscreen(channel, channels)
-                        } label: {
-                            HStack(spacing: 16) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(Color.white.opacity(0.08))
-                                    OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
-                                        Image(systemName: "dot.radiowaves.left.and.right")
-                                                .font(.system(size: 30))
-                                                .foregroundStyle(theme.accent)
-                                    }
-                                    .padding(8)
-                                }
-                                .frame(width: 82, height: 58)
+    @ViewBuilder
+    private func channelBrowser(pill: LiveDeskPill, channels: [StreamItem]) -> some View {
+        if channels.isEmpty {
+            ContentUnavailableView(t("No Channels in This View"), systemImage: "tv.slash")
+        } else {
+            TVLiveChannelBrowser(
+                channels: channels,
+                store: store,
+                userStore: userStore,
+                showsRecentActions: pill.kind == .recentlyPlayed,
+                liveCachingMs: liveCachingMs,
+                isLowDataActive: isLowDataActive,
+                isPreviewPaused: isPreviewPaused,
+                lastFocusedChannelID: $lastFocusedChannelID,
+                focusTrigger: focusTrigger,
+                autoFocusOnAppear: enteredFolderFromCategories || autoFocusOnAppear,
+                resolvePlaybackURL: resolvePlaybackURL,
+                onPlay: onPlayFullscreen,
+                onOpenMultiView: onOpenMultiView,
+                onToggleFavourite: onToggleFavourite
+            )
+            .id("\(pill.id)-\(selectedFolderID ?? "root")")
+            .onDisappear {
+                enteredFolderFromCategories = false
+            }
+        }
+    }
+}
 
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(String(format: "CH %02d", idx + 1))
-                                                .font(.system(size: 18, weight: .heavy, design: .monospaced))
-                                                .foregroundStyle(isStage ? theme.accent : .white.opacity(0.50))
-                                        if isStage {
-                                                Circle().fill(Color.green).frame(width: 8, height: 8)
-                                        }
-                                    }
-                                    Text(channel.name)
-                                        .font(.system(size: 26, weight: .bold, design: .rounded))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(1)
-                                    if let cachedNow {
-                                        Text(cachedNow.title)
-                                                .font(.system(size: 21, weight: .medium))
-                                                .foregroundStyle(theme.accent.opacity(0.92))
-                                                .lineLimit(1)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
+private struct TVLiveChannelBrowser: View {
+    @Environment(\.appLanguage) private var lang
+    @Environment(\.ozTheme) private var theme
+    let channels: [StreamItem]
+    let store: IPTVStore
+    let userStore: UserLibraryStore
+    let showsRecentActions: Bool
+    let liveCachingMs: Int
+    let isLowDataActive: Bool
+    let isPreviewPaused: Bool
+    @Binding var lastFocusedChannelID: String?
+    let focusTrigger: Int
+    let autoFocusOnAppear: Bool
+    let resolvePlaybackURL: (StreamItem) -> URL?
+    let onPlay: (StreamItem, [StreamItem]) -> Void
+    let onOpenMultiView: ([StreamItem]) -> Void
+    let onToggleFavourite: (StreamItem) -> Void
 
-                                if fav {
-                                    Image(systemName: "heart.fill")
-                                        .font(.system(size: 23, weight: .bold))
-                                        .foregroundStyle(.pink)
-                                }
-                            }
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 14)
-                            .background(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .fill(isStage ? theme.accent.opacity(0.16) : Color.white.opacity(0.07))
-                            )
+    private static let pageSize = 120
+
+    @FocusState private var focusedChannelID: String?
+    @State private var inspectedChannelID: String?
+    @State private var visibleCount: Int = pageSize
+    @State private var previewPlayer: VLCMediaPlayer?
+    @State private var isPreviewPlaying = false
+    @AppStorage("ozotv.livePreviewMuted.v1") private var isPreviewMuted = false
+    @State private var activePreviewChannelID: String?
+
+    private func t(_ key: String) -> String { L10n.t(key, language: lang) }
+
+    private func tf(_ key: String, _ args: String...) -> String {
+        var text = t(key)
+        for (idx, arg) in args.enumerated() {
+            text = text.replacingOccurrences(of: "{\(idx + 1)}", with: arg)
+        }
+        return text
+    }
+
+    private func inspectedChannel(in visible: [StreamItem]) -> StreamItem? {
+        let id = focusedChannelID ?? inspectedChannelID ?? lastFocusedChannelID
+        if let id {
+            if let match = visible.first(where: { $0.id == id }) {
+                return match
+            }
+            if let cached = store.item(withID: id, in: .live), channels.contains(where: { $0.id == cached.id }) {
+                return cached
+            }
+        }
+        return visible.first
+    }
+
+    private func ensureVisible(channelID: String?) {
+        guard let channelID,
+              let idx = channels.firstIndex(where: { $0.id == channelID }),
+              idx >= visibleCount else { return }
+        visibleCount = min(channels.count, ((idx / Self.pageSize) + 1) * Self.pageSize)
+    }
+
+    private func expandVisibleIfNeeded(for channelID: String, visible: [StreamItem]) {
+        guard visibleCount < channels.count else { return }
+        if let idx = visible.firstIndex(where: { $0.id == channelID }), idx >= visible.count - 15 {
+            visibleCount = min(channels.count, visibleCount + Self.pageSize)
+        }
+    }
+
+    var body: some View {
+        let effectiveCount = min(channels.count, visibleCount)
+        let visible = Array(channels.prefix(effectiveCount))
+        let inspected = inspectedChannel(in: visible)
+        HStack(alignment: .top, spacing: 36) {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 12) {
+                        ForEach(visible) { channel in
+                            channelRow(channel, isInspected: inspected?.id == channel.id)
                         }
-                        .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
-                        .focused($focusedChannelID, equals: channel.id)
-                        .id("ch-\(channel.id)")
-                    .contextMenu {
-                        Button {
-                            onToggleFavourite(channel)
-                        } label: {
-                            Label(fav ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: fav ? "heart.slash" : "heart")
-                        }
-                        Button {
-                            stopPreview()
-                            let pair = stageChannel != nil && stageChannel?.id != channel.id ? [stageChannel!, channel] : [channel]
-                            onOpenMultiView(pair)
-                        } label: {
-                            Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
-                        }
-                        Button {
-                            stopPreview()
-                            overridingChannel = channel
-                        } label: {
-                            Label("Match EPG Channel…", systemImage: "wand.and.stars")
-                        }
-                        if pill.kind == .recentlyPlayed {
-                            Button(role: .destructive) {
-                                userStore.removeRecentLiveChannel(channel.id)
+                        if visible.count < channels.count {
+                            Button {
+                                visibleCount = min(channels.count, visibleCount + Self.pageSize)
                             } label: {
-                                Label(t("Remove"), systemImage: "trash")
+                                Label(
+                                    tf("Show more channels ({1} of {2})", visible.count.formatted(), channels.count.formatted()),
+                                    systemImage: "plus.circle"
+                                )
+                                .font(.system(size: 24, weight: .semibold, design: .rounded))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
                             }
+                            .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 16, horizontalPadding: 18, verticalPadding: 10))
                         }
                     }
+                    .padding(10)
                 }
-                }
-                .padding(.horizontal, 54)
-                .padding(.vertical, 16)
-            }
-            .onAppear {
-                let target = lastFocusedChannelID.flatMap { saved in
-                    channels.contains(where: { $0.id == saved }) ? saved : nil
-                } ?? channels.first?.id
-                if let target {
+                .onAppear {
+                    ensureVisible(channelID: lastFocusedChannelID)
+                    guard let target = inspected?.id else { return }
                     DispatchQueue.main.async {
-                        proxy.scrollTo("ch-\(target)", anchor: .center)
+                        if target != visible.first?.id {
+                            proxy.scrollTo(target, anchor: .center)
+                        }
                         if autoFocusOnAppear {
                             focusedChannelID = target
                         }
                     }
                 }
+                .onChange(of: focusTrigger) { _, _ in
+                    let target = inspectedChannel(in: visible)?.id
+                    ensureVisible(channelID: target)
+                    guard let target else { return }
+                    DispatchQueue.main.async {
+                        if target != visible.first?.id {
+                            proxy.scrollTo(target, anchor: .center)
+                        }
+                        focusedChannelID = target
+                    }
+                }
+                .onChange(of: focusedChannelID) { _, id in
+                    if let id {
+                        inspectedChannelID = id
+                        expandVisibleIfNeeded(for: id, visible: visible)
+                    }
+                }
             }
-            .onChange(of: focusTrigger) { _, _ in
-                let target = lastFocusedChannelID.flatMap { saved in
-                    channels.contains(where: { $0.id == saved }) ? saved : nil
-                } ?? channels.first?.id
-                if let target {
-                    proxy.scrollTo("ch-\(target)", anchor: .center)
-                    focusedChannelID = target
+            .frame(width: 640)
+            .focusSection()
+
+            if let inspected {
+                channelCard(inspected)
+                    .focusSection()
+            }
+        }
+        .padding(.horizontal, 54)
+        .padding(.bottom, 28)
+        .task(id: "\(inspected?.id ?? "")|\(isPreviewPaused)|\(isLowDataActive)") {
+            guard !isPreviewPaused, !isLowDataActive, let target = inspected else {
+                stopPreview()
+                return
+            }
+            if activePreviewChannelID != target.id {
+                stopPreview()
+                // Wait ~1.1s on the focused channel so rapid surfing doesn't open streams unnecessarily
+                try? await Task.sleep(for: .milliseconds(1100))
+                guard !Task.isCancelled else { return }
+            }
+            guard !isPreviewPaused, !isLowDataActive,
+                  let url = resolvePlaybackURL(target),
+                  let media = VLCMedia(url: url) else { return }
+            let player = previewPlayer ?? {
+                let created = VLCMediaPlayer()
+                previewPlayer = created
+                return created
+            }()
+            activePreviewChannelID = target.id
+            media.addOption(":network-caching=\(liveCachingMs)")
+            media.addOption(":live-caching=\(liveCachingMs)")
+            media.addOption(":spdif=0")
+            player.media = media
+            applyPreviewAudio()
+            player.play()
+
+            for _ in 0..<80 {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                if player.isPlaying {
+                    applyPreviewAudio()
+                    isPreviewPlaying = true
+                    break
                 }
             }
         }
-        .focusSection()
+        .onAppear {
+            if previewPlayer == nil {
+                previewPlayer = VLCMediaPlayer()
+            }
+        }
+        .onChange(of: isPreviewMuted) { _, _ in
+            applyPreviewAudio()
+        }
+        .onDisappear {
+            stopPreview()
+        }
+    }
+
+    private func stopPreview() {
+        isPreviewPlaying = false
+        activePreviewChannelID = nil
+        previewPlayer?.stop()
+        previewPlayer?.media = nil
+    }
+
+    private func applyPreviewAudio() {
+        guard let player = previewPlayer else { return }
+        player.audio?.passthrough = false
+        if isPreviewMuted {
+            player.equalizer = nil
+            player.audio?.isMuted = true
+            player.audio?.volume = 0
+        } else {
+            let eq = VLCAudioEqualizer()
+            eq.preAmplification = -18.0
+            for band in eq.bands {
+                band.amplification = -4.0
+            }
+            player.equalizer = eq
+            player.audio?.isMuted = false
+            player.audio?.volume = 25
+        }
+    }
+
+    private func play(_ channel: StreamItem) {
+        stopPreview()
+        lastFocusedChannelID = channel.id
+        onPlay(channel, channels)
+    }
+
+    private func channelRow(_ channel: StreamItem, isInspected: Bool) -> some View {
+        let isFavourite = userStore.isFavourite(channel, in: .live)
+        return Button {
+            play(channel)
+        } label: {
+            HStack(spacing: 16) {
+                logo(channel, size: 72)
+                Text(channel.name)
+                    .font(.system(size: 28, weight: .semibold, design: .rounded))
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if isFavourite {
+                    Image(systemName: "heart.fill")
+                        .foregroundStyle(.pink)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(isInspected ? theme.accent.opacity(0.16) : .white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.02, fillOnFocus: true))
+        .focused($focusedChannelID, equals: channel.id)
+        .id(channel.id)
+        .contextMenu {
+            Button {
+                onToggleFavourite(channel)
+            } label: {
+                Label(isFavourite ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: isFavourite ? "heart.slash" : "heart")
+            }
+            Button {
+                stopPreview()
+                onOpenMultiView([channel])
+            } label: {
+                Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
+            }
+            if showsRecentActions {
+                Button(t("Remove"), role: .destructive) {
+                    userStore.removeRecentLiveChannel(channel.id)
+                }
+            }
+        }
+    }
+
+    private func channelCard(_ channel: StreamItem) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Button {
+                play(channel)
+            } label: {
+                ZStack(alignment: .topLeading) {
+                    if !isLowDataActive && !isPreviewPaused, let previewPlayer {
+                        DeskLiveVideoSurface(player: previewPlayer)
+                    } else {
+                        Color.black
+                    }
+
+                    if !isPreviewPlaying || isLowDataActive || isPreviewPaused {
+                        ZStack {
+                            Color.black.opacity(0.80)
+                            VStack(spacing: 12) {
+                                logo(channel, size: 132)
+                                Text(isLowDataActive ? t("Click to Watch Live") : t("Tuning live preview…"))
+                                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Circle().fill(.red).frame(width: 9, height: 9)
+                            .accessibilityHidden(true)
+                        Text(t("LIVE"))
+                            .font(.system(size: 17, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.68), in: Capsule())
+                    .padding(14)
+                }
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .frame(maxHeight: 390)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.02))
+
+            HStack(spacing: 16) {
+                logo(channel, size: 78)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(channel.name)
+                        .font(.system(size: 36, weight: .bold, design: .rounded))
+                        .lineLimit(2)
+                    if let category = store.categoryName(for: channel, in: .live) {
+                        Text(category)
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 14) {
+                Button {
+                    play(channel)
+                } label: {
+                    Label(t("Watch Fullscreen"), systemImage: "play.fill")
+                }
+                .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
+                Button {
+                    stopPreview()
+                    onOpenMultiView([channel])
+                } label: {
+                    Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
+                }
+                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 12))
+                if !isLowDataActive {
+                    Button {
+                        isPreviewMuted.toggle()
+                    } label: {
+                        Label(isPreviewMuted ? t("Unmute") : t("Mute"), systemImage: isPreviewMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    }
+                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 12))
+                }
+            }
+            .font(.system(size: 23, weight: .semibold, design: .rounded))
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 22))
+    }
+
+    private func logo(_ channel: StreamItem, size: CGFloat) -> some View {
+        OzResilientImage(urls: [channel.artwork], contentMode: .fit) {
+            Image(systemName: "dot.radiowaves.left.and.right")
+                .font(.system(size: size / 2.5))
+                .foregroundStyle(theme.accent)
+        }
+        .padding(8)
+        .frame(width: size, height: size * 0.72)
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityHidden(true)
     }
 }
 

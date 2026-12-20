@@ -7,6 +7,9 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import com.ozotv.byd.data.BydGearReader
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ozotv.byd.data.DemoCatalog
@@ -26,17 +29,24 @@ import com.ozotv.byd.model.OzAccentTheme
 import com.ozotv.byd.model.PlaybackRequest
 import com.ozotv.byd.model.ProfileDataBundle
 import com.ozotv.byd.model.ProviderCategory
+import com.ozotv.byd.model.ProviderCatalogReconciler
 import com.ozotv.byd.model.ProviderProfile
 import com.ozotv.byd.model.ProviderSourceType
+import com.ozotv.byd.model.ProviderSwitchSummary
 import com.ozotv.byd.model.SavedItemEntry
 import com.ozotv.byd.model.SeriesDetails
 import com.ozotv.byd.model.StreamItem
 import com.ozotv.byd.model.UserProfile
+import com.ozotv.byd.model.VehicleGear
+import com.ozotv.byd.model.VehiclePlaybackMode
 import com.ozotv.byd.model.WatchHistoryEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -70,6 +80,7 @@ data class OzOTVUiState(
     val isCarHardware: Boolean = false,
     val parkedConfirmed: Boolean = true,
     val drivingAudioOnlyMode: Boolean = false,
+    val vehicleGear: VehicleGear = VehicleGear.UNKNOWN,
     val activeTab: NavTab = NavTab.LOUNGE,
     val settings: AppSettings = AppSettings(),
     val providers: List<ProviderProfile> = listOf(DemoCatalog.demoProvider),
@@ -94,6 +105,7 @@ data class OzOTVUiState(
     val isNetworkMetered: Boolean = false,
     val pairingUrl: String? = null,
     val pairingStatus: String? = null,
+    val pairedProvider: ProviderProfile? = null,
     val selectedMovie: StreamItem? = null,
     val selectedMovieDetails: MediaInfoDetails? = null,
     val isLoadingMovieDetails: Boolean = false,
@@ -101,10 +113,22 @@ data class OzOTVUiState(
     val selectedSeriesDetails: SeriesDetails? = null,
     val isLoadingSeriesDetails: Boolean = false,
     val activePlayback: PlaybackRequest? = null,
-    val shortEpgByStreamId: Map<String, List<EpgProgram>> = emptyMap()
+    val shortEpgByStreamId: Map<String, List<EpgProgram>> = emptyMap(),
+    val isSwitchingProvider: Boolean = false,
+    val providerSwitchSummary: ProviderSwitchSummary? = null
 ) {
     val isCarModeEffective: Boolean
         get() = settings.carModeEnabled ?: isCarHardware
+
+    val isVideoParked: Boolean
+        get() = !isCarHardware || vehicleGear == VehicleGear.PARK
+
+    val vehiclePlaybackMode: VehiclePlaybackMode
+        get() = when {
+            !isVideoParked && !settings.automaticDriveAudio -> VehiclePlaybackMode.PAUSED
+            !isVideoParked || drivingAudioOnlyMode -> VehiclePlaybackMode.AUDIO_ONLY
+            else -> VehiclePlaybackMode.VIDEO
+        }
 
     val isLowDataEffective: Boolean
         get() = when (settings.lowDataMode) {
@@ -171,18 +195,23 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     private var pairingServer: PhonePairingServer? = null
     private var lastSavedProgressKey: String? = null
     private var lastSavedProgressPosMs: Long = -1L
+    private var providerGeneration: Long = 0L
+    private var parkVerifiedAtMs: Long? = null
 
     init {
         hydrateInitialState()
+        if (_uiState.value.isCarHardware) monitorVehicleGear()
     }
 
     private fun hydrateInitialState() {
         val settings = store.loadSettings()
-        val providers = store.loadProviders()
+        val providers = store.loadProviders(settings.activeProviderId)
         val activeProvider = providers.firstOrNull { it.id == settings.activeProviderId } ?: providers.first()
         val profiles = store.loadUserProfiles()
         val activeProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.first()
-        val profileData = store.loadProfileData(activeProfile.id)
+        // One-time migration for existing users: attach unscoped profile lists to the active provider without wiping preferences.
+        store.migrateLegacyProfileDataIfNeeded(activeProvider.accountKey, profiles.map { it.id })
+        val profileData = store.loadProfileData(activeProfile.id, activeProvider.accountKey)
         val metered = detectMeteredNetwork()
         val tvDevice = detectTvDevice()
         val carHardware = detectCarHardware()
@@ -191,7 +220,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.value = OzOTVUiState(
             isTvDevice = tvDevice,
             isCarHardware = carHardware,
-            parkedConfirmed = !carModeActive,
+            parkedConfirmed = carHardware || !carModeActive,
             settings = settings.copy(activeProviderId = activeProvider.id, activeProfileId = activeProfile.id),
             providers = providers,
             activeProvider = activeProvider,
@@ -205,6 +234,51 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         loadLibrary(activeProvider, forceRefresh = false)
+    }
+
+    private fun monitorVehicleGear() {
+        viewModelScope.launch {
+            val reader = withContext(Dispatchers.IO) { BydGearReader.open(getApplication<Application>()) } ?: return@launch
+            var parkExpiry: Job? = null
+            fun publish(gear: VehicleGear, sampledAtMs: Long? = null) {
+                parkExpiry?.cancel()
+                parkVerifiedAtMs = if (gear == VehicleGear.PARK) sampledAtMs else null
+                _uiState.update { it.copy(vehicleGear = gear) }
+                if (sampledAtMs != null && gear == VehicleGear.PARK) {
+                    parkExpiry = launch {
+                        delay((PARK_LEASE_MS - (SystemClock.elapsedRealtime() - sampledAtMs)).coerceAtLeast(0L))
+                        parkVerifiedAtMs = null
+                        _uiState.update { it.copy(vehicleGear = VehicleGear.UNKNOWN) }
+                    }
+                }
+            }
+            try {
+                while (isActive) {
+                    val (gear, sampledAtMs) = withContext(Dispatchers.IO) {
+                        val now = SystemClock.elapsedRealtime()
+                        reader.read() to now
+                    }
+                    if (SystemClock.elapsedRealtime() - sampledAtMs < PARK_LEASE_MS) {
+                        publish(gear, sampledAtMs)
+                    } else {
+                        publish(VehicleGear.UNKNOWN)
+                    }
+                    delay(250)
+                }
+            } catch (error: ReflectiveOperationException) {
+                Log.w("OzOTVGear", "Lost BYD gear readings: ${error.javaClass.simpleName}")
+            } catch (error: SecurityException) {
+                Log.w("OzOTVGear", "BYD no longer allows gear readings")
+            } finally {
+                publish(VehicleGear.UNKNOWN)
+            }
+        }
+    }
+
+    fun canShowVideoNow(): Boolean {
+        val state = _uiState.value
+        return state.vehiclePlaybackMode == VehiclePlaybackMode.VIDEO &&
+            (!state.isCarHardware || parkVerifiedAtMs?.let { SystemClock.elapsedRealtime() - it < PARK_LEASE_MS } == true)
     }
 
     fun confirmParked() {
@@ -308,6 +382,8 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadLibrary(provider: ProviderProfile = _uiState.value.activeProvider, forceRefresh: Boolean = false) {
+        if (_uiState.value.isSwitchingProvider) return
+        val expectedGen = providerGeneration
         libraryLoadJob?.cancel()
         libraryLoadJob = viewModelScope.launch {
             _uiState.update {
@@ -318,8 +394,6 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                     statusMessage = "Loading ${provider.name}..."
                 )
             }
-
-            val isKids = _uiState.value.activeProfile.isKids
 
             // 1. Instant disk cache hydration for fast BYD head-unit boot
             if (!forceRefresh && provider.sourceType != ProviderSourceType.DEMO) {
@@ -336,15 +410,21 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                         LibrarySection.MOVIES to cached.movieCategories,
                         LibrarySection.SERIES to cached.seriesCategories
                     )
-                    val indexes = buildCatalogIndexes(cachedItems, cachedCats, isKids)
+                    val cacheProfile = _uiState.value.activeProfile
+                    val indexes = buildCatalogIndexes(cachedItems, cachedCats, cacheProfile.isKids)
+                    if (providerGeneration != expectedGen) return@launch
+                    val finalIndexes = if (_uiState.value.activeProfile.isKids != cacheProfile.isKids) {
+                        buildCatalogIndexes(cachedItems, cachedCats, _uiState.value.activeProfile.isKids)
+                    } else indexes
+                    if (providerGeneration != expectedGen) return@launch
                     val total = cached.live.size + cached.movies.size + cached.series.size
                     _uiState.update {
                         it.copy(
                             items = cachedItems,
                             categories = cachedCats,
-                            visibleItems = indexes.visibleItems,
-                            visibleCategories = indexes.visibleCategories,
-                            visibleItemsByCategory = indexes.visibleItemsByCategory,
+                            visibleItems = finalIndexes.visibleItems,
+                            visibleCategories = finalIndexes.visibleCategories,
+                            visibleItemsByCategory = finalIndexes.visibleItemsByCategory,
                             lastSyncedAtMs = cached.savedAtMs,
                             statusMessage = "Loaded $total cached titles"
                         )
@@ -359,24 +439,9 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             // 2. Network / Demo fetch
             try {
                 val payload = client.loadLibrary(provider)
+                if (providerGeneration != expectedGen) return@launch
                 val now = System.currentTimeMillis()
                 val total = payload.items.values.sumOf { it.size }
-                val indexes = buildCatalogIndexes(payload.items, payload.categories, _uiState.value.activeProfile.isKids)
-                _uiState.update {
-                    it.copy(
-                        items = payload.items,
-                        categories = payload.categories,
-                        visibleItems = indexes.visibleItems,
-                        visibleCategories = indexes.visibleCategories,
-                        visibleItemsByCategory = indexes.visibleItemsByCategory,
-                        accountInfo = payload.accountInfo,
-                        isLoading = false,
-                        errorMessage = null,
-                        lastSyncedAtMs = now,
-                        statusMessage = if (total > 0) "Connected · $total titles ready" else "Connected · no titles returned"
-                    )
-                }
-
                 if (total > 0 && provider.sourceType != ProviderSourceType.DEMO) {
                     withContext(Dispatchers.IO) {
                         store.saveCachedLibrary(
@@ -393,9 +458,50 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
+                if (providerGeneration != expectedGen) return@launch
+                var publishProfile = _uiState.value.activeProfile
+                var currentBundle = withContext(Dispatchers.IO) { store.loadProfileData(publishProfile.id, provider.accountKey) }
+                var reconciled = withContext(Dispatchers.Default) {
+                    ProviderCatalogReconciler.reconcileBundle(currentBundle, payload.items)
+                }
+                var indexes = buildCatalogIndexes(payload.items, payload.categories, publishProfile.isKids)
+                // Re-check if user switched profiles while building indexes
+                if (_uiState.value.activeProfile.id != publishProfile.id) {
+                    publishProfile = _uiState.value.activeProfile
+                    currentBundle = withContext(Dispatchers.IO) { store.loadProfileData(publishProfile.id, provider.accountKey) }
+                    reconciled = withContext(Dispatchers.Default) {
+                        ProviderCatalogReconciler.reconcileBundle(currentBundle, payload.items)
+                    }
+                    indexes = buildCatalogIndexes(payload.items, payload.categories, publishProfile.isKids)
+                }
+                if (providerGeneration != expectedGen) return@launch
+                if (reconciled.prunedCount > 0 || reconciled.bundle != currentBundle) {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        store.saveProfileData(publishProfile.id, provider.accountKey, reconciled.bundle)
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        items = payload.items,
+                        categories = payload.categories,
+                        visibleItems = indexes.visibleItems,
+                        visibleCategories = indexes.visibleCategories,
+                        visibleItemsByCategory = indexes.visibleItemsByCategory,
+                        profileData = reconciled.bundle,
+                        watchHistoryByEntryId = reconciled.bundle.watchHistory.associateBy { h -> h.entryId },
+                        favouriteIds = reconciled.bundle.favourites.mapTo(HashSet()) { f -> f.entryId },
+                        watchLaterIds = reconciled.bundle.watchLater.mapTo(HashSet()) { w -> w.entryId },
+                        accountInfo = payload.accountInfo,
+                        isLoading = false,
+                        errorMessage = null,
+                        lastSyncedAtMs = now,
+                        statusMessage = if (total > 0) "Connected · $total titles ready" else "Connected · no titles returned"
+                    )
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                if (providerGeneration != expectedGen) return@launch
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -407,36 +513,322 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectProvider(provider: ProviderProfile) {
-        val updatedSettings = _uiState.value.settings.copy(activeProviderId = provider.id)
-        store.saveSettings(updatedSettings)
-        _uiState.update {
-            it.copy(
-                settings = updatedSettings,
-                activeProvider = provider,
-                selectedMovie = null,
-                selectedSeries = null,
-                shortEpgByStreamId = emptyMap()
-            )
-        }
-        loadLibrary(provider, forceRefresh = false)
+    fun dismissProviderSwitchSummary() {
+        _uiState.update { it.copy(providerSwitchSummary = null) }
     }
 
-    fun addOrUpdateProvider(profile: ProviderProfile) {
-        val existing = _uiState.value.providers.filterNot { it.id == profile.id || it.accountKey == profile.accountKey }
-        val updatedList = listOf(profile) + existing
-        store.saveProviders(updatedList)
-        val updatedSettings = _uiState.value.settings.copy(activeProviderId = profile.id)
-        store.saveSettings(updatedSettings)
-        _uiState.update {
-            it.copy(
-                providers = updatedList,
-                settings = updatedSettings,
-                activeProvider = profile,
-                pairingStatus = "Received \"${profile.name}\" — connecting..."
-            )
+    /**
+     * Transactional provider switch: stages & verifies the target provider's catalog (or its per-provider cache when offline)
+     * BEFORE mutating activeProvider, settings, catalog, or profileData. On failure or cancellation, rolls back cleanly.
+     */
+    private fun performTransactionalProviderSwitch(
+        target: ProviderProfile,
+        forceRefresh: Boolean,
+        pendingProviderList: List<ProviderProfile>? = null,
+        showNotice: Boolean = true,
+        skipParkingPrevious: Boolean = false,
+        fallbackToDemoOnError: Boolean = false,
+        onProviderSave: ((String?) -> Unit)? = null,
+        onCommittedIO: (() -> Unit)? = null
+    ) {
+        val previous = _uiState.value.activeProvider
+        val isSameProvider = previous.accountKey == target.accountKey
+
+        if (isSameProvider && onProviderSave == null) {
+            if (pendingProviderList != null) {
+                store.saveProviders(pendingProviderList)
+            }
+            val updatedSettings = _uiState.value.settings.copy(activeProviderId = target.id)
+            store.saveSettings(updatedSettings)
+            _uiState.update {
+                it.copy(
+                    providers = pendingProviderList ?: it.providers,
+                    settings = updatedSettings,
+                    activeProvider = target
+                )
+            }
+            loadLibrary(target, forceRefresh = forceRefresh)
+            return
         }
-        loadLibrary(profile, forceRefresh = true)
+
+        libraryLoadJob?.cancel()
+        libraryLoadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    isSwitchingProvider = true,
+                    errorMessage = null,
+                    statusMessage = "Switching to ${target.name}..."
+                )
+            }
+
+            try {
+                // Stage ALL network I/O, disk cache writes, reconciliation, and index building BEFORE persisting any active state.
+                var fromCache = false
+                var savedAtMs = System.currentTimeMillis()
+                var effectiveTarget = target
+                val stagedPayload = try {
+                    if (!forceRefresh && target.sourceType != ProviderSourceType.DEMO) {
+                        val cached = withContext(Dispatchers.IO) { store.loadCachedLibrary(target.accountKey) }
+                        if (cached != null) {
+                            val totalCached = cached.live.size + cached.movies.size + cached.series.size
+                            val age = System.currentTimeMillis() - cached.savedAtMs
+                            if (totalCached > 0 && age < LocalStore.CACHE_MAX_AGE_MS) {
+                                fromCache = true
+                                savedAtMs = cached.savedAtMs
+                                com.ozotv.byd.data.LoadedLibraryPayload(
+                                    items = mapOf(
+                                        LibrarySection.LIVE to cached.live,
+                                        LibrarySection.MOVIES to cached.movies,
+                                        LibrarySection.SERIES to cached.series
+                                    ),
+                                    categories = mapOf(
+                                        LibrarySection.LIVE to cached.liveCategories,
+                                        LibrarySection.MOVIES to cached.movieCategories,
+                                        LibrarySection.SERIES to cached.seriesCategories
+                                    ),
+                                    accountInfo = null
+                                )
+                            } else {
+                                client.loadLibrary(target)
+                            }
+                        } else {
+                            client.loadLibrary(target)
+                        }
+                    } else {
+                        client.loadLibrary(target)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (networkErr: Throwable) {
+                    val cached = if (onProviderSave == null && target.sourceType != ProviderSourceType.DEMO) {
+                        withContext(Dispatchers.IO) { store.loadCachedLibrary(target.accountKey) }
+                    } else null
+                    val totalCached = cached?.let { it.live.size + it.movies.size + it.series.size } ?: 0
+                    if (cached != null && totalCached > 0) {
+                        fromCache = true
+                        savedAtMs = cached.savedAtMs
+                        com.ozotv.byd.data.LoadedLibraryPayload(
+                            items = mapOf(
+                                LibrarySection.LIVE to cached.live,
+                                LibrarySection.MOVIES to cached.movies,
+                                LibrarySection.SERIES to cached.series
+                            ),
+                            categories = mapOf(
+                                LibrarySection.LIVE to cached.liveCategories,
+                                LibrarySection.MOVIES to cached.movieCategories,
+                                LibrarySection.SERIES to cached.seriesCategories
+                            ),
+                            accountInfo = null
+                        )
+                    } else if (fallbackToDemoOnError) {
+                        // When deleting the active provider and the replacement cannot connect, safely fall back to Demo so the deleted provider is never left active.
+                        effectiveTarget = DemoCatalog.demoProvider
+                        client.loadLibrary(DemoCatalog.demoProvider)
+                    } else {
+                        throw networkErr
+                    }
+                }
+
+                // Write target's catalog cache file BEFORE the commit point (safe if cancelled; never touches active settings/profiles).
+                val total = stagedPayload.items.values.sumOf { it.size }
+                if (!fromCache && total > 0 && effectiveTarget.sourceType != ProviderSourceType.DEMO) {
+                    withContext(Dispatchers.IO) {
+                        store.saveCachedLibrary(
+                            CachedLibrarySnapshot(
+                                accountKey = effectiveTarget.accountKey,
+                                savedAtMs = savedAtMs,
+                                live = stagedPayload.items[LibrarySection.LIVE].orEmpty(),
+                                movies = stagedPayload.items[LibrarySection.MOVIES].orEmpty(),
+                                series = stagedPayload.items[LibrarySection.SERIES].orEmpty(),
+                                liveCategories = stagedPayload.categories[LibrarySection.LIVE].orEmpty(),
+                                movieCategories = stagedPayload.categories[LibrarySection.MOVIES].orEmpty(),
+                                seriesCategories = stagedPayload.categories[LibrarySection.SERIES].orEmpty()
+                            )
+                        )
+                    }
+                }
+
+                // Stage reconciliation in memory without mutating disk yet.
+                val allProfilesSnapshot = _uiState.value.profiles
+                val reconciledByProfileId = withContext(Dispatchers.IO) {
+                    allProfilesSnapshot.associate { prof ->
+                        val loaded = store.loadProfileData(prof.id, effectiveTarget.accountKey)
+                        prof.id to ProviderCatalogReconciler.reconcileBundle(loaded, stagedPayload.items)
+                    }
+                }
+
+                var commitProfile = _uiState.value.activeProfile
+                var indexes = buildCatalogIndexes(stagedPayload.items, stagedPayload.categories, commitProfile.isKids)
+                if (_uiState.value.activeProfile.id != commitProfile.id) {
+                    commitProfile = _uiState.value.activeProfile
+                    indexes = buildCatalogIndexes(stagedPayload.items, stagedPayload.categories, commitProfile.isKids)
+                }
+
+                // Final cancellation check right before atomic commit: nothing active has been mutated on disk yet!
+                ensureActive()
+
+                val latestState = _uiState.value
+                val finalActiveProfile = latestState.activeProfile
+                val activeReconciled = reconciledByProfileId[finalActiveProfile.id]
+                    ?: ProviderCatalogReconciler.ReconciledBundle(ProfileDataBundle(), 0)
+                val clearedEpgCount = latestState.shortEpgByStreamId.size
+                val finalProviders = if (pendingProviderList != null) {
+                    if (effectiveTarget.id == DemoCatalog.demoProvider.id && pendingProviderList.none { it.id == effectiveTarget.id }) {
+                        pendingProviderList + DemoCatalog.demoProvider
+                    } else pendingProviderList
+                } else latestState.providers
+                val updatedSettings = latestState.settings.copy(
+                    activeProviderId = effectiveTarget.id,
+                    activeProfileId = finalActiveProfile.id
+                )
+
+                // Non-cancellable atomic commit of disk state + generation bump + UI state publication
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) {
+                        if (!skipParkingPrevious) {
+                            store.saveProfileData(finalActiveProfile.id, previous.accountKey, latestState.profileData)
+                        }
+                        for ((profId, rec) in reconciledByProfileId) {
+                            store.saveProfileData(profId, effectiveTarget.accountKey, rec.bundle)
+                        }
+                        if (pendingProviderList != null) {
+                            store.saveProviders(finalProviders)
+                        }
+                        store.saveSettings(updatedSettings)
+                        onCommittedIO?.invoke()
+                    }
+
+                    providerGeneration += 1L
+                    playbackResolveJob?.cancel()
+
+                    // Re-verify active profile right after disk I/O so switching into Kids mode mid-write never publishes adult indexes or lists.
+                    val publishProfile = _uiState.value.activeProfile
+                    val publishReconciled = if (publishProfile.id == finalActiveProfile.id) {
+                        activeReconciled
+                    } else {
+                        reconciledByProfileId[publishProfile.id] ?: withContext(Dispatchers.IO) {
+                            ProviderCatalogReconciler.reconcileBundle(
+                                store.loadProfileData(publishProfile.id, effectiveTarget.accountKey),
+                                stagedPayload.items
+                            )
+                        }
+                    }
+                    val publishIndexes = if (publishProfile.isKids == commitProfile.isKids) {
+                        indexes
+                    } else {
+                        buildCatalogIndexes(stagedPayload.items, stagedPayload.categories, publishProfile.isKids)
+                    }
+                    val publishSettings = if (publishProfile.id == updatedSettings.activeProfileId) {
+                        updatedSettings
+                    } else {
+                        val synced = updatedSettings.copy(activeProfileId = publishProfile.id)
+                        withContext(Dispatchers.IO) { store.saveSettings(synced) }
+                        synced
+                    }
+
+                    val summary = if (showNotice && !isSameProvider) {
+                        ProviderSwitchSummary(
+                            targetProviderName = effectiveTarget.name,
+                            restoredFavouritesCount = publishReconciled.bundle.favourites.size,
+                            restoredWatchLaterCount = publishReconciled.bundle.watchLater.size,
+                            restoredHistoryCount = publishReconciled.bundle.watchHistory.size,
+                            prunedUnavailableCount = publishReconciled.prunedCount,
+                            clearedEpgCount = clearedEpgCount
+                        )
+                    } else null
+
+                    _uiState.update {
+                        it.copy(
+                            providers = finalProviders,
+                            settings = publishSettings,
+                            activeProvider = effectiveTarget,
+                            items = stagedPayload.items,
+                            categories = stagedPayload.categories,
+                            visibleItems = publishIndexes.visibleItems,
+                            visibleCategories = publishIndexes.visibleCategories,
+                            visibleItemsByCategory = publishIndexes.visibleItemsByCategory,
+                            profileData = publishReconciled.bundle,
+                            watchHistoryByEntryId = publishReconciled.bundle.watchHistory.associateBy { h -> h.entryId },
+                            favouriteIds = publishReconciled.bundle.favourites.mapTo(HashSet()) { f -> f.entryId },
+                            watchLaterIds = publishReconciled.bundle.watchLater.mapTo(HashSet()) { w -> w.entryId },
+                            accountInfo = stagedPayload.accountInfo,
+                            selectedMovie = null,
+                            selectedMovieDetails = null,
+                            selectedSeries = null,
+                            selectedSeriesDetails = null,
+                            activePlayback = null,
+                            shortEpgByStreamId = emptyMap(),
+                            isLoading = false,
+                            isSwitchingProvider = false,
+                            errorMessage = null,
+                            lastSyncedAtMs = savedAtMs,
+                            statusMessage = if (fromCache) "Offline · loaded $total cached titles" else if (total > 0) "Connected · $total titles ready" else "Connected · no titles returned",
+                            providerSwitchSummary = summary
+                        )
+                    }
+                    onProviderSave?.invoke(null)
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(isLoading = false, isSwitchingProvider = false) }
+                onProviderSave?.invoke("Connecting was cancelled. Your changes were not saved.")
+                throw ce
+            } catch (t: Throwable) {
+                val message = if (onProviderSave != null) {
+                    "Could not connect. Check the address, sign-in details, and internet connection. No changes were saved."
+                } else {
+                    "Could not switch to ${target.name}: ${t.message ?: "connection failed"}. Kept ${previous.name}."
+                }
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        isSwitchingProvider = false,
+                        errorMessage = message,
+                        statusMessage = null
+                    )
+                }
+                onProviderSave?.invoke(message)
+            }
+        }
+    }
+
+    fun selectProvider(provider: ProviderProfile) {
+        performTransactionalProviderSwitch(
+            target = provider,
+            forceRefresh = false,
+            pendingProviderList = null,
+            showNotice = true
+        )
+    }
+
+    fun saveProvider(profile: ProviderProfile, original: ProviderProfile?, onResult: (String?) -> Unit) {
+        val current = _uiState.value
+        val issue = ProviderProfile.saveError(profile, original, current.providers)
+        if (issue != null || current.isSwitchingProvider) {
+            onResult(issue ?: "Wait for the current connection to finish, then try again.")
+            return
+        }
+        val saved = profile.copy(id = original?.id ?: UUID.randomUUID().toString())
+        val updatedList = if (original == null) {
+            listOf(saved) + current.providers
+        } else {
+            current.providers.map { if (it.id == original.id) saved else it }
+        }
+        if (original != null && (original.id != current.activeProvider.id || saved.hasSameConnection(original))) {
+            store.saveProviders(updatedList)
+            _uiState.update {
+                it.copy(providers = updatedList, activeProvider = if (it.activeProvider.id == saved.id) saved else it.activeProvider)
+            }
+            onResult(null)
+            return
+        }
+        performTransactionalProviderSwitch(
+            target = saved,
+            forceRefresh = true,
+            pendingProviderList = updatedList,
+            showNotice = true,
+            onProviderSave = onResult
+        )
     }
 
     fun removeProvider(provider: ProviderProfile) {
@@ -444,16 +836,28 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         val wasActive = _uiState.value.activeProvider.id == provider.id
         val remaining = _uiState.value.providers.filterNot { it.id == provider.id }
             .ifEmpty { listOf(DemoCatalog.demoProvider) }
-        store.saveProviders(remaining)
-        viewModelScope.launch(Dispatchers.IO) { store.clearCachedLibrary(provider.accountKey) }
-        val nextActive = if (wasActive) remaining.first() else _uiState.value.activeProvider
-        val updatedSettings = _uiState.value.settings.copy(activeProviderId = nextActive.id)
-        store.saveSettings(updatedSettings)
-        _uiState.update {
-            it.copy(providers = remaining, settings = updatedSettings, activeProvider = nextActive)
+        val profileIds = _uiState.value.profiles.map { it.id }
+        val purge: () -> Unit = {
+            if (remaining.none { it.accountKey == provider.accountKey }) {
+                store.purgeProviderData(provider.accountKey, profileIds)
+            }
         }
         if (wasActive) {
-            loadLibrary(nextActive, forceRefresh = false)
+            // Switch cleanly to replacement (or Demo fallback) WITHOUT parking the deleted provider, then purge deleted provider inside atomic commit.
+            val nextActive = remaining.first()
+            performTransactionalProviderSwitch(
+                target = nextActive,
+                forceRefresh = false,
+                pendingProviderList = remaining,
+                showNotice = true,
+                skipParkingPrevious = true,
+                fallbackToDemoOnError = true,
+                onCommittedIO = purge
+            )
+        } else {
+            store.saveProviders(remaining)
+            viewModelScope.launch(Dispatchers.IO) { purge() }
+            _uiState.update { it.copy(providers = remaining) }
         }
     }
 
@@ -464,9 +868,10 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val server = PhonePairingServer { received ->
                 viewModelScope.launch(Dispatchers.Main) {
-                    addOrUpdateProvider(received)
                     stopPhonePairing()
-                    _uiState.update { it.copy(activeTab = NavTab.LOUNGE) }
+                    _uiState.update {
+                        it.copy(pairedProvider = received, pairingStatus = "Details received. Review them before saving.")
+                    }
                 }
             }
             val url = withContext(Dispatchers.IO) { server.start() }
@@ -490,6 +895,10 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun clearPairedProvider() {
+        _uiState.update { it.copy(pairedProvider = null, pairingStatus = null) }
+    }
+
     fun stopPhonePairing() {
         val current = pairingServer
         pairingServer = null
@@ -508,7 +917,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                 return false
             }
         }
-        val bundle = store.loadProfileData(profile.id)
+        val bundle = store.loadProfileData(profile.id, _uiState.value.activeProvider.accountKey)
         val updatedSettings = _uiState.value.settings.copy(activeProfileId = profile.id)
         store.saveSettings(updatedSettings)
         val rawItems = _uiState.value.items
@@ -525,10 +934,11 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                 selectedSeries = null
             )
         }
+        val expectedGen = providerGeneration
         viewModelScope.launch {
             val indexes = buildCatalogIndexes(rawItems, rawCats, profile.isKids)
             _uiState.update {
-                if (it.activeProfile.id == profile.id) {
+                if (providerGeneration == expectedGen && it.activeProfile.id == profile.id) {
                     it.copy(
                         visibleItems = indexes.visibleItems,
                         visibleCategories = indexes.visibleCategories,
@@ -559,6 +969,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     // --- Details & EPG ---
 
     fun openMovieDetails(item: StreamItem) {
+        val expectedGen = providerGeneration
         _uiState.update {
             it.copy(
                 selectedMovie = item,
@@ -570,7 +981,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val details = runCatching { client.fetchMovieDetails(provider, item) }.getOrNull()
             _uiState.update {
-                if (it.selectedMovie?.id == item.id) {
+                if (providerGeneration == expectedGen && it.selectedMovie?.id == item.id) {
                     it.copy(selectedMovieDetails = details, isLoadingMovieDetails = false)
                 } else it
             }
@@ -582,6 +993,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openSeriesDetails(item: StreamItem) {
+        val expectedGen = providerGeneration
         _uiState.update {
             it.copy(
                 selectedSeries = item,
@@ -593,7 +1005,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val details = runCatching { client.fetchSeriesDetails(provider, item) }.getOrNull()
             _uiState.update {
-                if (it.selectedSeries?.id == item.id) {
+                if (providerGeneration == expectedGen && it.selectedSeries?.id == item.id) {
                     it.copy(selectedSeriesDetails = details, isLoadingSeriesDetails = false)
                 } else it
             }
@@ -609,11 +1021,14 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.shortEpgByStreamId.containsKey(streamId)) return
         val provider = _uiState.value.activeProvider
         if (provider.sourceType != ProviderSourceType.XTREAM) return
+        val expectedGen = providerGeneration
         viewModelScope.launch {
             val programs = runCatching { client.fetchShortEpg(provider, item) }.getOrDefault(emptyList())
-            if (programs.isNotEmpty()) {
+            if (providerGeneration == expectedGen && programs.isNotEmpty()) {
                 _uiState.update {
-                    it.copy(shortEpgByStreamId = it.shortEpgByStreamId + (streamId to programs))
+                    if (providerGeneration == expectedGen) {
+                        it.copy(shortEpgByStreamId = it.shortEpgByStreamId + (streamId to programs))
+                    } else it
                 }
             }
         }
@@ -632,19 +1047,39 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         startFromBeginning: Boolean = false,
         overrideStartPositionMs: Long? = null
     ) {
+        val expectedGen = providerGeneration
         playbackResolveJob?.cancel()
         playbackResolveJob = viewModelScope.launch {
             val state = _uiState.value
             val provider = state.activeProvider
-            var chosenItem = item
+            // Defense-in-depth: never let a stale/foreign provider item reach ExoPlayer/Media3.
+            // Always resolve playback from the MATCHED live catalog item rather than the stale argument.
+            val catalogLoaded = state.items.values.any { it.isNotEmpty() }
+            if (!catalogLoaded) return@launch
+            val lookup = ProviderCatalogReconciler.buildLookup(state.items)
+            val verifiedItem: StreamItem = if (section == LibrarySection.SERIES && !seriesId.isNullOrBlank()) {
+                val seriesExists = lookup.byId[LibrarySection.SERIES]?.containsKey(seriesId) == true
+                if (!seriesExists) return@launch
+                // Prefer verified episode from loaded SeriesDetails when available
+                val fromDetails = state.selectedSeriesDetails
+                    ?.takeIf { it.seriesId == seriesId }
+                    ?.seasons?.asSequence()?.flatMap { it.episodes.asSequence() }
+                    ?.firstOrNull { it.id == item.id }
+                fromDetails ?: ProviderCatalogReconciler.findInCatalog(LibrarySection.SERIES, item, lookup)
+                    ?: if (item.directSource.isNullOrBlank() && provider.sourceType == ProviderSourceType.XTREAM) item else return@launch
+            } else {
+                ProviderCatalogReconciler.findInCatalog(section, item, lookup) ?: return@launch
+            }
+            var chosenItem = verifiedItem
             var lowDataLabel: String? = null
             var usedSibling = false
 
             if (!forceFullQuality && state.isLowDataEffective && (section == LibrarySection.LIVE || section == LibrarySection.MOVIES)) {
                 val pool = state.items[section].orEmpty()
                 val match = withContext(Dispatchers.Default) {
-                    LowDataVariantMatcher.preferredLowDataVariant(item, pool)
+                    LowDataVariantMatcher.preferredLowDataVariant(verifiedItem, pool)
                 }
+                if (providerGeneration != expectedGen) return@launch
                 if (match != null) {
                     chosenItem = match.variant
                     lowDataLabel = "Low Data · ${match.qualityLabel}"
@@ -654,22 +1089,24 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            if (providerGeneration != expectedGen) return@launch
             val resolvedUrl = XtreamUrlResolver.resolvePlaybackUrl(chosenItem, section, provider) ?: return@launch
             val startMs = when {
                 overrideStartPositionMs != null -> overrideStartPositionMs.coerceAtLeast(0L)
                 section == LibrarySection.LIVE || startFromBeginning -> 0L
-                else -> state.resumePositionMs(section, item)
+                else -> state.resumePositionMs(section, verifiedItem)
             }
 
             if (section == LibrarySection.LIVE) {
-                fetchShortEpgIfNeeded(item)
+                fetchShortEpgIfNeeded(verifiedItem)
             }
 
             _uiState.update {
+                if (providerGeneration != expectedGen) return@update it
                 it.copy(
                     activePlayback = PlaybackRequest(
                         section = section,
-                        item = item,
+                        item = verifiedItem,
                         resolvedUrl = resolvedUrl,
                         startPositionMs = startMs,
                         seriesId = seriesId,
@@ -677,7 +1114,12 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                         seasonNumber = seasonNumber,
                         episodeQueue = episodeQueue,
                         lowDataLabel = lowDataLabel,
-                        usedLowDataSibling = usedSibling
+                        usedLowDataSibling = usedSibling,
+                        providerAccountKey = provider.accountKey,
+                        profileId = state.activeProfile.id,
+                        liveHlsFallbackUrl = if (section == LibrarySection.LIVE) {
+                            XtreamUrlResolver.resolveXtreamLiveHlsFallback(chosenItem, provider)
+                        } else null
                     )
                 )
             }
@@ -697,6 +1139,10 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (request.section == LibrarySection.LIVE && positionMs < 3_000L) return
         if (request.section != LibrarySection.LIVE && positionMs < 5_000L) return
+        val currentState = _uiState.value
+        // Ignore late disposal saves if the user has already switched providers or profiles
+        if (request.providerAccountKey.isNotEmpty() && request.providerAccountKey != currentState.activeProvider.accountKey) return
+        if (request.profileId.isNotEmpty() && request.profileId != currentState.activeProfile.id) return
         val entryId = request.item.entryId(request.section)
         if (!forcePersist && entryId == lastSavedProgressKey && kotlin.math.abs(positionMs - lastSavedProgressPosMs) < 5_000L) {
             return
@@ -716,6 +1162,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             seasonNumber = request.seasonNumber
         )
         val profileId = _uiState.value.activeProfile.id
+        val providerAccountKey = _uiState.value.activeProvider.accountKey
         val currentData = _uiState.value.profileData
         val updatedHistory = (listOf(newEntry) + currentData.watchHistory.filterNot { it.entryId == entryId }).take(40)
         val updatedBundle = currentData.copy(watchHistory = updatedHistory)
@@ -725,12 +1172,13 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                 watchHistoryByEntryId = updatedHistory.associateBy { h -> h.entryId }
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, updatedBundle) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
     }
 
     fun toggleFavourite(section: LibrarySection, item: StreamItem) {
         val entryId = item.entryId(section)
         val profileId = _uiState.value.activeProfile.id
+        val providerAccountKey = _uiState.value.activeProvider.accountKey
         val currentData = _uiState.value.profileData
         val exists = entryId in _uiState.value.favouriteIds
         val updatedFavs = if (exists) {
@@ -745,12 +1193,13 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                 favouriteIds = updatedFavs.mapTo(HashSet()) { f -> f.entryId }
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, updatedBundle) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
     }
 
     fun toggleWatchLater(section: LibrarySection, item: StreamItem) {
         val entryId = item.entryId(section)
         val profileId = _uiState.value.activeProfile.id
+        val providerAccountKey = _uiState.value.activeProvider.accountKey
         val currentData = _uiState.value.profileData
         val exists = entryId in _uiState.value.watchLaterIds
         val updatedList = if (exists) {
@@ -765,7 +1214,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                 watchLaterIds = updatedList.mapTo(HashSet()) { w -> w.entryId }
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, updatedBundle) }
+        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
     }
 
     // --- Settings ---
@@ -773,6 +1222,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     fun setTheme(theme: OzAccentTheme) = updateSettings { it.copy(theme = theme) }
     fun setLowDataMode(mode: LowDataMode) = updateSettings { it.copy(lowDataMode = mode) }
     fun setAutoPlayNextEpisode(enabled: Boolean) = updateSettings { it.copy(autoPlayNextEpisode = enabled) }
+    fun setAutomaticDriveAudio(enabled: Boolean) = updateSettings { it.copy(automaticDriveAudio = enabled) }
     fun setCarModeEnabled(enabled: Boolean) {
         updateSettings { it.copy(carModeEnabled = enabled) }
         if (!enabled) {
@@ -818,5 +1268,9 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         chargingTimerJob?.cancel()
         stopPhonePairing()
+    }
+
+    private companion object {
+        const val PARK_LEASE_MS = 750L
     }
 }

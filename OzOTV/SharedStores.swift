@@ -100,16 +100,22 @@ final class IPTVStore {
     var epgLastSyncedAt: Date?
     var realLiveChannelCount: Int = 0
     var isLoadingXMLTV = false
+    #if os(tvOS)
+    private var tvGuideOptionsByProvider: [String: TVGuideOptions] = [:]
+    @ObservationIgnored private var tvGuideSourceSignature: String?
+    private var tvGuideManualChannelIDs: [String: String] = [:]
+    private var preferNativeEPGOverPublic = false
+    #endif
     @ObservationIgnored private var parsedEPGFeed = ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
     @ObservationIgnored private var iptvOrgAliases: [String: String] = ChannelLogoCatalog.loadCachedAliasMap() ?? [:]
     @ObservationIgnored private var epgPackSignatureLoaded: String?
     @ObservationIgnored private var epgLinkTask: Task<Void, Never>?
-    @ObservationIgnored private var liveItemByStreamOrID: [String: StreamItem] = [:]
+    @ObservationIgnored private var guideOwnsEPGLink = false
     @ObservationIgnored private var cachedPrimaryEPGIndex: [IndexedLiveChannel] = []
     @ObservationIgnored private var cachedVODMovieLookup: [String: StreamItem] = [:]
     @ObservationIgnored private var cachedVODLookupStamp: Date?
     @ObservationIgnored private var loadedAccountKey: String?
-    @ObservationIgnored private var epgCache: [String: (fetchedAt: Date, programs: [EPGProgram])] = [:]
+    @ObservationIgnored private var embeddedEPGURL: URL?
     @ObservationIgnored private var fullEPGCache: [String: (fetchedAt: Date, programs: [EPGProgram])] = [:]
     @ObservationIgnored private(set) var mediaInfoCache: [String: MediaInfoDetails] = [:]
     @ObservationIgnored private var mediaInfoLoadTask: Task<Void, Never>?
@@ -118,15 +124,22 @@ final class IPTVStore {
     @ObservationIgnored private var liveLogoIndex: [String: String] = [:]
     @ObservationIgnored private var liveLogoLoadTask: Task<Void, Never>?
     @ObservationIgnored private var xmltvLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var guideOwnsXMLTVLoad = false
+    @ObservationIgnored private var xmltvGeneration: Int = 0
     @ObservationIgnored private var activeEPGRequests = 0
+    @ObservationIgnored private(set) var catalogGeneration: Int = 0
+    #if os(tvOS)
+    @ObservationIgnored private let episodeRequests = ProviderEpisodeRequests()
+    #endif
 
     init() {
         // Hydrate persisted MediaInfo cache (country, genre, director, cast, releaseYear) off the main thread
+        let initialGen = catalogGeneration
         mediaInfoLoadTask = Task { [weak self] in
             let loaded = await Task.detached(priority: .utility) {
                 MediaInfoDiskCache.load()
             }.value
-            guard let self, !loaded.isEmpty else { return }
+            guard let self, self.catalogGeneration == initialGen, !loaded.isEmpty else { return }
             var merged = loaded
             for (k, v) in self.mediaInfoCache { merged[k] = v }
             self.mediaInfoCache = merged
@@ -137,7 +150,7 @@ final class IPTVStore {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
                 let updatedOverrides = ManualEPGOverrideStore.load()
                 let updatedOffsets = ManualEPGOverrideStore.loadOffsets()
                 let updatedPacks = PublicEPGPackSelectionStore.loadSelectedIDs()
@@ -166,41 +179,306 @@ final class IPTVStore {
         }
     }
 
-    func clearLibrary() {
+    func clearLibrary(clearDiskCache: Bool = false) {
+        catalogGeneration &+= 1
+        isLoading = false
         items = [:]
         categories = [:]
         categoryPreviews = [:]
         lastLibrarySyncDate = nil
         loadedAccountKey = nil
         accountInfo = nil
-        xmltvLoadTask?.cancel()
-        epgLinkTask?.cancel()
+        embeddedEPGURL = nil
+        clearSmartEPGData()
         backgroundEnrichTask?.cancel()
         mediaInfoSaveTask?.cancel()
-        xmltvPrograms = [:]
-        xmltvChannelDescriptors = []
-        linkedEPGChannelByStreamID = [:]
-        realLiveChannelCount = 0
-        liveItemByStreamOrID = [:]
-        cachedPrimaryEPGIndex = []
-        cachedVODMovieLookup = [:]
-        cachedVODLookupStamp = nil
-        parsedEPGFeed = ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
-        epgPackSignatureLoaded = nil
-        fullEPGCache = [:]
-        epgCache = [:]
+        mediaInfoLoadTask?.cancel()
+        liveLogoLoadTask?.cancel()
+        liveLogoLoadTask = nil
+        mediaInfoCache = [:]
+        MediaInfoDiskCache.clear()
         invalidateV2Caches()
         isDemoMode = false
         hasError = false
         message = nil
-        LibraryCacheStore.clear()
+        if clearDiskCache {
+            LibraryCacheStore.clear()
+        }
+    }
+
+    struct StagedCatalogLoad: Sendable {
+        let accountKey: String
+        let items: [LibrarySection: [StreamItem]]
+        let categories: [LibrarySection: [ProviderCategory]]
+        let previews: [LibrarySection: [String: CategoryPreviewSummary]]
+        let savedAt: Date
+        let isDemoMode: Bool
+        let embeddedEPGURL: URL?
+        let message: String?
+        let fromCache: Bool
+    }
+
+    /// Fetches (or loads from valid per-provider disk cache when offline/fresh) a target provider's catalog
+    /// WITHOUT mutating any active store state, so failures or cancellations roll back cleanly.
+    func stageConnect(
+        credentials: ProviderCredentials,
+        forceRefresh: Bool = true,
+        refreshIntervalHours: Int = 24,
+        lowDataActive: Bool = false,
+        requirePlayableCatalog: Bool = false
+    ) async throws -> StagedCatalogLoad {
+        let clean = credentials.normalized
+        guard clean.isComplete else {
+            throw URLError(.badURL)
+        }
+        let accountKey = ProviderScopeKey.cacheAccountKey(from: clean)
+
+        func loadCachedFallback() async -> StagedCatalogLoad? {
+            await Task.detached(priority: .userInitiated) {
+                guard let snapshot = LibraryCacheStore.load(for: clean) else { return nil }
+                let cachedItems: [LibrarySection: [StreamItem]] = [
+                    .live: snapshot.live,
+                    .movies: snapshot.movies,
+                    .series: snapshot.series
+                ]
+                let cachedCategories: [LibrarySection: [ProviderCategory]] = [
+                    .live: snapshot.liveCategories,
+                    .movies: snapshot.movieCategories,
+                    .series: snapshot.seriesCategories
+                ]
+                let total = cachedItems.values.reduce(0) { $0 + $1.count }
+                guard total > 0 else { return nil }
+                let previews = cachedItems.mapValues { CategoryPreviewBuilder.build(from: $0) }
+                return StagedCatalogLoad(
+                    accountKey: accountKey,
+                    items: cachedItems,
+                    categories: cachedCategories,
+                    previews: previews,
+                    savedAt: snapshot.savedAt,
+                    isDemoMode: false,
+                    embeddedEPGURL: snapshot.embeddedEPGURL,
+                    message: "Offline · loaded \(total) cached titles",
+                    fromCache: true
+                )
+            }.value
+        }
+
+        if !forceRefresh, let cached = await loadCachedFallback(),
+           (lowDataActive || LibraryCacheStore.isFresh(savedAt: cached.savedAt, refreshIntervalHours: refreshIntervalHours)) {
+            return cached
+        }
+
+        if clean.isM3U {
+            let trimmed = clean.server
+            do {
+                let playlistText: String
+                if trimmed.hasPrefix("#EXTM3U") {
+                    playlistText = trimmed
+                } else if let url = URL(string: trimmed) {
+                    if url.isFileURL {
+                        playlistText = try String(contentsOf: url, encoding: .utf8)
+                    } else {
+                        var req = URLRequest(url: url, timeoutInterval: 30)
+                        req.setValue("OzOTV/1.1", forHTTPHeaderField: "User-Agent")
+                        let (data, response) = try await URLSession.shared.data(for: req)
+                        try ProviderHTTPStatusError.validate(response, reportStatus: true)
+                        playlistText = String(data: data, encoding: .utf8)
+                            ?? String(data: data, encoding: .isoLatin1)
+                            ?? ""
+                    }
+                } else {
+                    throw URLError(.badURL)
+                }
+                try Task.checkCancellation()
+                // Reject non-playlist responses (e.g. 200 OK HTML login/error pages) so they roll back instead of committing empty catalogs.
+                let hasM3UMarker = playlistText.contains("#EXTM3U") || playlistText.contains("#EXTINF:")
+                guard hasM3UMarker else {
+                    throw URLError(.cannotParseResponse)
+                }
+                let parsed = await Task.detached(priority: .userInitiated) {
+                    let res = M3UParser.parse(playlistText)
+                    let loadedItems: [LibrarySection: [StreamItem]] = [
+                        .live: res.live,
+                        .movies: res.movies,
+                        .series: res.series
+                    ]
+                    let loadedCats: [LibrarySection: [ProviderCategory]] = [
+                        .live: res.liveCategories,
+                        .movies: res.movieCategories,
+                        .series: res.seriesCategories
+                    ]
+                    let previews = loadedItems.mapValues { CategoryPreviewBuilder.build(from: $0) }
+                    return (res, loadedItems, loadedCats, previews)
+                }.value
+                try Task.checkCancellation()
+                let total = parsed.0.totalCount
+                guard total > 0 || !requirePlayableCatalog else { throw URLError(.cannotParseResponse) }
+                return StagedCatalogLoad(
+                    accountKey: accountKey,
+                    items: parsed.1,
+                    categories: parsed.2,
+                    previews: parsed.3,
+                    savedAt: Date(),
+                    isDemoMode: false,
+                    embeddedEPGURL: parsed.0.embeddedEPGURL,
+                    message: total > 0 ? "M3U Loaded · \(total) titles" : "Playlist loaded, but no playable streams were found.",
+                    fromCache: false
+                )
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    throw CancellationError()
+                }
+                // Allow switching back to a previously cached provider while offline; otherwise propagate so caller rolls back.
+                if ProviderHTTPStatusError.permitsCatalogCache(after: error, allowEmptyCatalog: requirePlayableCatalog),
+                   let cached = await loadCachedFallback() {
+                    return cached
+                }
+                throw error
+            }
+        } else {
+            guard let base = URL(string: clean.server) else {
+                throw URLError(.badURL)
+            }
+            do {
+                async let live = fetch(base: base, username: clean.username, password: clean.password, action: "get_live_streams", reportHTTPStatus: true)
+                async let movies = fetch(base: base, username: clean.username, password: clean.password, action: "get_vod_streams", reportHTTPStatus: true)
+                async let series = fetch(base: base, username: clean.username, password: clean.password, action: "get_series", reportHTTPStatus: true)
+                async let liveCategories = fetchCategories(base: base, username: clean.username, password: clean.password, action: "get_live_categories", reportHTTPStatus: true)
+                async let movieCategories = fetchCategories(base: base, username: clean.username, password: clean.password, action: "get_vod_categories", reportHTTPStatus: true)
+                async let seriesCategories = fetchCategories(base: base, username: clean.username, password: clean.password, action: "get_series_categories", reportHTTPStatus: true)
+                let (liveItems, movieItems, seriesItems, liveCats, movieCats, seriesCats) = try await (
+                    live, movies, series, liveCategories, movieCategories, seriesCategories
+                )
+                try Task.checkCancellation()
+                let loadedItems: [LibrarySection: [StreamItem]] = [
+                    .live: liveItems,
+                    .movies: movieItems,
+                    .series: seriesItems
+                ]
+                let loadedCategories: [LibrarySection: [ProviderCategory]] = [
+                    .live: liveCats,
+                    .movies: movieCats,
+                    .series: seriesCats
+                ]
+                let builtPreviews = await Task.detached(priority: .userInitiated) {
+                    loadedItems.mapValues { CategoryPreviewBuilder.build(from: $0) }
+                }.value
+                try Task.checkCancellation()
+                let total = loadedItems.values.reduce(0) { $0 + $1.count }
+                guard total > 0 || !requirePlayableCatalog else { throw URLError(.cannotParseResponse) }
+                return StagedCatalogLoad(
+                    accountKey: accountKey,
+                    items: loadedItems,
+                    categories: loadedCategories,
+                    previews: builtPreviews,
+                    savedAt: Date(),
+                    isDemoMode: false,
+                    embeddedEPGURL: nil,
+                    message: total > 0 ? "Connected · \(total) titles loaded" : "Connected, but this account has no titles.",
+                    fromCache: false
+                )
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    throw CancellationError()
+                }
+                if ProviderHTTPStatusError.permitsCatalogCache(after: error, allowEmptyCatalog: requirePlayableCatalog),
+                   let cached = await loadCachedFallback() {
+                    return cached
+                }
+                throw error
+            }
+        }
+    }
+
+    /// Atomically commits a verified `StagedCatalogLoad` after clearing all old-provider EPG, metadata, and discovery caches.
+    /// Returns the count of old direct stream-ID EPG overrides/offsets stripped.
+    @discardableResult
+    func commitStagedCatalog(
+        _ staged: StagedCatalogLoad,
+        credentials: ProviderCredentials,
+        lowDataActive: Bool = false,
+        stripDirectEPGOverrides: Bool = true
+    ) -> Int {
+        catalogGeneration &+= 1
+        clearSmartEPGData()
+        backgroundEnrichTask?.cancel()
+        mediaInfoSaveTask?.cancel()
+        mediaInfoLoadTask?.cancel()
+        liveLogoLoadTask?.cancel()
+        liveLogoLoadTask = nil
+        accountInfo = nil
+        mediaInfoCache = [:]
+        MediaInfoDiskCache.clear()
+        invalidateV2Caches()
+
+        let epgCloud: NSUbiquitousKeyValueStore? = ProviderCredentialsStore.isICloudSyncEnabled() ? .default : nil
+        let strippedEPGOverrides = stripDirectEPGOverrides ? ManualEPGOverrideStore.stripProviderDirectKeys(cloud: epgCloud) : 0
+        manualEPGOverrides = ManualEPGOverrideStore.load(cloud: epgCloud)
+        channelEPGOffsets = ManualEPGOverrideStore.loadOffsets(cloud: epgCloud)
+
+        items = staged.items
+        categories = staged.categories
+        categoryPreviews = staged.previews
+        embeddedEPGURL = staged.embeddedEPGURL
+        lastLibrarySyncDate = staged.savedAt
+        loadedAccountKey = staged.accountKey
+        isDemoMode = staged.isDemoMode
+        hasError = false
+        isLoading = false
+        message = staged.message
+
+        let total = staged.items.values.reduce(0) { $0 + $1.count }
+        if !staged.fromCache && !staged.isDemoMode && total > 0 {
+            let snapshot = CachedLibrarySnapshot(
+                accountKey: staged.accountKey,
+                savedAt: staged.savedAt,
+                live: staged.items[.live] ?? [],
+                movies: staged.items[.movies] ?? [],
+                series: staged.items[.series] ?? [],
+                liveCategories: staged.categories[.live] ?? [],
+                movieCategories: staged.categories[.movies] ?? [],
+                seriesCategories: staged.categories[.series] ?? [],
+                embeddedEPGURL: staged.embeddedEPGURL
+            )
+            Task.detached(priority: .utility) {
+                LibraryCacheStore.save(snapshot)
+            }
+        }
+
+        if !lowDataActive && !staged.isDemoMode {
+            let clean = credentials.normalized
+            enrichLiveArtworkIfNeeded()
+            if !clean.isM3U, let base = URL(string: clean.server) {
+                Task { [weak self] in
+                    await self?.fetchAccountInfo(base: base, username: clean.username, password: clean.password)
+                }
+            }
+            #if os(iOS)
+            ensureSmartEPGReady(credentials: clean, initialDelaySeconds: clean.isM3U ? 0 : 1.5)
+            #endif
+        }
+
+        return strippedEPGOverrides
     }
 
     func loadDemoCatalog() {
+        catalogGeneration &+= 1
+        embeddedEPGURL = nil
+        clearSmartEPGData()
+        backgroundEnrichTask?.cancel()
+        mediaInfoSaveTask?.cancel()
+        mediaInfoLoadTask?.cancel()
+        liveLogoLoadTask?.cancel()
+        liveLogoLoadTask = nil
+        accountInfo = nil
+        mediaInfoCache = [:]
+        MediaInfoDiskCache.clear()
+        invalidateV2Caches()
+
         isLoading = false
         hasError = false
         isDemoMode = true
-        loadedAccountKey = nil
+        loadedAccountKey = ProviderScopeKey.demo
         let demoItems: [LibrarySection: [StreamItem]] = [
             .live: DemoCatalog.liveItems,
             .movies: DemoCatalog.movieItems,
@@ -236,6 +514,9 @@ final class IPTVStore {
                 lowDataActive: lowDataActive
             )
         } else {
+            #if os(iOS)
+            let expectedGen = catalogGeneration
+            #endif
             await connect(
                 server: clean.server,
                 username: clean.username,
@@ -244,9 +525,12 @@ final class IPTVStore {
                 refreshIntervalHours: refreshIntervalHours,
                 lowDataActive: lowDataActive
             )
+            #if os(iOS)
+            guard catalogGeneration == expectedGen else { return }
             if !lowDataActive {
                 ensureSmartEPGReady(credentials: clean, forceRefresh: forceRefresh, initialDelaySeconds: forceRefresh ? 0 : 1.5)
             }
+            #endif
         }
     }
 
@@ -266,7 +550,15 @@ final class IPTVStore {
             message = "Enter a valid M3U playlist URL."
             return
         }
-        let accountKey = LibraryCacheStore.accountKey(server: trimmed, username: "m3u")
+        let playlistCredentials = ProviderCredentials(server: trimmed, username: "", password: "", sourceType: .m3u)
+        let accountKey = ProviderScopeKey.cacheAccountKey(from: playlistCredentials)
+        let loadGen = catalogGeneration
+        #if os(iOS)
+        let guideCredentials = ProviderCredentials(
+            server: trimmed, username: "", password: "", sourceType: .m3u,
+            xmltvURL: xmltvURLString, epgOffsetMinutes: epgOffsetMinutes
+        )
+        #endif
 
         if !forceRefresh {
             if loadedAccountKey == accountKey && !items.isEmpty {
@@ -288,7 +580,7 @@ final class IPTVStore {
                     categories: [LibrarySection: [ProviderCategory]],
                     previews: [LibrarySection: [String: CategoryPreviewSummary]]
                 )? = await Task.detached(priority: .userInitiated) {
-                    guard let snapshot = LibraryCacheStore.load(forAccountKey: accountKey) else { return nil }
+                    guard let snapshot = LibraryCacheStore.load(for: playlistCredentials) else { return nil }
                     let cachedItems: [LibrarySection: [StreamItem]] = [
                         .live: snapshot.live,
                         .movies: snapshot.movies,
@@ -303,26 +595,20 @@ final class IPTVStore {
                     return (snapshot, cachedItems, cachedCategories, cachedPreviews)
                 }.value
 
+                guard catalogGeneration == loadGen else { return }
                 if let loadedCache {
                     items = loadedCache.items
                     categories = loadedCache.categories
                     categoryPreviews = loadedCache.previews
+                    embeddedEPGURL = loadedCache.snapshot.embeddedEPGURL
                     lastLibrarySyncDate = loadedCache.snapshot.savedAt
                     loadedAccountKey = accountKey
                     hasError = false
                     let total = loadedCache.items.values.reduce(0) { $0 + $1.count }
                     message = total > 0 ? "Cached M3U · \(total) titles loaded" : nil
-                    if !lowDataActive {
-                        let m3uCreds = ProviderCredentials(
-                            server: trimmed,
-                            username: "",
-                            password: "",
-                            sourceType: .m3u,
-                            xmltvURL: xmltvURLString,
-                            epgOffsetMinutes: epgOffsetMinutes
-                        )
-                        ensureSmartEPGReady(credentials: m3uCreds, forceRefresh: false)
-                    }
+                    #if os(iOS)
+                    if !lowDataActive { ensureSmartEPGReady(credentials: guideCredentials) }
+                    #endif
                     if total > 0 && (lowDataActive || LibraryCacheStore.isFresh(savedAt: loadedCache.snapshot.savedAt, refreshIntervalHours: refreshIntervalHours)) {
                         isLoading = false
                         return
@@ -334,7 +620,7 @@ final class IPTVStore {
         isLoading = true
         hasError = false
         message = nil
-        defer { isLoading = false }
+        defer { if catalogGeneration == loadGen { isLoading = false } }
 
         do {
             let playlistText: String
@@ -374,10 +660,12 @@ final class IPTVStore {
                 return (res, loadedItems, loadedCats, previews)
             }.value
 
+            guard catalogGeneration == loadGen else { return }
             let now = Date()
             items = parsed.1
             categories = parsed.2
             categoryPreviews = parsed.3
+            embeddedEPGURL = parsed.0.embeddedEPGURL
             lastLibrarySyncDate = now
             loadedAccountKey = accountKey
             let total = parsed.0.totalCount
@@ -385,15 +673,9 @@ final class IPTVStore {
 
             if !lowDataActive {
                 enrichLiveArtworkIfNeeded()
-                let m3uCreds = ProviderCredentials(
-                    server: trimmed,
-                    username: "",
-                    password: "",
-                    sourceType: .m3u,
-                    xmltvURL: !xmltvURLString.isEmpty ? xmltvURLString : (parsed.0.embeddedEPGURL?.absoluteString ?? ""),
-                    epgOffsetMinutes: epgOffsetMinutes
-                )
-                ensureSmartEPGReady(credentials: m3uCreds, forceRefresh: forceRefresh)
+                #if os(iOS)
+                ensureSmartEPGReady(credentials: guideCredentials, forceRefresh: forceRefresh)
+                #endif
             }
             if total > 0 {
                 let snapshot = CachedLibrarySnapshot(
@@ -404,35 +686,155 @@ final class IPTVStore {
                     series: parsed.0.series,
                     liveCategories: parsed.0.liveCategories,
                     movieCategories: parsed.0.movieCategories,
-                    seriesCategories: parsed.0.seriesCategories
+                    seriesCategories: parsed.0.seriesCategories,
+                    embeddedEPGURL: parsed.0.embeddedEPGURL
                 )
                 Task.detached(priority: .utility) {
                     LibraryCacheStore.save(snapshot)
                 }
             }
         } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                return
-            }
+            guard catalogGeneration == loadGen, !Task.isCancelled,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
             hasError = true
             message = error.localizedDescription
         }
+    }
+
+    func cancelGuideEPGLoad() {
+        if guideOwnsXMLTVLoad { cancelSmartEPGLoad() }
+        if guideOwnsEPGLink, epgLinkTask != nil {
+            epgLinkTask?.cancel()
+            epgLinkTask = nil
+            guideOwnsEPGLink = false
+            linkedEPGChannelByStreamID = [:]
+        }
+    }
+
+    private func cancelSmartEPGLoad() {
+        xmltvLoadTask?.cancel()
+        xmltvLoadTask = nil
+        guideOwnsXMLTVLoad = false
+        xmltvGeneration &+= 1
+        isLoadingXMLTV = false
+    }
+
+    private func clearSmartEPGData() {
+        cancelSmartEPGLoad()
+        epgLinkTask?.cancel()
+        epgLinkTask = nil
+        guideOwnsEPGLink = false
+        parsedEPGFeed = ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
+        xmltvPrograms = [:]
+        xmltvChannelDescriptors = []
+        linkedEPGChannelByStreamID = [:]
+        epgPackSignatureLoaded = nil
+        epgLastSyncedAt = nil
+        realLiveChannelCount = 0
+        activeEPGPackNames = []
+        fullEPGCache = [:]
+        cachedPrimaryEPGIndex = []
+        cachedVODMovieLookup = [:]
+        cachedVODLookupStamp = nil
+        #if os(tvOS)
+        tvGuideSourceSignature = nil
+        tvGuideManualChannelIDs = [:]
+        preferNativeEPGOverPublic = false
+        #endif
+    }
+
+    #if os(tvOS)
+    func tvGuideOptions(for credentials: ProviderCredentials) -> TVGuideOptions {
+        guard credentials.isComplete else { return TVGuideOptions() }
+        let id = SavedProviderProfile.profileID(for: credentials)
+        return tvGuideOptionsByProvider[id] ?? TVGuideOptions.load(providerID: id)
+    }
+
+    func isTVGuideEnabled(for credentials: ProviderCredentials) -> Bool {
+        isDemoMode || tvGuideOptions(for: credentials).isEnabled
+    }
+
+    func setTVGuideEnabled(_ enabled: Bool, credentials: ProviderCredentials) {
+        var options = tvGuideOptions(for: credentials)
+        options.isEnabled = enabled
+        updateTVGuideOptions(options, credentials: credentials)
+    }
+
+    private func updateTVGuideOptions(_ options: TVGuideOptions, credentials: ProviderCredentials) {
+        let previous = tvGuideOptions(for: credentials)
+        guard credentials.isComplete, !isDemoMode, options != previous else { return }
+        let id = SavedProviderProfile.profileID(for: credentials)
+        options.save(providerID: id)
+        tvGuideOptionsByProvider[id] = options
+        if hasCatalog(for: credentials) {
+            if previous.isEnabled != options.isEnabled || previous.publicPackIDs != options.publicPackIDs {
+                clearSmartEPGData()
+            } else {
+                tvGuideManualChannelIDs = options.manualChannelIDs
+            }
+        }
+    }
+    #endif
+
+    private func guideWindowPlan(manualMatches: [String: String]) -> (offsets: [String: Set<Int>], ids: Set<String>) {
+        var offsets: [String: Set<Int>] = [:]
+        var ids: Set<String> = []
+        for item in items[.live] ?? [] {
+            let minutes = channelOffsetMinutes(for: item)
+            for candidate in [item.epgChannelID, manualMatches[item.id]] {
+                if let id = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !id.isEmpty {
+                    ids.insert(id)
+                    if minutes != 0 { offsets[id, default: []].insert(minutes) }
+                }
+            }
+        }
+        return (offsets, ids)
     }
 
     func ensureSmartEPGReady(
         credentials: ProviderCredentials,
         preferredLanguages: [String] = [],
         forceRefresh: Bool = false,
-        initialDelaySeconds: Double = 0
+        initialDelaySeconds: Double = 0,
+        forPresentedGuide: Bool = false
     ) {
         guard !isDemoMode, !(items[.live]?.isEmpty ?? true) else { return }
         let clean = credentials.normalized
         providerEPGOffsetMinutes = clean.epgOffsetMinutes
+        let scheduleShift = -Double(clean.epgOffsetMinutes) * 60
+        #if os(tvOS)
+        guard hasCatalog(for: clean) else { return }
+        let options = tvGuideOptions(for: clean)
+        let windowPlan = guideWindowPlan(manualMatches: options.manualChannelIDs)
+        #else
+        let windowPlan = guideWindowPlan(manualMatches: manualEPGOverrides)
+        #endif
+        let windowOffsets = windowPlan.offsets
+        let offsetSignature = ([String(clean.epgOffsetMinutes)] + windowOffsets.keys.sorted().map { id in
+            "\(id):\(windowOffsets[id]?.sorted().map(String.init).joined(separator: ",") ?? "")"
+        }).joined(separator: "\n")
+        #if os(tvOS)
+        let sources = options.sources(for: clean, embeddedURL: embeddedEPGURL)
+        let chosenPacks = options.isEnabled ? options.selectedPacks : []
+        let signature = TVGuideOptions.cacheSignature(
+            providerID: SavedProviderProfile.profileID(for: clean), sources: sources, offsetSignature: offsetSignature
+        )
+        if tvGuideSourceSignature != signature {
+            clearSmartEPGData()
+            tvGuideSourceSignature = signature
+        }
+        tvGuideManualChannelIDs = options.manualChannelIDs
+        preferNativeEPGOverPublic = !clean.isM3U && clean.xmltvURL.isEmpty
+        let preserveSourcePriority = true
+        #else
         let liveCats = categories[.live] ?? []
         let liveSample = Array((items[.live] ?? []).prefix(250))
 
-        // Build ordered EPG feed URLs: Custom XMLTV -> Provider xmltv.php -> Selected / Auto-Detected Regional Public Packs
-        var feedURLs: [URL] = PublicEPGPackCatalog.parseCustomURLs(from: clean.xmltvURL)
+        let configuredGuide = clean.isM3U && clean.xmltvURL.isEmpty && hasCatalog(for: clean)
+            ? (embeddedEPGURL?.absoluteString ?? "")
+            : clean.xmltvURL
+        // Build ordered EPG feed URLs: Custom/embedded XMLTV -> Provider xmltv.php -> Regional Public Packs
+        var feedURLs = PublicEPGPackCatalog.parseCustomURLs(from: configuredGuide)
         if let xtreamURL = EPGChannelMatcher.xtreamXMLTVURL(for: clean), !feedURLs.contains(xtreamURL) {
             feedURLs.append(xtreamURL)
         }
@@ -442,33 +844,45 @@ final class IPTVStore {
             preferredLanguages: preferredLanguages,
             selectedPackIDs: selectedEPGPackIDs
         )
-        activeEPGPackNames = chosenPacks.map(\.title)
         for pack in chosenPacks where !feedURLs.contains(pack.url) {
             feedURLs.append(pack.url)
         }
-        guard !feedURLs.isEmpty else { return }
-
         let accountKey = LibraryCacheStore.accountKey(server: clean.server, username: clean.isM3U ? "m3u" : clean.username)
-        let signature = "\(accountKey)|\(chosenPacks.map(\.id).joined(separator: ","))|\(clean.xmltvURL)"
+        let signature = "\(accountKey)|\(chosenPacks.map(\.id).joined(separator: ","))|\(configuredGuide)|\(offsetSignature)"
+        let sources = feedURLs.map { TVGuideOptions.Source(url: $0, isSupplemental: false) }
+        let preserveSourcePriority = false
+        #endif
 
-        if !forceRefresh, epgPackSignatureLoaded == signature, !parsedEPGFeed.isEmpty {
+        guard !sources.isEmpty else { return }
+        activeEPGPackNames = chosenPacks.map(\.title)
+
+        if !forceRefresh, epgPackSignatureLoaded == signature, !parsedEPGFeed.isEmpty,
+           !parsedEPGFeed.hasExpiredWindow(at: Date.now.addingTimeInterval(scheduleShift), for: windowPlan.ids),
+           let syncedAt = epgLastSyncedAt, Date.now.timeIntervalSince(syncedAt) < SmartEPGDiskCache.ttlSeconds {
             if linkedEPGChannelByStreamID.isEmpty {
-                relinkLiveEPGInBackground()
+                relinkLiveEPGInBackground(forPresentedGuide: forPresentedGuide)
             }
             return
         }
 
         if forceRefresh {
-            xmltvLoadTask?.cancel()
-            isLoadingXMLTV = false
+            cancelSmartEPGLoad()
         }
         guard !isLoadingXMLTV else { return }
         xmltvLoadTask?.cancel()
+        xmltvGeneration &+= 1
+        let expectedXMLTVGen = xmltvGeneration
         isLoadingXMLTV = true
+        guideOwnsXMLTVLoad = forPresentedGuide
 
         xmltvLoadTask = Task { [weak self] in
             defer {
-                Task { @MainActor in self?.isLoadingXMLTV = false }
+                Task { @MainActor in
+                    guard let self, self.xmltvGeneration == expectedXMLTVGen else { return }
+                    self.isLoadingXMLTV = false
+                    self.xmltvLoadTask = nil
+                    self.guideOwnsXMLTVLoad = false
+                }
             }
 
             if initialDelaySeconds > 0 {
@@ -479,25 +893,28 @@ final class IPTVStore {
             // Off-main-thread Cold-Launch Disk Cache Hit (zero main-thread JSON decode stall)
             if !forceRefresh {
                 let diskHit = await Task.detached(priority: .utility) {
-                    SmartEPGDiskCache.loadWithMetadata(expectedSignature: signature)
+                    SmartEPGDiskCache.loadWithMetadata(
+                        expectedSignature: signature, scheduleReference: Date.now.addingTimeInterval(scheduleShift),
+                        guideChannelIDs: windowPlan.ids
+                    )
                 }.value
                 guard !Task.isCancelled else { return }
                 if let diskHit, let self {
                     self.epgPackSignatureLoaded = signature
                     self.epgLastSyncedAt = diskHit.savedAt
-                    self.applyParsedEPGFeed(diskHit.feed)
+                    self.applyParsedEPGFeed(diskHit.feed, forPresentedGuide: forPresentedGuide)
                     return
                 }
             }
 
-            // Warm iptv-org multilingual alias bridge in parallel with first EPG pack
+            #if !os(tvOS)
             async let aliasFetch = ChannelLogoCatalog.fetchOrLoadAliasMap()
+            #endif
             var collectedFeeds: [ParsedXMLTVFeed] = []
-            var publishedInitialBatch = false
 
-            for (idx, url) in feedURLs.enumerated() {
+            for source in sources {
                 if Task.isCancelled { return }
-                var req = URLRequest(url: url, timeoutInterval: 25)
+                var req = URLRequest(url: source.url, timeoutInterval: 25)
                 req.setValue("OzOTV/3.0", forHTTPHeaderField: "User-Agent")
                 guard let (downloadedURL, response) = try? await URLSession.shared.download(for: req),
                       (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true else {
@@ -515,55 +932,70 @@ final class IPTVStore {
                     try? FileManager.default.removeItem(at: stagedURL)
                     continue
                 }
-                let singleFeed = await Task.detached(priority: .background) {
+                let parse = Task.detached(priority: .background) {
                     defer { try? FileManager.default.removeItem(at: stagedURL) }
-                    return XMLTVParser.parseFeed(fromFile: stagedURL, maxProgramsPerChannel: 36)
-                }.value
-                guard !Task.isCancelled else { return }
+                    return XMLTVParser.parseFeed(
+                        fromFile: stagedURL,
+                        maxProgramsPerChannel: XMLTVParser.guideProgrammeLimit,
+                        now: Date.now.addingTimeInterval(scheduleShift),
+                        channelOffsets: windowOffsets
+                    )
+                }
+                var singleFeed = await withTaskCancellationHandler {
+                    await parse.value
+                } onCancel: {
+                    parse.cancel()
+                }
                 await Task.yield()
+                guard !Task.isCancelled else { return }
                 if !singleFeed.isEmpty {
+                    if source.isSupplemental {
+                        singleFeed.supplementalChannelIDs = Set(singleFeed.programsByChannelID.keys)
+                    }
                     collectedFeeds.append(singleFeed)
-                    // Publish progressive schedules only once on first fast pack, then once at the end to minimize UI invalidations
-                    if !publishedInitialBatch && (collectedFeeds.count == 2 || idx == feedURLs.count - 1) {
-                        publishedInitialBatch = true
-                        let interim = await Task.detached(priority: .background) {
-                            SmartEPGLinker.mergeFeeds(collectedFeeds)
-                        }.value
-                        if let self, !Task.isCancelled {
-                            self.applyParsedEPGFeed(interim)
-                        }
+                    if sources.count > 1, collectedFeeds.count == 1, let self {
+                        self.applyParsedEPGFeed(singleFeed, forPresentedGuide: forPresentedGuide)
                     }
                 }
             }
 
-            let aliases = await aliasFetch
             guard !Task.isCancelled, let self else { return }
+            #if !os(tvOS)
+            let aliases = await aliasFetch
+            guard !Task.isCancelled else { return }
             if !aliases.isEmpty {
                 self.iptvOrgAliases = aliases
             }
+            #endif
             guard !collectedFeeds.isEmpty else { return }
 
             let savedDate = Date()
+            let cacheable = !preserveSourcePriority || collectedFeeds.count == sources.count
             let merged = await Task.detached(priority: .background) {
-                let combined = SmartEPGLinker.mergeFeeds(collectedFeeds)
-                SmartEPGDiskCache.save(feed: combined, signature: signature, now: savedDate)
+                let combined = SmartEPGLinker.mergeFeeds(collectedFeeds, preserveSourcePriority: preserveSourcePriority)
+                if cacheable {
+                    SmartEPGDiskCache.save(
+                        feed: combined, signature: signature, now: savedDate,
+                        scheduleReference: savedDate.addingTimeInterval(scheduleShift)
+                    )
+                }
                 return combined
             }.value
             guard !Task.isCancelled else { return }
-            self.epgPackSignatureLoaded = signature
+            self.epgPackSignatureLoaded = cacheable ? signature : nil
             self.epgLastSyncedAt = savedDate
-            self.applyParsedEPGFeed(merged)
+            self.applyParsedEPGFeed(merged, forPresentedGuide: forPresentedGuide)
         }
     }
 
-    private func applyParsedEPGFeed(_ feed: ParsedXMLTVFeed) {
+    private func applyParsedEPGFeed(_ feed: ParsedXMLTVFeed, forPresentedGuide: Bool) {
         parsedEPGFeed = feed
         xmltvPrograms = feed.programsByChannelID
         xmltvChannelDescriptors = feed.channels
-        relinkLiveEPGInBackground()
+        relinkLiveEPGInBackground(forPresentedGuide: forPresentedGuide)
     }
 
-    func relinkLiveEPGInBackground() {
+    func relinkLiveEPGInBackground(forPresentedGuide: Bool = false) {
         let liveStreams = items[.live] ?? []
         let liveCats = categories[.live] ?? []
         let moviesSnapshot = items[.movies] ?? []
@@ -572,23 +1004,25 @@ final class IPTVStore {
         let needVODRebuild = syncStamp != cachedVODLookupStamp || (cachedVODMovieLookup.isEmpty && !moviesSnapshot.isEmpty)
         let existingVOD = cachedVODMovieLookup
         let feed = parsedEPGFeed
-        let aliases = iptvOrgAliases
+        #if os(tvOS)
+        let overrides = tvGuideManualChannelIDs
+        let preferNative = preferNativeEPGOverPublic
+        #else
         let overrides = manualEPGOverrides
+        let aliases = iptvOrgAliases
+        #endif
         guard !liveStreams.isEmpty, !feed.isEmpty else { return }
 
         epgLinkTask?.cancel()
+        guideOwnsEPGLink = forPresentedGuide
         epgLinkTask = Task { [weak self] in
             let computed = await Task.detached(priority: .utility) {
                 let realCount = liveStreams.reduce(into: 0) { acc, s in
                     if !LiveChannelCleaner.isSeparatorOrPlaceholder(s.name) { acc += 1 }
                 }
-                var liveByKey: [String: StreamItem] = [:]
-                liveByKey.reserveCapacity(liveStreams.count * 2)
-                for s in liveStreams {
-                    liveByKey[s.id] = s
-                    if let sid = s.streamID, !sid.isEmpty { liveByKey[sid] = s }
-                }
-
+                #if os(tvOS)
+                let map = SmartEPGLinker.linkExactChannels(liveStreams, in: feed, manualOverrides: overrides)
+                #else
                 let map = SmartEPGLinker.linkCatalog(
                     streams: liveStreams,
                     categories: liveCats,
@@ -596,6 +1030,7 @@ final class IPTVStore {
                     iptvOrgAliases: aliases,
                     manualOverrides: overrides
                 )
+                #endif
                 var icons: [String: URL] = [:]
                 for ch in feed.channels {
                     if let raw = ch.iconURLString, let url = StreamItem.parseArtworkURL(raw) {
@@ -616,11 +1051,21 @@ final class IPTVStore {
                 }
 
                 let effectiveLive = updatedLive ?? liveStreams
+                #if os(tvOS)
+                let indexedLive = effectiveLive.filter { stream in
+                    guard let id = map[stream.id] else { return false }
+                    return !preferNative || !feed.needsNativeScheduleCheck(channelID: id, manualOverride: overrides[stream.id])
+                }
+                let indexOverrides: [String: String] = [:]
+                #else
+                let indexedLive = effectiveLive
+                let indexOverrides = overrides
+                #endif
                 let primaries = LiveEPGDiscoveryEngine.buildPrimaryEPGIndex(
-                    liveItems: effectiveLive,
+                    liveItems: indexedLive,
                     liveCategories: liveCats,
                     linkedByStreamID: map,
-                    manualOverrides: overrides
+                    manualOverrides: indexOverrides
                 )
                 let vodMap = needVODRebuild
                     ? LiveEPGDiscoveryEngine.buildVODMovieLookup(
@@ -630,21 +1075,25 @@ final class IPTVStore {
                         kidsMode: false
                     )
                     : existingVOD
-                return (realCount, liveByKey, map, updatedLive, primaries, vodMap, syncStamp)
+                return (realCount: realCount, links: map, enrichedLive: updatedLive, primaries: primaries, vodMap: vodMap)
             }.value
             guard !Task.isCancelled, let self else { return }
-            self.realLiveChannelCount = computed.0
-            self.liveItemByStreamOrID = computed.1
-            self.linkedEPGChannelByStreamID = computed.2
-            if let enrichedLive = computed.3 {
+            self.epgLinkTask = nil
+            self.guideOwnsEPGLink = false
+            self.realLiveChannelCount = computed.realCount
+            self.linkedEPGChannelByStreamID = computed.links
+            if let enrichedLive = computed.enrichedLive {
                 self.itemsByIDCache.removeValue(forKey: .live)
                 self.itemsByCategoryCache.removeValue(forKey: .live)
+                self.savedCatalogLookup = nil
+                self.liveAllowedChannelsCache = nil
+                self.liveVisibleCategoriesCache = nil
                 self.items[.live] = enrichedLive
             }
-            self.cachedPrimaryEPGIndex = computed.4
+            self.cachedPrimaryEPGIndex = computed.primaries
             if needVODRebuild {
-                self.cachedVODMovieLookup = computed.5
-                self.cachedVODLookupStamp = computed.6
+                self.cachedVODMovieLookup = computed.vodMap
+                self.cachedVODLookupStamp = syncStamp
             }
         }
     }
@@ -693,6 +1142,11 @@ final class IPTVStore {
         credentials: ProviderCredentials,
         preferredLanguages: [String] = []
     ) {
+        #if os(tvOS)
+        var options = tvGuideOptions(for: credentials)
+        options.publicPackIDs = ids
+        updateTVGuideOptions(options, credentials: credentials)
+        #else
         selectedEPGPackIDs = ids
         PublicEPGPackSelectionStore.saveSelectedIDs(ids)
         ensureSmartEPGReady(
@@ -700,10 +1154,19 @@ final class IPTVStore {
             preferredLanguages: preferredLanguages,
             forceRefresh: true
         )
+        #endif
     }
 
-    func setManualEPGOverride(for channel: StreamItem, epgChannelID: String?) {
+    func setManualEPGOverride(for channel: StreamItem, epgChannelID: String?, credentials: ProviderCredentials? = nil) {
         let normalized = epgChannelID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        #if os(tvOS)
+        guard let credentials, hasCatalog(for: credentials), isTVGuideEnabled(for: credentials) else { return }
+        var options = tvGuideOptions(for: credentials)
+        options.manualChannelIDs[channel.id] = normalized
+        updateTVGuideOptions(options, credentials: credentials)
+        fullEPGCache.removeValue(forKey: channel.streamID ?? channel.id)
+        relinkLiveEPGInBackground(forPresentedGuide: true)
+        #else
         let catName = categoryName(for: channel, in: .live)
         let sibKey = ManualEPGOverrideStore.siblingGroupKey(for: channel, categoryName: catName)
         manualEPGOverrides = ManualEPGOverrideStore.setOverride(
@@ -716,7 +1179,6 @@ final class IPTVStore {
             for sib in siblings {
                 linkedEPGChannelByStreamID[sib.id] = normalized
                 let ck = sib.streamID ?? sib.id
-                epgCache.removeValue(forKey: ck)
                 fullEPGCache.removeValue(forKey: ck)
             }
             relinkLiveEPGInBackground()
@@ -724,11 +1186,11 @@ final class IPTVStore {
             for sib in siblings {
                 linkedEPGChannelByStreamID.removeValue(forKey: sib.id)
                 let ck = sib.streamID ?? sib.id
-                epgCache.removeValue(forKey: ck)
                 fullEPGCache.removeValue(forKey: ck)
             }
             relinkLiveEPGInBackground()
         }
+        #endif
     }
 
     func connect(
@@ -758,7 +1220,9 @@ final class IPTVStore {
             message = "Enter a valid server URL."
             return
         }
-        let accountKey = LibraryCacheStore.accountKey(server: server, username: username)
+        let xtreamCredentials = ProviderCredentials(server: server, username: username, password: password, sourceType: .xtream)
+        let accountKey = ProviderScopeKey.cacheAccountKey(from: xtreamCredentials)
+        let loadGen = catalogGeneration
 
         if !forceRefresh {
             if loadedAccountKey == accountKey && !items.isEmpty {
@@ -781,7 +1245,7 @@ final class IPTVStore {
                     categories: [LibrarySection: [ProviderCategory]],
                     previews: [LibrarySection: [String: CategoryPreviewSummary]]
                 )? = await Task.detached(priority: .userInitiated) {
-                    guard let snapshot = LibraryCacheStore.load(forAccountKey: accountKey) else { return nil }
+                    guard let snapshot = LibraryCacheStore.load(for: xtreamCredentials) else { return nil }
                     let cachedItems: [LibrarySection: [StreamItem]] = [
                         .live: snapshot.live,
                         .movies: snapshot.movies,
@@ -796,6 +1260,7 @@ final class IPTVStore {
                     return (snapshot, cachedItems, cachedCategories, cachedPreviews)
                 }.value
 
+                guard catalogGeneration == loadGen else { return }
                 if let loadedCache {
                     items = loadedCache.items
                     categories = loadedCache.categories
@@ -820,7 +1285,7 @@ final class IPTVStore {
         isLoading = true
         hasError = false
         message = nil
-        defer { isLoading = false }
+        defer { if catalogGeneration == loadGen { isLoading = false } }
 
         do {
             async let live = fetch(base: base, username: username, password: password, action: "get_live_streams")
@@ -845,6 +1310,7 @@ final class IPTVStore {
             let builtPreviews = await Task.detached(priority: .userInitiated) {
                 loadedItems.mapValues { CategoryPreviewBuilder.build(from: $0) }
             }.value
+            guard catalogGeneration == loadGen else { return }
             let now = Date()
             items = loadedItems
             categories = loadedCategories
@@ -875,9 +1341,8 @@ final class IPTVStore {
                 }
             }
         } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                return
-            }
+            guard catalogGeneration == loadGen, !Task.isCancelled,
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
             hasError = true
             message = error.localizedDescription
         }
@@ -902,6 +1367,7 @@ final class IPTVStore {
 
     private func applyLiveLogoIndex(_ index: [String: String]) {
         guard let liveItems = items[.live], !liveItems.isEmpty else { return }
+        let expectedGen = catalogGeneration
         let categoryNameMap = Dictionary(
             uniqueKeysWithValues: (categories[.live] ?? []).map { ($0.id, $0.name) }
         )
@@ -925,22 +1391,24 @@ final class IPTVStore {
                 )
                 return (enriched, previews, true)
             }.value
-            guard let self, result.didChange else { return }
+            guard let self, self.catalogGeneration == expectedGen, result.didChange else { return }
             self.itemsByIDCache.removeValue(forKey: .live)
             self.itemsByCategoryCache.removeValue(forKey: .live)
+            self.liveAllowedChannelsCache = nil
+            self.liveVisibleCategoriesCache = nil
             self.items[.live] = result.enriched
             self.categoryPreviews[.live] = result.previews
         }
     }
 
-    private func fetch(base: URL, username: String, password: String, action: String) async throws -> [StreamItem] {
-        let data = try await fetchData(base: base, username: username, password: password, action: action)
+    private func fetch(base: URL, username: String, password: String, action: String, reportHTTPStatus: Bool = false) async throws -> [StreamItem] {
+        let data = try await fetchData(base: base, username: username, password: password, action: action, reportHTTPStatus: reportHTTPStatus)
         return try JSONDecoder().decode([StreamItem].self, from: data)
     }
 
-    private func fetchCategories(base: URL, username: String, password: String, action: String) async throws -> [ProviderCategory] {
-        let data = try await fetchData(base: base, username: username, password: password, action: action)
-        return try JSONDecoder().decode([ProviderCategory].self, from: data)
+    private func fetchCategories(base: URL, username: String, password: String, action: String, reportHTTPStatus: Bool = false) async throws -> [ProviderCategory] {
+        let data = try await fetchData(base: base, username: username, password: password, action: action, reportHTTPStatus: reportHTTPStatus)
+        return try ProviderCategory.distinctIDs(JSONDecoder().decode([ProviderCategory].self, from: data))
     }
 
     private func fetchData(
@@ -948,7 +1416,8 @@ final class IPTVStore {
         username: String,
         password: String,
         action: String,
-        additionalQueryItems: [URLQueryItem] = []
+        additionalQueryItems: [URLQueryItem] = [],
+        reportHTTPStatus: Bool = false
     ) async throws -> Data {
         guard var components = URLComponents(url: base.appendingPathComponent("player_api.php"), resolvingAgainstBaseURL: false) else {
             throw URLError(.badURL)
@@ -962,9 +1431,7 @@ final class IPTVStore {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
+        try ProviderHTTPStatusError.validate(response, reportStatus: reportHTTPStatus)
         return data
     }
 
@@ -973,32 +1440,59 @@ final class IPTVStore {
             return demo
         }
         guard let base = URL(string: server) else { throw URLError(.badURL) }
-        let data = try await fetchData(
-            base: base,
-            username: username,
-            password: password,
-            action: "get_series_info",
-            additionalQueryItems: [URLQueryItem(name: "series_id", value: seriesID)]
-        )
-        return try JSONDecoder().decode(SeriesDetails.self, from: data)
+        func request(reportStatus: Bool) async throws -> SeriesDetails {
+            let data = try await fetchData(
+                base: base,
+                username: username,
+                password: password,
+                action: "get_series_info",
+                additionalQueryItems: [URLQueryItem(name: "series_id", value: seriesID)],
+                reportHTTPStatus: reportStatus
+            )
+            return try JSONDecoder().decode(SeriesDetails.self, from: data)
+        }
+        #if os(tvOS)
+        let scope = ProviderScopeKey.make(from: ProviderCredentials(server: server, username: username, password: password))
+        return try await episodeRequests.load(scope: scope, seriesID: seriesID, generation: catalogGeneration) {
+            try await request(reportStatus: true)
+        }
+        #else
+        return try await request(reportStatus: false)
+        #endif
     }
 
-    private func fetchAccountInfo(base: URL, username: String, password: String) async {
+    @discardableResult
+    private func fetchAccountInfo(base: URL, username: String, password: String) async -> XtreamAccountInfo? {
+        let expectedGen = catalogGeneration
         guard var components = URLComponents(url: base.appendingPathComponent("player_api.php"), resolvingAgainstBaseURL: false) else {
-            return
+            return nil
         }
+
         components.queryItems = [
             URLQueryItem(name: "username", value: username),
             URLQueryItem(name: "password", value: password)
         ]
-        guard let url = components.url else { return }
+        guard let url = components.url else { return nil }
         let request = URLRequest(url: url, timeoutInterval: 12)
         if let (data, response) = try? await URLSession.shared.data(for: request),
+           !Task.isCancelled, catalogGeneration == expectedGen,
            (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
            let info = XtreamAccountInfo.decode(from: data) {
             accountInfo = info
+            return info
         }
+        return nil
     }
+
+    #if os(tvOS)
+    @discardableResult
+    func verifyMultiViewAccount(for credentials: ProviderCredentials, refresh: Bool = false) async -> XtreamAccountInfo? {
+        guard !isDemoMode, !credentials.isM3U, hasCatalog(for: credentials),
+              let url = URL(string: credentials.normalized.server) else { return nil }
+        if !refresh, let accountInfo { return accountInfo }
+        return await fetchAccountInfo(base: url, username: credentials.username, password: credentials.password)
+    }
+    #endif
 
     private func applyOffset(_ programs: [EPGProgram], for item: StreamItem?) -> [EPGProgram] {
         let delta = item.map { effectiveEPGOffsetMinutes(for: $0) } ?? providerEPGOffsetMinutes
@@ -1006,8 +1500,17 @@ final class IPTVStore {
         return programs.map { $0.shifted(byMinutes: delta) }
     }
 
-    private func rawXMLTVPrograms(for item: StreamItem) -> [EPGProgram]? {
+    private func rawXMLTVPrograms(for item: StreamItem, allowingPublicFallback: Bool = false) -> [EPGProgram]? {
         guard !xmltvPrograms.isEmpty else { return nil }
+        #if os(tvOS)
+        let manual = tvGuideManualChannelIDs[item.id]
+        guard let id = SmartEPGLinker.exactChannelID(for: item, in: xmltvPrograms, manualOverride: manual) else { return nil }
+        if !allowingPublicFallback, preferNativeEPGOverPublic,
+           parsedEPGFeed.needsNativeScheduleCheck(channelID: id, manualOverride: manual) {
+            return nil
+        }
+        return parsedEPGFeed.programmes(channelID: id, offsetMinutes: channelOffsetMinutes(for: item))
+        #else
         let linkedID: String?
         if manualEPGOverrides.isEmpty {
             linkedID = linkedEPGChannelByStreamID[item.id]
@@ -1019,16 +1522,18 @@ final class IPTVStore {
                 ?? linkedEPGChannelByStreamID[item.id]
         }
         if let linkedID {
-            guard let matched = xmltvPrograms[linkedID], !matched.isEmpty else { return nil }
+            guard let matched = parsedEPGFeed.programmes(channelID: linkedID, offsetMinutes: channelOffsetMinutes(for: item)),
+                  !matched.isEmpty else { return nil }
             return matched
         }
         // Once SmartEPGLinker has indexed the catalog, unlinked streams have no match — skip fallback regexes on UI scroll
         guard linkedEPGChannelByStreamID.isEmpty else { return nil }
         return EPGChannelMatcher.matchPrograms(for: item, in: xmltvPrograms, linkedChannelID: nil)
+        #endif
     }
 
-    func xmltvPrograms(for item: StreamItem) -> [EPGProgram]? {
-        guard let matched = rawXMLTVPrograms(for: item) else { return nil }
+    func xmltvPrograms(for item: StreamItem, allowingPublicFallback: Bool = false) -> [EPGProgram]? {
+        guard let matched = rawXMLTVPrograms(for: item, allowingPublicFallback: allowingPublicFallback) else { return nil }
         return applyOffset(matched, for: item)
     }
 
@@ -1063,18 +1568,35 @@ final class IPTVStore {
         kidsMode: Bool,
         limit: Int = 24
     ) -> [LiveBroadcastMatch] {
-        guard !cachedPrimaryEPGIndex.isEmpty else { return [] }
-        return LiveEPGDiscoveryEngine.searchPrograms(
-            query: query,
-            primaries: cachedPrimaryEPGIndex,
-            vodLookup: cachedVODMovieLookup,
-            xmltvPrograms: xmltvPrograms,
-            providerOffsetMinutes: providerEPGOffsetMinutes,
-            channelOffsets: channelEPGOffsets,
-            hiddenCategoryKeys: hiddenCategoryKeys,
-            kidsMode: kidsMode,
-            limit: limit
-        )
+        makeLiveProgrammeSearch(query: query, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, limit: limit)()
+    }
+
+    func makeLiveProgrammeSearch(
+        query: String,
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        limit: Int
+    ) -> @Sendable () -> [LiveBroadcastMatch] {
+        let primaries = cachedPrimaryEPGIndex
+        let vod = cachedVODMovieLookup
+        let programmes = xmltvPrograms
+        let shifted = parsedEPGFeed.shiftedProgrammes
+        let providerOffset = providerEPGOffsetMinutes
+        let offsets = channelEPGOffsets
+        return {
+            LiveEPGDiscoveryEngine.searchPrograms(
+                query: query,
+                primaries: primaries,
+                vodLookup: vod,
+                xmltvPrograms: programmes,
+                shiftedProgrammes: shifted,
+                providerOffsetMinutes: providerOffset,
+                channelOffsets: offsets,
+                hiddenCategoryKeys: hiddenCategoryKeys,
+                kidsMode: kidsMode,
+                limit: limit
+            )
+        }
     }
 
     private func demoEPGPrograms(for streamID: String) -> [EPGProgram] {
@@ -1103,79 +1625,62 @@ final class IPTVStore {
         }
     }
 
-    private func acquireEPGSlot() async {
+    private func acquireEPGSlot() async -> Bool {
         while activeEPGRequests >= 3 {
-            if Task.isCancelled { return }
-            try? await Task.sleep(for: .milliseconds(80))
+            do {
+                try await Task.sleep(for: .milliseconds(80))
+            } catch {
+                return false
+            }
         }
+        guard !Task.isCancelled else { return false }
         activeEPGRequests += 1
+        return true
     }
 
     private func releaseEPGSlot() {
         activeEPGRequests = max(0, activeEPGRequests - 1)
     }
 
-    func fetchShortEPG(streamID: String, server: String, username: String, password: String) async -> [EPGProgram] {
-        if isDemoMode {
-            return demoEPGPrograms(for: streamID)
-        }
-        let liveItem = liveItemByStreamOrID[streamID]
-            ?? items[.live]?.first(where: { $0.streamID == streamID || $0.id == streamID })
-        if let liveItem, let xmltv = xmltvPrograms(for: liveItem) {
-            return xmltv
-        }
-        if let cached = epgCache[streamID] {
-            let ttl: TimeInterval = cached.programs.isEmpty ? 20 : 180
-            if Date.now.timeIntervalSince(cached.fetchedAt) < ttl {
-                return applyOffset(cached.programs, for: liveItem)
-            }
-        }
-        guard !username.isEmpty, !password.isEmpty, let base = URL(string: server) else { return [] }
-        await acquireEPGSlot()
-        defer { releaseEPGSlot() }
-        guard !Task.isCancelled else { return applyOffset(epgCache[streamID]?.programs ?? [], for: liveItem) }
-        guard let data = try? await fetchData(
-            base: base,
-            username: username,
-            password: password,
-            action: "get_short_epg",
-            additionalQueryItems: [
-                URLQueryItem(name: "stream_id", value: streamID),
-                URLQueryItem(name: "limit", value: "6")
-            ]
-        ) else {
-            return applyOffset(epgCache[streamID]?.programs ?? [], for: liveItem)
-        }
-        let programs = EPGParser.decodeShortEPG(from: data)
-        epgCache[streamID] = (.now, programs)
-        return applyOffset(programs, for: liveItem)
-    }
-
-    func fetchFullEPG(for item: StreamItem, credentials: ProviderCredentials) async -> [EPGProgram] {
+    func fetchFullEPG(for item: StreamItem, credentials: ProviderCredentials, includeArchive: Bool = false) async -> [EPGProgram] {
         if isDemoMode {
             return demoEPGPrograms(for: item.streamID ?? item.id)
         }
+        let clean = credentials.normalized
+        #if os(tvOS)
+        guard isTVGuideEnabled(for: clean), hasCatalog(for: clean) else { return [] }
+        #endif
         providerEPGOffsetMinutes = credentials.epgOffsetMinutes
-        if let xmltv = xmltvPrograms(for: item) {
-            return xmltv
+        let xmltv = xmltvPrograms(for: item)
+        if let xmltv {
+            let now = Date.now
+            if !includeArchive || xmltv.contains(where: { $0.end <= now && CatchUpURLBuilder.isEligible($0, for: item, now: now) }) {
+                return xmltv
+            }
         }
+        #if os(tvOS)
+        if xmltv == nil && !clean.xmltvURL.isEmpty { return [] }
+        let fallback = xmltv ?? xmltvPrograms(for: item, allowingPublicFallback: true)
+        #else
+        let fallback = xmltv
+        #endif
         let cacheKey = item.streamID ?? item.id
         if let cached = fullEPGCache[cacheKey] {
             let ttl: TimeInterval = cached.programs.isEmpty ? 20 : 300
             if Date.now.timeIntervalSince(cached.fetchedAt) < ttl {
-                return applyOffset(cached.programs, for: item)
+                return cached.programs.isEmpty ? (fallback ?? []) : applyOffset(cached.programs, for: item)
             }
         }
-        let clean = credentials.normalized
         guard !clean.isM3U,
               let streamID = item.streamID, !streamID.isEmpty,
               let base = URL(string: clean.server) else {
-            return applyOffset(fullEPGCache[cacheKey]?.programs ?? [], for: item)
+            return fallback ?? applyOffset(fullEPGCache[cacheKey]?.programs ?? [], for: item)
         }
 
-        await acquireEPGSlot()
+        let expectedGen = catalogGeneration
+        guard await acquireEPGSlot() else { return [] }
         defer { releaseEPGSlot() }
-        guard !Task.isCancelled else { return applyOffset(fullEPGCache[cacheKey]?.programs ?? [], for: item) }
+        guard !Task.isCancelled, catalogGeneration == expectedGen else { return [] }
 
         // get_simple_data_table returns past (catch-up) + future programs on Xtream servers
         if let data = try? await fetchData(
@@ -1185,14 +1690,15 @@ final class IPTVStore {
             action: "get_simple_data_table",
             additionalQueryItems: [URLQueryItem(name: "stream_id", value: streamID)]
         ) {
+            guard !Task.isCancelled, catalogGeneration == expectedGen else { return [] }
             let programs = EPGParser.decodeShortEPG(from: data)
             if !programs.isEmpty {
                 fullEPGCache[cacheKey] = (.now, programs)
-                epgCache[cacheKey] = (.now, programs)
                 return applyOffset(programs, for: item)
             }
         }
 
+        guard !Task.isCancelled, catalogGeneration == expectedGen else { return [] }
         if let data = try? await fetchData(
             base: base,
             username: clean.username,
@@ -1203,14 +1709,13 @@ final class IPTVStore {
                 URLQueryItem(name: "limit", value: "24")
             ]
         ) {
+            guard !Task.isCancelled, catalogGeneration == expectedGen else { return [] }
             let programs = EPGParser.decodeShortEPG(from: data)
             fullEPGCache[cacheKey] = (.now, programs)
-            if !programs.isEmpty {
-                epgCache[cacheKey] = (.now, programs)
-            }
-            return applyOffset(programs, for: item)
+            return programs.isEmpty ? (fallback ?? []) : applyOffset(programs, for: item)
         }
-        return applyOffset(fullEPGCache[cacheKey]?.programs ?? [], for: item)
+        guard catalogGeneration == expectedGen else { return [] }
+        return fallback ?? applyOffset(fullEPGCache[cacheKey]?.programs ?? [], for: item)
     }
 
     func fetchMediaInfo(
@@ -1221,8 +1726,29 @@ final class IPTVStore {
         username: String,
         password: String
     ) async -> MediaInfoDetails {
+        let expectedGen = catalogGeneration
         let cacheKey = "\(section.id)-\(item.id)"
+        let episodeMetadata = seriesDetails?.info.map {
+            MediaInfoDetails.fromSeriesMetadata($0, fallbackTitle: item.name, fallbackArtwork: item.artwork)
+        }
+        #if os(tvOS)
+        let episodeProviderID = section == .series ? episodeMetadata?.imdbID : nil
+        if let providerID = episodeProviderID,
+           let cached = mediaInfoCache[cacheKey], cached.imdbID != providerID {
+            mediaInfoCache.removeValue(forKey: cacheKey)
+        }
+        #else
+        let episodeProviderID: String? = nil
+        #endif
         if let cached = mediaInfoCache[cacheKey] {
+            #if os(tvOS)
+            if section == .series, !cached.sources.contains("Provider"), let episodeMetadata {
+                let enriched = MediaInfoParser.merge(primary: cached, fallback: episodeMetadata)
+                mediaInfoCache[cacheKey] = enriched
+                scheduleMediaInfoDiskSave()
+                return enriched
+            }
+            #endif
             return cached
         }
         if isDemoMode {
@@ -1255,9 +1781,11 @@ final class IPTVStore {
         )
 
         if section == .series {
-            if let existingMeta = seriesDetails?.info {
-                merged = MediaInfoDetails.fromSeriesMetadata(existingMeta, fallbackTitle: item.name, fallbackArtwork: item.artwork)
-            } else if let fetched = try? await fetchSeriesDetails(
+            if let episodeMetadata {
+                merged = episodeMetadata
+            }
+            #if !os(tvOS)
+            if episodeMetadata == nil, let fetched = try? await fetchSeriesDetails(
                 seriesID: item.streamID ?? item.id,
                 server: server,
                 username: username,
@@ -1265,6 +1793,7 @@ final class IPTVStore {
             ) {
                 merged = MediaInfoDetails.fromSeriesMetadata(fetched.info, fallbackTitle: item.name, fallbackArtwork: item.artwork)
             }
+            #endif
         } else if section == .movies, let streamID = item.streamID, let base = URL(string: server) {
             if let data = try? await fetchData(
                 base: base,
@@ -1310,7 +1839,8 @@ final class IPTVStore {
                     if let hit = await fetchScreenwiseDetails(
                         query: candidate,
                         mediaType: mediaType,
-                        preferredIMDbID: merged.imdbID
+                        preferredIMDbID: merged.imdbID,
+                        requireIMDbIDMatch: episodeProviderID != nil
                     ) {
                         richInfo = hit
                         break
@@ -1348,6 +1878,7 @@ final class IPTVStore {
             }
         }
 
+        guard catalogGeneration == expectedGen else { return merged }
         mediaInfoCache[cacheKey] = merged
         scheduleMediaInfoDiskSave()
         return merged
@@ -1405,7 +1936,8 @@ final class IPTVStore {
     private func fetchScreenwiseDetails(
         query: String,
         mediaType: String,
-        preferredIMDbID: String?
+        preferredIMDbID: String?,
+        requireIMDbIDMatch: Bool
     ) async -> MediaInfoDetails? {
         var components = URLComponents(string: "https://screenwiseapp.com/api/v1/media/search")
         components?.queryItems = [
@@ -1420,7 +1952,8 @@ final class IPTVStore {
               let hit = MediaInfoParser.decodeScreenwiseSearch(
                 from: searchData,
                 preferredIMDbID: preferredIMDbID,
-                preferredType: mediaType
+                preferredType: mediaType,
+                requireIMDbIDMatch: requireIMDbIDMatch
               ),
               let encodedSlug = hit.slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let detailURL = URL(string: "https://screenwiseapp.com/api/v1/media/\(encodedSlug)") else {
@@ -1524,12 +2057,17 @@ final class IPTVStore {
     @ObservationIgnored private var variantIndexBySection: [LibrarySection: [String: [StreamVariant]]] = [:]
     @ObservationIgnored private var categoryNameBySection: [LibrarySection: [String: String]] = [:]
     @ObservationIgnored private var itemsByIDCache: [LibrarySection: [String: StreamItem]] = [:]
+    @ObservationIgnored private var savedCatalogLookup: ProviderCatalogReconciler.CatalogLookup?
     @ObservationIgnored private var itemsByCategoryCache: [LibrarySection: [String: [StreamItem]]] = [:]
     @ObservationIgnored private var smartHubsCache: [String: [SmartHubMatch]] = [:]
     @ObservationIgnored private var topTenCache: [String: [TopTenEntry]] = [:]
     @ObservationIgnored private var editorialShelvesCache: [String: [EditorialShelf]] = [:]
     @ObservationIgnored private var moreLikeThisCache: [String: [StreamItem]] = [:]
     @ObservationIgnored private var hiddenCanonicalsCache: (signature: String, keys: Set<String>)?
+    @ObservationIgnored private var storefrontFolderCache: (key: StorefrontFolderKey, items: [StreamItem])?
+    @ObservationIgnored private var liveAllowedChannelsCache: (key: LiveAllowedChannelsKey, items: [StreamItem], ids: Set<String>)?
+    @ObservationIgnored private var liveVisibleCategoriesCache: (key: LiveVisibleCategoriesKey, categories: [ProviderCategory])?
+    @ObservationIgnored private var freshReleasesCache: [FreshReleasesKey: [StreamItem]] = [:]
     @ObservationIgnored private var inFlightDiscoveryKeys: Set<String> = []
     @ObservationIgnored private var discoveryEpoch: Int = 0
     @ObservationIgnored private var v2CacheStamp: Date?
@@ -1539,12 +2077,17 @@ final class IPTVStore {
         variantIndexBySection = [:]
         categoryNameBySection = [:]
         itemsByIDCache = [:]
+        savedCatalogLookup = nil
         itemsByCategoryCache = [:]
         smartHubsCache = [:]
         topTenCache = [:]
         editorialShelvesCache = [:]
         moreLikeThisCache = [:]
         hiddenCanonicalsCache = nil
+        storefrontFolderCache = nil
+        liveAllowedChannelsCache = nil
+        liveVisibleCategoriesCache = nil
+        freshReleasesCache = [:]
         inFlightDiscoveryKeys = []
         discoveryEpoch += 1
         v2CacheStamp = nil
@@ -1556,12 +2099,17 @@ final class IPTVStore {
             variantIndexBySection = [:]
             categoryNameBySection = [:]
             itemsByIDCache = [:]
+            savedCatalogLookup = nil
             itemsByCategoryCache = [:]
             smartHubsCache = [:]
             topTenCache = [:]
             editorialShelvesCache = [:]
             moreLikeThisCache = [:]
             hiddenCanonicalsCache = nil
+            storefrontFolderCache = nil
+            liveAllowedChannelsCache = nil
+            liveVisibleCategoriesCache = nil
+            freshReleasesCache = [:]
             inFlightDiscoveryKeys = []
             discoveryEpoch += 1
             v2CacheStamp = lastLibrarySyncDate
@@ -1579,9 +2127,45 @@ final class IPTVStore {
         map.reserveCapacity(raw.count)
         for entry in raw {
             if map[entry.id] == nil { map[entry.id] = entry }
+            if let sid = entry.streamID, map[sid] == nil { map[sid] = entry }
         }
         itemsByIDCache[section] = map
         return map[id]
+    }
+
+    /// Defense-in-depth catalog lookup so a stale/old-provider `StreamItem` can never reach the player.
+    func catalogItem(matching candidate: StreamItem, in section: LibrarySection) -> StreamItem? {
+        if let byID = item(withID: candidate.id, in: section) {
+            return byID
+        }
+        if let sid = candidate.streamID, let byStream = item(withID: sid, in: section) {
+            return byStream
+        }
+        guard let url = candidate.directSource?.absoluteString else { return nil }
+        return catalogLookupForSavedItems().byUniqueDirectURL[section]?[url]
+    }
+
+    func catalogLookupForSavedItems() -> ProviderCatalogReconciler.CatalogLookup {
+        ensureV2CachesFresh()
+        if let savedCatalogLookup { return savedCatalogLookup }
+        let lookup = ProviderCatalogReconciler.buildLookup(from: items)
+        savedCatalogLookup = lookup
+        return lookup
+    }
+
+    func containsCatalogItem(_ candidate: StreamItem, in section: LibrarySection) -> Bool {
+        catalogItem(matching: candidate, in: section) != nil
+    }
+
+    func isSavedItemAvailable(_ item: StreamItem, in section: LibrarySection, downloads: DownloadManager, playableItem: StreamItem? = nil) -> Bool {
+        containsCatalogItem(item, in: section)
+            || downloads.localMediaURL(section: section, itemID: (playableItem ?? item).id) != nil
+    }
+
+    func hasCatalog(for credentials: ProviderCredentials) -> Bool {
+        isDemoMode
+            ? loadedAccountKey == ProviderScopeKey.demo
+            : credentials.isComplete && loadedAccountKey == ProviderScopeKey.cacheAccountKey(from: credentials)
     }
 
     /// O(1) cached category-bucket lookup so opening/previewing folders never filters 40k items on `@MainActor`.
@@ -1705,6 +2289,123 @@ final class IPTVStore {
             out.append(group.primary)
         }
         return out
+    }
+
+    private struct StorefrontFolderKey: Equatable {
+        let section: LibrarySection
+        let categoryID: String
+        let order: CategorySortOrder
+        let hiddenIDs: Set<String>
+        let revision: Int
+    }
+
+    private struct LiveAllowedChannelsKey: Equatable {
+        let hiddenCategoryKeys: Set<String>
+        let kidsMode: Bool
+        let revision: Int
+    }
+
+    private struct LiveVisibleCategoriesKey: Equatable {
+        let pinnedCategoryKeys: Set<String>
+        let hiddenCategoryKeys: Set<String>
+        let includeHidden: Bool
+        let kidsMode: Bool
+        let revision: Int
+    }
+
+    /// Cached filtered Live TV channel list so switching tabs or moving focus never re-scans tens of thousands of channels on `@MainActor`.
+    func liveAllowedChannels(hiddenCategoryKeys: Set<String>, kidsMode: Bool) -> [StreamItem] {
+        ensureV2CachesFresh()
+        let key = LiveAllowedChannelsKey(hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, revision: discoveryRevision)
+        if let cached = liveAllowedChannelsCache, cached.key == key { return cached.items }
+        let built = LiveBroadcastDeskEngine.allChannels(
+            items[.live] ?? [],
+            liveCategories: categories[.live] ?? [],
+            hiddenCategoryKeys: hiddenCategoryKeys,
+            kidsMode: kidsMode
+        )
+        liveAllowedChannelsCache = (key, built, Set(built.map(\.id)))
+        return built
+    }
+
+    func liveAllowedChannelIDs(hiddenCategoryKeys: Set<String>, kidsMode: Bool) -> Set<String> {
+        _ = liveAllowedChannels(hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode)
+        return liveAllowedChannelsCache?.ids ?? []
+    }
+
+    func liveVisibleCategories(
+        pinnedCategoryKeys: Set<String>,
+        hiddenCategoryKeys: Set<String>,
+        includeHidden: Bool,
+        kidsMode: Bool
+    ) -> [ProviderCategory] {
+        ensureV2CachesFresh()
+        let key = LiveVisibleCategoriesKey(
+            pinnedCategoryKeys: pinnedCategoryKeys,
+            hiddenCategoryKeys: hiddenCategoryKeys,
+            includeHidden: includeHidden,
+            kidsMode: kidsMode,
+            revision: discoveryRevision
+        )
+        if let cached = liveVisibleCategoriesCache, cached.key == key { return cached.categories }
+        let built = LiveBroadcastDeskEngine.visibleCategories(
+            from: categories[.live] ?? [],
+            allLive: items[.live] ?? [],
+            pinnedCategoryKeys: pinnedCategoryKeys,
+            hiddenCategoryKeys: hiddenCategoryKeys,
+            includeHidden: includeHidden,
+            kidsMode: kidsMode
+        )
+        liveVisibleCategoriesCache = (key, built)
+        return built
+    }
+
+    private struct FreshReleasesKey: Hashable {
+        let section: LibrarySection
+        let hiddenCategoryKeys: Set<String>
+        let kidsMode: Bool
+        let limit: Int
+        let revision: Int
+    }
+
+    func freshReleases(
+        in section: LibrarySection,
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        limit: Int = 16
+    ) -> [StreamItem] {
+        ensureV2CachesFresh()
+        let key = FreshReleasesKey(
+            section: section,
+            hiddenCategoryKeys: hiddenCategoryKeys,
+            kidsMode: kidsMode,
+            limit: limit,
+            revision: discoveryRevision
+        )
+        if let cached = freshReleasesCache[key] { return cached }
+        let built = HomeFreshReleases.items(
+            in: section,
+            from: items[section] ?? [],
+            categories: categories[section] ?? [],
+            hiddenCategoryKeys: hiddenCategoryKeys,
+            kidsMode: kidsMode,
+            limit: limit
+        )
+        freshReleasesCache[key] = built
+        return built
+    }
+
+    func storefrontFolderItems(section: LibrarySection, categoryID: String, order: CategorySortOrder, tasteProfile: TasteProfile) -> [StreamItem] {
+        ensureV2CachesFresh()
+        let key = StorefrontFolderKey(
+            section: section, categoryID: categoryID, order: order,
+            hiddenIDs: tasteProfile.hiddenVODEntryIDs, revision: discoveryRevision
+        )
+        if let cached = storefrontFolderCache, cached.key == key { return cached.items }
+        let groups = stackedGroups(in: section, categoryID: categoryID)
+        let items = order.sort(filteredUnwatchedGroups(groups, in: section, tasteProfile: tasteProfile))
+        storefrontFolderCache = (key, items)
+        return items
     }
 
     /// Filters out watched, dismissed, and disliked Movies/Series (and their 4K/FHD duplicate copies) for folder browsing.
@@ -2086,6 +2787,10 @@ final class UserLibraryStore {
     var recommendations: RecommendationResult = .empty
     var isRefreshingRecommendations: Bool = false
     var syncMutationRevision: Int = 0
+    var activeProviderScopeKey: String
+    var pendingProviderSwitchSummary: ProviderSwitchSummary?
+    var providerSwitchError: String?
+    var isSwitchingProvider: Bool = false
 
     @ObservationIgnored private var knownSeriesEpisodeCounts: [String: Int]
     @ObservationIgnored private var newEpisodeScanTask: Task<Void, Never>?
@@ -2100,10 +2805,18 @@ final class UserLibraryStore {
     @ObservationIgnored private var lastChannelRecallUpdatedAt: Date
     @ObservationIgnored private var newEpisodeAlertsUpdatedAt: Date
     @ObservationIgnored private var recommendationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingCheckpointHistory: [WatchHistoryEntry]?
+    @ObservationIgnored private var topShelfGeneration: Int = 0
+    @ObservationIgnored private var spotlightGeneration: Int = 0
 
     var continueWatching: [WatchHistoryEntry] {
         let hidden = tasteProfile.hiddenVODEntryIDs
         return WatchHistory.continueWatching(from: watchHistory).filter { !hidden.contains($0.id) }
+    }
+
+    private func takeHistoryForUpdate() -> [WatchHistoryEntry] {
+        defer { pendingCheckpointHistory = nil }
+        return pendingCheckpointHistory ?? watchHistory
     }
 
     var activeNewEpisodeAlerts: [NewEpisodeAlert] {
@@ -2113,21 +2826,28 @@ final class UserLibraryStore {
 
     /// Unified Live Now list (Recently Played Live first, then Favourite Live, strictly deduplicated).
     func liveNowChannels(in store: IPTVStore, limit: Int = 14) -> [StreamItem] {
+        let allowedIDs = store.liveAllowedChannelIDs(
+            hiddenCategoryKeys: hiddenCategoryKeys,
+            kidsMode: activeProfile.isKids
+        )
         var ordered: [StreamItem] = []
         var seen: Set<String> = []
         if let cur = lastChannelRecall.currentChannelID,
+           allowedIDs.contains(cur),
            let ch = store.item(withID: cur, in: .live),
            seen.insert(cur).inserted {
             ordered.append(ch)
         }
         for id in lastChannelRecall.recentChannelIDs where ordered.count < limit {
-            if let ch = store.item(withID: id, in: .live), seen.insert(id).inserted {
+            if allowedIDs.contains(id), let ch = store.item(withID: id, in: .live), seen.insert(id).inserted {
                 ordered.append(ch)
             }
         }
-        for fav in favourites where fav.section == .live && ordered.count < limit {
-            if seen.insert(fav.item.id).inserted {
-                ordered.append(fav.item)
+        for fav in favouriteLiveChannels where ordered.count < limit {
+            if let channel = store.catalogItem(matching: fav.item, in: .live),
+               allowedIDs.contains(channel.id),
+               seen.insert(channel.id).inserted {
+                ordered.append(channel)
             }
         }
         return ordered
@@ -2156,6 +2876,14 @@ final class UserLibraryStore {
         activeProfile.storagePrefix + base
     }
 
+    private func providerCloudKey(_ base: String) -> String {
+        ProviderScopeStorage.scopedKey(
+            profilePrefix: activeProfile.storagePrefix,
+            scopeKey: activeProviderScopeKey,
+            base: base
+        )
+    }
+
     init() {
         let defaults = UserDefaults.standard
         let loadedProfiles = UserProfileStore.loadProfiles(defaults: defaults)
@@ -2163,12 +2891,41 @@ final class UserLibraryStore {
         let resolvedActive = loadedProfiles.first(where: { $0.id == savedActiveID }) ?? loadedProfiles[0]
         profiles = loadedProfiles
         activeProfile = resolvedActive
+        let savedCreds = ProviderCredentialsStore.load(defaults: defaults)
+        let persistedScopeKey = ProviderScopeStorage.activeScopeKey(defaults: defaults)
+        let savedScope = ProviderScopeKey.make(from: savedCreds)
+        let profilePrefixes = loadedProfiles.map(\.storagePrefix)
+        ProviderScopeStorage.migrateDefaultPortAlias(
+            credentials: savedCreds, profilePrefixes: profilePrefixes, defaults: defaults,
+            cloud: ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults) ? .default : nil
+        )
+        let initialScopeKey: String = {
+            if !savedScope.isEmpty, persistedScopeKey == ProviderScopeKey.defaultPortAlias(from: savedCreds)?.scopeKey {
+                ProviderScopeStorage.setActiveScopeKey(savedScope, defaults: defaults)
+                return savedScope
+            }
+            // Prefer the last committed local scope so an iCloud credential change while the app was closed
+            // is detected as a real provider switch at startup instead of leaking old provider ephemerals.
+            if !persistedScopeKey.isEmpty { return persistedScopeKey }
+            return savedScope
+        }()
+        // One-time idempotent migration for existing users: attach existing unscoped favourites & watch history
+        // to the active provider without touching AppSettings, UserProfiles, or TasteProfile preferences.
+        ProviderScopeStorage.migrateLegacyDataIfNeeded(
+            activeScopeKey: initialScopeKey,
+            profilePrefixes: profilePrefixes,
+            defaults: defaults
+        )
+        activeProviderScopeKey = initialScopeKey
+
         let p = resolvedActive.storagePrefix
-        watchHistory = Self.decode([WatchHistoryEntry].self, forKey: p + Self.historyKey, from: defaults) ?? []
-        historyClearedAt = defaults.object(forKey: p + Self.historyClearedAtKey) as? Date
-        deletedHistoryIDs = Self.decode([String: Date].self, forKey: p + Self.deletedHistoryIDsKey, from: defaults) ?? [:]
-        favourites = Self.decode([FavouriteEntry].self, forKey: p + Self.favouritesKey, from: defaults) ?? []
-        favouritesUpdatedAt = (defaults.object(forKey: p + Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
+        let attachedHistory = ProviderScopeStorage.loadHistory(profilePrefix: p, scopeKey: initialScopeKey, defaults: defaults)
+        watchHistory = attachedHistory.entries
+        historyClearedAt = attachedHistory.clearedAt
+        deletedHistoryIDs = attachedHistory.deletedIDs
+        let attachedFavs = ProviderScopeStorage.loadFavourites(profilePrefix: p, scopeKey: initialScopeKey, defaults: defaults)
+        favourites = attachedFavs.entries
+        favouritesUpdatedAt = attachedFavs.updatedAt
         watchLater = Self.decode([WatchLaterEntry].self, forKey: p + Self.watchLaterKey, from: defaults) ?? []
         watchLaterUpdatedAt = (defaults.object(forKey: p + Self.watchLaterUpdatedAtKey) as? Date) ?? .distantPast
         lastPlayed = Self.decode(TopShelfEntry.self, forKey: p + Self.lastPlayedKey, from: defaults)
@@ -2270,8 +3027,12 @@ final class UserLibraryStore {
         }
     }
 
-    func scanNewEpisodesIfNeeded(store: IPTVStore, credentials: ProviderCredentials) {
+    func scanNewEpisodesIfNeeded(store: IPTVStore, credentials: ProviderCredentials, excludingSeriesID: String? = nil) {
         guard credentials.isComplete, !credentials.isM3U, !store.isDemoMode else { return }
+        #if os(tvOS)
+        let episodeScope = ProviderScopeKey.make(from: credentials)
+        guard store.hasCatalog(for: credentials), ProviderEpisodeRequests.retryAt(for: episodeScope) == nil else { return }
+        #endif
         let expectedProfileID = activeProfile.id
         if let lastScan = lastNewEpisodeScanByProfile[expectedProfileID],
            Date.now.timeIntervalSince(lastScan) < 7_200 {
@@ -2286,24 +3047,40 @@ final class UserLibraryStore {
         for f in favourites where f.section == .series {
             if seen.insert(f.item.id).inserted { candidates.append(f.item) }
         }
-        let toCheck = Array(candidates.prefix(6))
+        let toCheck = Array(candidates.lazy.filter { $0.id != excludingSeriesID }.prefix(6))
         guard !toCheck.isEmpty else { return }
-        lastNewEpisodeScanByProfile[expectedProfileID] = .now
+        let scheduledAt = Date()
+        lastNewEpisodeScanByProfile[expectedProfileID] = scheduledAt
 
         newEpisodeScanTask = Task(priority: .background) { [weak self] in
+            #if os(tvOS)
+            defer {
+                if !Task.isCancelled, let self,
+                   self.lastNewEpisodeScanByProfile[expectedProfileID] == scheduledAt,
+                   ProviderEpisodeRequests.retryAt(for: episodeScope) != nil {
+                    self.lastNewEpisodeScanByProfile.removeValue(forKey: expectedProfileID)
+                }
+            }
+            #endif
             // Delay slightly so cold-launch UI stays 100% uncontended
             try? await Task.sleep(for: .seconds(4))
             for series in toCheck {
                 guard !Task.isCancelled else { return }
+                #if os(tvOS)
+                guard ProviderEpisodeRequests.retryAt(for: episodeScope) == nil else { return }
+                guard let current = store.catalogItem(matching: series, in: .series) else { continue }
+                #else
+                let current = series
+                #endif
                 if let details = try? await store.fetchSeriesDetails(
-                    seriesID: series.streamID ?? series.id,
+                    seriesID: current.streamID ?? current.id,
                     server: credentials.server,
                     username: credentials.username,
                     password: credentials.password
                 ) {
                     let count = details.allEpisodes.count
                     guard !Task.isCancelled, let self, self.activeProfile.id == expectedProfileID else { return }
-                    self.recordSeriesEpisodeCount(seriesID: series.id, seriesName: series.name, count: count)
+                    self.recordSeriesEpisodeCount(seriesID: current.id, seriesName: current.name, count: count)
                 }
             }
         }
@@ -2326,15 +3103,18 @@ final class UserLibraryStore {
     func switchProfile(to profile: UserProfile) {
         guard profiles.contains(where: { $0.id == profile.id }) else { return }
         newEpisodeScanTask?.cancel()
+        pendingCheckpointHistory = nil
         activeProfile = profile
         UserProfileStore.setActiveProfileID(profile.id)
         let defaults = UserDefaults.standard
         let p = profile.storagePrefix
-        watchHistory = Self.decode([WatchHistoryEntry].self, forKey: p + Self.historyKey, from: defaults) ?? []
-        historyClearedAt = defaults.object(forKey: p + Self.historyClearedAtKey) as? Date
-        deletedHistoryIDs = Self.decode([String: Date].self, forKey: p + Self.deletedHistoryIDsKey, from: defaults) ?? [:]
-        favourites = Self.decode([FavouriteEntry].self, forKey: p + Self.favouritesKey, from: defaults) ?? []
-        favouritesUpdatedAt = (defaults.object(forKey: p + Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
+        let attachedHistory = ProviderScopeStorage.loadHistory(profilePrefix: p, scopeKey: activeProviderScopeKey, defaults: defaults)
+        watchHistory = attachedHistory.entries
+        historyClearedAt = attachedHistory.clearedAt
+        deletedHistoryIDs = attachedHistory.deletedIDs
+        let attachedFavs = ProviderScopeStorage.loadFavourites(profilePrefix: p, scopeKey: activeProviderScopeKey, defaults: defaults)
+        favourites = attachedFavs.entries
+        favouritesUpdatedAt = attachedFavs.updatedAt
         watchLater = Self.decode([WatchLaterEntry].self, forKey: p + Self.watchLaterKey, from: defaults) ?? []
         watchLaterUpdatedAt = (defaults.object(forKey: p + Self.watchLaterUpdatedAtKey) as? Date) ?? .distantPast
         lastPlayed = Self.decode(TopShelfEntry.self, forKey: p + Self.lastPlayedKey, from: defaults)
@@ -2353,6 +3133,363 @@ final class UserLibraryStore {
         syncFromICloud()
         migrateWatchLaterIntoFavourites(syncCloud: false)
         syncCompletedHistoryIntoWatchedIDs()
+    }
+
+    // MARK: Provider-Scoped Switch, Reconciliation & Deletion Purge
+
+    /// Updates the active provider's saved items without deleting entries missing from this catalog.
+    func reconcileActiveCatalog(store: IPTVStore, credentials: ProviderCredentials) {
+        guard !activeProviderScopeKey.isEmpty,
+              activeProviderScopeKey == ProviderScopeKey.make(from: credentials, isDemoMode: store.isDemoMode),
+              store.hasCatalog(for: credentials),
+              store.items.values.contains(where: { !$0.isEmpty }),
+              !favourites.isEmpty || !watchHistory.isEmpty || pendingCheckpointHistory != nil else { return }
+        let lookup = store.catalogLookupForSavedItems()
+        let favResult = ProviderCatalogReconciler.reconcileFavourites(favourites, using: lookup)
+        let histResult = ProviderCatalogReconciler.reconcileWatchHistory(takeHistoryForUpdate(), using: lookup, deletedIDs: deletedHistoryIDs)
+        var changed = false
+        if favResult.entries != favourites {
+            favourites = favResult.entries
+            saveFavourites(syncCloud: false)
+            changed = true
+        }
+        if histResult.entries != watchHistory {
+            watchHistory = histResult.entries
+            saveHistory(syncCloud: false)
+            changed = true
+        }
+        if changed {
+            pruneStaleLastPlayed()
+        }
+    }
+
+    /// Executes the explicit per-surface provider switch across ALL user profiles:
+    /// - Keeps: AppSettings, UserProfiles, TasteProfile preferences, completed offline downloads (links stripped).
+    /// - Attaches to provider: Favourites & Watch History (parked for old provider, restored & catalog-reconciled for new provider).
+    /// - Clears: lastPlayed, New Episode Radar, Recent Live, Custom List channelIDs (list names kept), Hidden/Pinned Categories,
+    ///   TasteProfile provider IDs, direct EPG overrides, Program Reminders, Recommendation Fatigue, active download jobs.
+    /// - Recalculates: Recommendations, Top Shelf offers (stamped with new scopeKey), CoreSpotlight index.
+    @discardableResult
+    func switchProvider(
+        toScopeKey newScopeKey: String,
+        providerName: String,
+        newCatalog: [LibrarySection: [StreamItem]],
+        strippedDirectEPGCount: Int = 0,
+        skipParkingOldProvider: Bool = false,
+        downloadManager: DownloadManager,
+        iptvStore: IPTVStore,
+        credentials: ProviderCredentials,
+        settings: AppSettings,
+        showNotice: Bool = true,
+        playbackURLProvider: (StreamItem, LibrarySection) -> URL?
+    ) -> ProviderSwitchSummary {
+        let oldScopeKey = activeProviderScopeKey
+        let defaults = UserDefaults.standard
+        let now = Date.now
+
+        recommendationTask?.cancel()
+        newEpisodeScanTask?.cancel()
+        topShelfEnrichmentTask?.cancel()
+        topShelfGeneration &+= 1
+        lastNewEpisodeScanByProfile = [:]
+        recommendations = .empty
+        isRefreshingRecommendations = false
+
+        // If user launched upgraded app while signed out and is now connecting, run pending one-time legacy migration.
+        if !newScopeKey.isEmpty {
+            if !iptvStore.isDemoMode, newScopeKey == ProviderScopeKey.make(from: credentials) {
+                ProviderScopeStorage.migrateDefaultPortAlias(
+                    credentials: credentials, profilePrefixes: profiles.map(\.storagePrefix), defaults: defaults,
+                    cloud: ProviderCredentialsStore.isICloudSyncEnabled(defaults: defaults) ? .default : nil
+                )
+            }
+            ProviderScopeStorage.migrateLegacyDataIfNeeded(
+                activeScopeKey: newScopeKey,
+                profilePrefixes: profiles.map(\.storagePrefix),
+                defaults: defaults
+            )
+        }
+
+        // Flush any periodic disk checkpoint that hadn't been committed to `@Observable watchHistory` yet
+        let outgoingActiveHistory = takeHistoryForUpdate()
+
+        var activeParkedFavs = 0
+        var activeParkedHistory = 0
+        var clearedCustomListChannels = 0
+        var clearedHiddenCategories = 0
+        var clearedPinnedCategories = 0
+        var clearedRecentLive = 0
+        var clearedNewEpisodeAlerts = 0
+        var clearedTasteSignals = 0
+
+        let lookup = newScopeKey.isEmpty ? nil : ProviderCatalogReconciler.buildLookup(from: newCatalog)
+
+        for profile in profiles {
+            let p = profile.storagePrefix
+            let isCurrentProfile = (profile.id == activeProfile.id)
+
+            // 1. Park old provider's attached Favourites & Watch History under oldScopeKey (unless that provider is being deleted)
+            if !oldScopeKey.isEmpty && !skipParkingOldProvider {
+                let oldFavs = isCurrentProfile
+                    ? favourites
+                    : ProviderScopeStorage.loadFavourites(profilePrefix: p, scopeKey: oldScopeKey, defaults: defaults).entries
+                let oldFavUpdated = isCurrentProfile
+                    ? favouritesUpdatedAt
+                    : ProviderScopeStorage.loadFavourites(profilePrefix: p, scopeKey: oldScopeKey, defaults: defaults).updatedAt
+                ProviderScopeStorage.saveFavourites(oldFavs, updatedAt: oldFavUpdated, profilePrefix: p, scopeKey: oldScopeKey, defaults: defaults)
+
+                let oldHistSnap = isCurrentProfile
+                    ? ProviderScopeStorage.AttachedHistorySnapshot(entries: outgoingActiveHistory, clearedAt: historyClearedAt, deletedIDs: deletedHistoryIDs)
+                    : ProviderScopeStorage.loadHistory(profilePrefix: p, scopeKey: oldScopeKey, defaults: defaults)
+                ProviderScopeStorage.saveHistory(
+                    oldHistSnap.entries,
+                    clearedAt: oldHistSnap.clearedAt,
+                    deletedIDs: oldHistSnap.deletedIDs,
+                    profilePrefix: p,
+                    scopeKey: oldScopeKey,
+                    defaults: defaults
+                )
+                if isCurrentProfile {
+                    activeParkedFavs = oldFavs.count
+                    activeParkedHistory = oldHistSnap.entries.count
+                }
+            }
+
+            // 2. Load & catalog-reconcile attached Favourites & Watch History for newScopeKey
+            var nextFavs = ProviderScopeStorage.loadFavourites(profilePrefix: p, scopeKey: newScopeKey, defaults: defaults)
+            var nextHist = ProviderScopeStorage.loadHistory(profilePrefix: p, scopeKey: newScopeKey, defaults: defaults)
+            if let lookup {
+                let favRec = ProviderCatalogReconciler.reconcileFavourites(nextFavs.entries, using: lookup)
+                if favRec.entries != nextFavs.entries {
+                    nextFavs.entries = favRec.entries
+                    ProviderScopeStorage.saveFavourites(nextFavs.entries, updatedAt: nextFavs.updatedAt, profilePrefix: p, scopeKey: newScopeKey, defaults: defaults)
+                }
+                let histRec = ProviderCatalogReconciler.reconcileWatchHistory(nextHist.entries, using: lookup, deletedIDs: nextHist.deletedIDs)
+                if histRec.entries != nextHist.entries {
+                    nextHist.entries = histRec.entries
+                    ProviderScopeStorage.saveHistory(nextHist.entries, clearedAt: nextHist.clearedAt, deletedIDs: nextHist.deletedIDs, profilePrefix: p, scopeKey: newScopeKey, defaults: defaults)
+                }
+            }
+
+            // 3. Clear provider-scoped ephemeral surfaces while preserving user preferences & list names
+            defaults.removeObject(forKey: p + Self.lastPlayedKey)
+            defaults.removeObject(forKey: p + Self.watchLaterKey)
+            defaults.removeObject(forKey: p + Self.watchLaterUpdatedAtKey)
+
+            let prevHidden = isCurrentProfile ? Array(hiddenCategoryKeys) : (defaults.stringArray(forKey: p + Self.hiddenCategoriesKey) ?? [])
+            defaults.set([String](), forKey: p + Self.hiddenCategoriesKey)
+            defaults.set(now, forKey: p + Self.hiddenCategoriesUpdatedAtKey)
+
+            let prevPinned = isCurrentProfile ? Array(pinnedCategoryKeys) : (defaults.stringArray(forKey: p + Self.pinnedCategoriesKey) ?? [])
+            defaults.set([String](), forKey: p + Self.pinnedCategoriesKey)
+            defaults.set(now, forKey: p + Self.pinnedCategoriesUpdatedAtKey)
+
+            let prevLists = isCurrentProfile
+                ? customChannelLists
+                : (Self.decode([CustomChannelList].self, forKey: p + Self.customChannelListsKey, from: defaults) ?? [])
+            let listChannelsRemoved = prevLists.reduce(0) { $0 + $1.channelIDs.count }
+            let cleanedLists = prevLists.map { list -> CustomChannelList in
+                var copy = list
+                copy.channelIDs = []
+                copy.updatedAt = now
+                return copy
+            }
+            Self.encode(cleanedLists, forKey: p + Self.customChannelListsKey, into: defaults)
+            defaults.set(now, forKey: p + Self.customChannelListsUpdatedAtKey)
+
+            let prevRecall = isCurrentProfile
+                ? lastChannelRecall
+                : (Self.decode(LastChannelRecall.self, forKey: p + Self.lastChannelRecallKey, from: defaults) ?? LastChannelRecall())
+            let clearedRecall = LastChannelRecall()
+            Self.encode(clearedRecall, forKey: p + Self.lastChannelRecallKey, into: defaults)
+            defaults.set(now, forKey: p + Self.lastChannelRecallUpdatedAtKey)
+
+            let prevAlerts = isCurrentProfile ? newEpisodeAlerts : NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
+            NewEpisodeRadarStore.clearAll(profilePrefix: p, defaults: defaults)
+            defaults.set(now, forKey: p + Self.newEpisodeAlertsUpdatedAtKey)
+
+            RecommendationFatigueStore.clearAll(profilePrefix: p, defaults: defaults)
+
+            let prevTaste = isCurrentProfile
+                ? tasteProfile
+                : (Self.decode(TasteProfile.self, forKey: p + Self.tasteProfileKey, from: defaults) ?? .default)
+            let tasteSignalCount = prevTaste.seedCategoryKeys.count
+                + prevTaste.seedItemIDs.count
+                + prevTaste.boostedCategoryKeys.count
+                + prevTaste.excludedCategoryKeys.count
+                + prevTaste.lovedItemIDs.count
+                + prevTaste.dislikedItemIDs.count
+                + prevTaste.dismissedItemIDs.count
+                + prevTaste.downvotedCategoryKeys.count
+                + prevTaste.watchedItemIDs.count
+                + prevTaste.watchedCategoryKeys.count
+            let cleanedTaste = prevTaste.clearingProviderScopedSignals(at: now)
+            Self.encode(cleanedTaste, forKey: p + Self.tasteProfileKey, into: defaults)
+
+            if isCurrentProfile {
+                favourites = nextFavs.entries
+                favouritesUpdatedAt = nextFavs.updatedAt
+                watchHistory = nextHist.entries
+                historyClearedAt = nextHist.clearedAt
+                deletedHistoryIDs = nextHist.deletedIDs
+                watchLater = []
+                watchLaterUpdatedAt = now
+                lastPlayed = nil
+                hiddenCategoryKeys = []
+                hiddenCategoriesUpdatedAt = now
+                pinnedCategoryKeys = []
+                pinnedCategoriesUpdatedAt = now
+                customChannelLists = cleanedLists
+                customListsUpdatedAt = now
+                lastChannelRecall = clearedRecall
+                lastChannelRecallUpdatedAt = now
+                knownSeriesEpisodeCounts = [:]
+                newEpisodeAlerts = []
+                newEpisodeAlertsUpdatedAt = now
+                tasteProfile = cleanedTaste
+
+                clearedCustomListChannels = listChannelsRemoved
+                clearedHiddenCategories = prevHidden.count
+                clearedPinnedCategories = prevPinned.count
+                clearedRecentLive = prevRecall.recentChannelIDs.count
+                clearedNewEpisodeAlerts = prevAlerts.count
+                clearedTasteSignals = tasteSignalCount
+            }
+        }
+
+        // 4. Cancel & clear Program Reminders (+ pending AND delivered iOS notifications)
+        let cancelledReminders = programReminders.count
+        #if os(iOS)
+        let reminderNotifIDs = programReminders.map { "ozotv-reminder-\($0.id)" }
+        if !reminderNotifIDs.isEmpty {
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: reminderNotifIDs)
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: reminderNotifIDs)
+        }
+        #endif
+        programReminders = []
+        ProgramReminderStore.clearAll(defaults: defaults)
+
+        // 5. Downloads: cancel in-progress jobs holding old URLs; keep completed local files with old provider links stripped
+        let cancelledDownloads = downloadManager.cancelAllActiveJobs()
+        let keptDownloads = downloadManager.stripProviderLinksFromCompletedDownloads()
+        downloadManager.activeProviderScopeKey = newScopeKey
+
+        // 6. Commit active provider scope key
+        activeProviderScopeKey = newScopeKey
+        ProviderScopeStorage.setActiveScopeKey(newScopeKey, defaults: defaults)
+        syncCompletedHistoryIntoWatchedIDs()
+
+        // 7. Clear & recalculate Top Shelf (tvOS), Spotlight (iOS), and Recommendations
+        #if os(tvOS)
+        SharedTopShelfStore.clear()
+        TVTopShelfContentProvider.topShelfContentDidChange()
+        #endif
+        var unavailableSavedItemCount = 0
+        if !newScopeKey.isEmpty {
+            syncFromICloud(store: iptvStore, credentials: credentials)
+            if let lookup {
+                let favRec = ProviderCatalogReconciler.reconcileFavourites(favourites, using: lookup)
+                if favRec.entries != favourites {
+                    favourites = favRec.entries
+                    saveFavourites(syncCloud: false)
+                }
+                let histRec = ProviderCatalogReconciler.reconcileWatchHistory(watchHistory, using: lookup, deletedIDs: deletedHistoryIDs)
+                if histRec.entries != watchHistory {
+                    watchHistory = histRec.entries
+                    saveHistory(syncCloud: false)
+                }
+                unavailableSavedItemCount = favRec.unavailableCount + histRec.unavailableCount
+            }
+            let effectiveSettings = effectiveSettingsForProfile(settings)
+            refreshRecommendations(store: iptvStore, settings: effectiveSettings)
+            syncTopShelf(
+                store: iptvStore,
+                credentials: credentials,
+                settings: effectiveSettings,
+                playbackURLProvider: playbackURLProvider
+            )
+        }
+        #if os(iOS)
+        indexSpotlightItems(downloads: downloadManager.downloads)
+        #endif
+
+        let summary = ProviderSwitchSummary(
+            targetProviderName: providerName,
+            targetScopeKey: newScopeKey,
+            profileID: activeProfile.id,
+            restoredFavouritesCount: favourites.count,
+            restoredHistoryCount: watchHistory.count,
+            unavailableSavedItemCount: unavailableSavedItemCount,
+            clearedCustomListChannelsCount: clearedCustomListChannels,
+            clearedHiddenCategoriesCount: clearedHiddenCategories,
+            clearedPinnedCategoriesCount: clearedPinnedCategories,
+            clearedRecentLiveCount: clearedRecentLive,
+            clearedNewEpisodeAlertsCount: clearedNewEpisodeAlerts,
+            cancelledRemindersCount: cancelledReminders,
+            cancelledActiveDownloadsCount: cancelledDownloads,
+            keptLocalDownloadsCount: keptDownloads,
+            clearedDirectEPGOverridesCount: strippedDirectEPGCount,
+            clearedTasteSignalsCount: clearedTasteSignals,
+            previousFavouritesParkedCount: activeParkedFavs,
+            previousHistoryParkedCount: activeParkedHistory
+        )
+        #if os(tvOS)
+        if oldScopeKey != newScopeKey {
+            pendingProviderSwitchSummary = nil
+        }
+        #endif
+        if showNotice && !newScopeKey.isEmpty && oldScopeKey != newScopeKey {
+            pendingProviderSwitchSummary = summary
+        }
+        providerSwitchError = nil
+        return summary
+    }
+
+    /// Permanently deletes all attached watch history & favourites for a deleted saved provider across every profile.
+    func purgeDeletedProvider(
+        credentials: ProviderCredentials,
+        clearCachedLibrary: Bool,
+        downloadManager: DownloadManager? = nil,
+        playbackURLProvider: ((StreamItem, LibrarySection) -> URL?)? = nil
+    ) {
+        let scopeKey = ProviderScopeKey.make(from: credentials)
+        guard !scopeKey.isEmpty else { return }
+        let cacheKey = clearCachedLibrary ? ProviderScopeKey.cacheAccountKey(from: credentials) : nil
+        ProviderScopeStorage.purgeProviderData(
+            scopeKey: scopeKey,
+            profilePrefixes: profiles.map(\.storagePrefix),
+            cacheAccountKey: cacheKey,
+            defaults: .standard,
+            cloud: ProviderCredentialsStore.isICloudSyncEnabled() ? .default : nil
+        )
+        if let alias = ProviderScopeKey.defaultPortAlias(from: credentials) {
+            ProviderScopeStorage.purgeProviderData(
+                scopeKey: alias.scopeKey,
+                profilePrefixes: profiles.map(\.storagePrefix),
+                cacheAccountKey: clearCachedLibrary ? alias.cacheKey : nil,
+                defaults: .standard,
+                cloud: ProviderCredentialsStore.isICloudSyncEnabled() ? .default : nil
+            )
+        }
+        if scopeKey == activeProviderScopeKey {
+            watchHistory = []
+            historyClearedAt = nil
+            deletedHistoryIDs = [:]
+            favourites = []
+            favouritesUpdatedAt = .distantPast
+            lastPlayed = nil
+            UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
+            #if os(tvOS)
+            SharedTopShelfStore.clear()
+            TVTopShelfContentProvider.topShelfContentDidChange()
+            #endif
+            #if os(iOS)
+            indexSpotlightItems(downloads: downloadManager?.downloads ?? [])
+            #endif
+            if let playbackURLProvider {
+                syncTopShelf(playbackURLProvider: playbackURLProvider)
+            }
+        }
     }
 
     @discardableResult
@@ -2511,39 +3648,51 @@ final class UserLibraryStore {
 
     #if os(iOS)
     private func scheduleNotification(for reminder: ProgramReminder) {
+        let expectedScope = activeProviderScopeKey
         let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
             guard granted else { return }
-            let fireDate = max(reminder.startDate.addingTimeInterval(-300), Date().addingTimeInterval(5))
-            let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fireDate)
-            let content = UNMutableNotificationContent()
-            content.title = reminder.channelName
-            content.body = "\(reminder.programTitle) starts soon — tap to watch in OzOTV."
-            content.sound = .default
-            content.userInfo = [
-                "channelID": reminder.channelID,
-                "channelName": reminder.channelName,
-                "streamURL": reminder.streamURLString ?? ""
-            ]
-            let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
-            let request = UNNotificationRequest(identifier: "ozotv-reminder-\(reminder.id)", content: content, trigger: trigger)
-            center.add(request)
+            Task { @MainActor [weak self] in
+                guard let self, self.activeProviderScopeKey == expectedScope,
+                      self.programReminders.contains(where: { $0.id == reminder.id }) else { return }
+                let fireDate = max(reminder.startDate.addingTimeInterval(-300), Date().addingTimeInterval(5))
+                let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fireDate)
+                let content = UNMutableNotificationContent()
+                content.title = reminder.channelName
+                content.body = "\(reminder.programTitle) starts soon — tap to watch in OzOTV."
+                content.sound = .default
+                content.userInfo = [
+                    "channelID": reminder.channelID,
+                    "channelName": reminder.channelName,
+                    "streamURL": reminder.streamURLString ?? "",
+                    "providerScopeKey": expectedScope
+                ]
+                let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+                let request = UNNotificationRequest(identifier: "ozotv-reminder-\(reminder.id)", content: content, trigger: trigger)
+                try? await center.add(request)
+            }
         }
     }
 
     func indexSpotlightItems(downloads: [DownloadedMediaItem] = []) {
+        spotlightGeneration &+= 1
+        let expectedGen = spotlightGeneration
+        let scope = activeProviderScopeKey
+        let profileID = activeProfile.id
         var searchable: [CSSearchableItem] = []
-        for fav in favourites.prefix(40) {
-            let attrs = CSSearchableItemAttributeSet(contentType: .movie)
-            attrs.title = fav.item.name
-            attrs.contentDescription = "OzOTV \(fav.section.rawValue) Favourite"
-            attrs.keywords = ["OzOTV", "IPTV", fav.section.rawValue, fav.item.name]
-            let item = CSSearchableItem(
-                uniqueIdentifier: "ozotv-fav::\(fav.section.id)::\(fav.item.id)",
-                domainIdentifier: "com.sakromera.ozotv.favourites",
-                attributeSet: attrs
-            )
-            searchable.append(item)
+        if !scope.isEmpty {
+            for fav in favourites.prefix(40) {
+                let attrs = CSSearchableItemAttributeSet(contentType: .movie)
+                attrs.title = fav.item.name
+                attrs.contentDescription = "OzOTV \(fav.section.rawValue) Favourite"
+                attrs.keywords = ["OzOTV", "IPTV", fav.section.rawValue, fav.item.name]
+                let item = CSSearchableItem(
+                    uniqueIdentifier: "ozotv-fav::\(scope)::\(profileID)::\(fav.section.id)::\(fav.item.id)",
+                    domainIdentifier: "com.sakromera.ozotv.favourites",
+                    attributeSet: attrs
+                )
+                searchable.append(item)
+            }
         }
         for dl in downloads.prefix(40) {
             let attrs = CSSearchableItemAttributeSet(contentType: .movie)
@@ -2559,9 +3708,11 @@ final class UserLibraryStore {
         }
         CSSearchableIndex.default().deleteSearchableItems(
             withDomainIdentifiers: ["com.sakromera.ozotv.favourites", "com.sakromera.ozotv.downloads"]
-        ) { _ in
-            guard !searchable.isEmpty else { return }
-            CSSearchableIndex.default().indexSearchableItems(searchable)
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.spotlightGeneration == expectedGen, !searchable.isEmpty else { return }
+                try? await CSSearchableIndex.default().indexSearchableItems(searchable)
+            }
         }
     }
     #endif
@@ -2756,8 +3907,8 @@ final class UserLibraryStore {
         updateTasteProfile(updated)
         pruneRecommendationsImmediately(for: item, in: section)
         (store ?? cachedStore)?.pruneHiddenItem(item, in: section)
-        if watchHistory.contains(where: { $0.id == entryID && !$0.hiddenFromContinueWatching }) {
-            watchHistory = WatchHistory.hidingFromContinueWatching(in: watchHistory, id: entryID)
+        if (pendingCheckpointHistory ?? watchHistory).contains(where: { $0.id == entryID && !$0.hiddenFromContinueWatching }) {
+            watchHistory = WatchHistory.hidingFromContinueWatching(in: takeHistoryForUpdate(), id: entryID)
             saveHistory(syncCloud: true)
         }
         if lastPlayed?.id == entryID {
@@ -2798,7 +3949,7 @@ final class UserLibraryStore {
         // without polluting the top of real watch history.
         if section == .movies || section == .series {
             watchHistory = WatchHistory.appendingAlreadyWatched(
-                in: watchHistory,
+                in: takeHistoryForUpdate(),
                 section: section,
                 item: item,
                 clearedAt: historyClearedAt
@@ -2951,9 +4102,7 @@ final class UserLibraryStore {
         if section == .movies || section == .series {
             RecommendationFatigueStore.clear(entryID: entryID, profilePrefix: activeProfile.storagePrefix)
             // If user intentionally watches or rewatches a previously watched/dismissed/removed title, restore it to active Up Next tracking
-            if deletedHistoryIDs.removeValue(forKey: entryID) != nil {
-                Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
-            }
+            deletedHistoryIDs.removeValue(forKey: entryID)
             if tasteProfile.watchedItemIDs.contains(entryID) || tasteProfile.dismissedItemIDs.contains(entryID) {
                 var updatedTaste = tasteProfile
                 updatedTaste.watchedItemIDs.removeAll { $0 == entryID }
@@ -2961,7 +4110,7 @@ final class UserLibraryStore {
                 updateTasteProfile(updatedTaste)
             }
             watchHistory = WatchHistory.recordingStart(
-                in: watchHistory,
+                in: takeHistoryForUpdate(),
                 section: section,
                 item: item,
                 episode: episode,
@@ -2978,14 +4127,15 @@ final class UserLibraryStore {
             item: item,
             episode: section == .series ? episode : nil,
             seasonNumber: seasonNumber,
-            resumeSeconds: savedEntry?.resumeSeconds ?? 0
+            resumeSeconds: savedEntry?.resumeSeconds ?? 0,
+            providerScopeKey: activeProviderScopeKey
         )
         if let playURL = playPayload.makeURL() {
             let displayURL: URL? = switch section {
             case .series:
-                TopShelfPlayPayload(action: .openSeries, section: .series, item: item).makeURL()
+                TopShelfPlayPayload(action: .openSeries, section: .series, item: item, providerScopeKey: activeProviderScopeKey).makeURL()
             case .movies:
-                TopShelfPlayPayload(action: .openMovie, section: .movies, item: item).makeURL()
+                TopShelfPlayPayload(action: .openMovie, section: .movies, item: item, providerScopeKey: activeProviderScopeKey).makeURL()
             case .live:
                 nil
             }
@@ -3023,7 +4173,7 @@ final class UserLibraryStore {
                 durationSeconds: (savedEntry?.durationSeconds ?? 0) > 60 ? savedEntry?.durationSeconds : nil,
                 releaseYear: TopShelfEntry.inferReleaseYear(from: item.name),
                 ratingText: TopShelfEntry.formatRating(item.rating),
-                statusText: section == .live ? "Live Now" : savedEntry?.subtitle,
+                statusText: section == .live ? "Live TV" : savedEntry?.subtitle,
                 qualityTags: tags.isEmpty ? nil : tags,
                 isLive: section == .live
             )
@@ -3043,11 +4193,17 @@ final class UserLibraryStore {
         nextSeasonNumber: String?,
         playbackURL: URL?,
         shouldSyncTopShelf: Bool = false,
+        expectedProviderScopeKey: String? = nil,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
         guard section == .movies || section == .series else { return }
+        guard !activeProviderScopeKey.isEmpty else { return }
+        if let expected = expectedProviderScopeKey, expected != activeProviderScopeKey {
+            return
+        }
+        let baseHistory = pendingCheckpointHistory ?? watchHistory
         let nextHistory = WatchHistory.updatingProgress(
-            in: watchHistory,
+            in: baseHistory,
             section: section,
             itemID: item.id,
             episodeID: (episode ?? item).id,
@@ -3063,10 +4219,18 @@ final class UserLibraryStore {
         // During active playback, write periodic checkpoints to UserDefaults quietly without mutating `@Observable watchHistory`
         // so `ContentView.currentPage` doesn't re-diff `PlayerView` every 10s. Commit to `@Observable` on pause/exit/completion.
         if shouldSyncTopShelf || didComplete || !watchHistory.contains(where: { $0.id == entryID }) {
+            pendingCheckpointHistory = nil
             watchHistory = nextHistory
             saveHistory(syncCloud: shouldSyncTopShelf || didComplete)
         } else {
-            Self.encode(nextHistory, forKey: scopedKey(Self.historyKey), into: UserDefaults.standard)
+            pendingCheckpointHistory = nextHistory
+            ProviderScopeStorage.saveHistory(
+                nextHistory,
+                clearedAt: historyClearedAt,
+                deletedIDs: deletedHistoryIDs,
+                profilePrefix: activeProfile.storagePrefix,
+                scopeKey: activeProviderScopeKey
+            )
             return
         }
 
@@ -3106,7 +4270,8 @@ final class UserLibraryStore {
                     item: updatedEntry.item,
                     episode: updatedEntry.episode,
                     seasonNumber: updatedEntry.seasonNumber,
-                    resumeSeconds: updatedEntry.resumeSeconds
+                    resumeSeconds: updatedEntry.resumeSeconds,
+                    providerScopeKey: activeProviderScopeKey
                 )
                 if let playURL = playPayload.makeURL() {
                     currentLastPlayed.playURL = playURL
@@ -3135,7 +4300,7 @@ final class UserLibraryStore {
         _ entry: WatchHistoryEntry,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
-        watchHistory = WatchHistory.hidingFromContinueWatching(in: watchHistory, id: entry.id)
+        watchHistory = WatchHistory.hidingFromContinueWatching(in: takeHistoryForUpdate(), id: entry.id)
         saveHistory()
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
@@ -3144,13 +4309,12 @@ final class UserLibraryStore {
         _ entry: WatchHistoryEntry,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
-        watchHistory = WatchHistory.removing(in: watchHistory, id: entry.id)
+        watchHistory = WatchHistory.removing(in: takeHistoryForUpdate(), id: entry.id)
         deletedHistoryIDs[entry.id] = .now
         if deletedHistoryIDs.count > 200 {
             let trimmed = deletedHistoryIDs.sorted { $0.value > $1.value }.prefix(200)
             deletedHistoryIDs = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
         }
-        Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
         if tasteProfile.watchedItemIDs.contains(entry.id) {
             var updatedTaste = tasteProfile
             updatedTaste.watchedItemIDs.removeAll { $0 == entry.id }
@@ -3171,9 +4335,9 @@ final class UserLibraryStore {
 
     func clearHistory(playbackURLProvider: (StreamItem, LibrarySection) -> URL?) {
         let now = Date.now
+        pendingCheckpointHistory = nil
         watchHistory = []
         deletedHistoryIDs = [:]
-        Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
         lastPlayed = nil
         UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
         if !newEpisodeAlerts.isEmpty {
@@ -3185,40 +4349,50 @@ final class UserLibraryStore {
         lastChannelRecallUpdatedAt = now
         saveLastChannelRecall(syncCloud: true)
         historyClearedAt = now
-        UserDefaults.standard.set(historyClearedAt, forKey: scopedKey(Self.historyClearedAtKey))
         saveHistory(syncCloud: true)
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
 
     @discardableResult
-    func syncFromICloud() -> Bool {
+    func syncFromICloud(store: IPTVStore? = nil, credentials: ProviderCredentials? = nil) -> Bool {
         guard ProviderCredentialsStore.isICloudSyncEnabled() else { return false }
+        guard !activeProviderScopeKey.isEmpty else { return false }
         let cloud = NSUbiquitousKeyValueStore.default
         cloud.synchronize()
         var didChange = false
 
-        if let data = cloud.data(forKey: scopedKey(Self.cloudHistoryKey)),
+        if let data = cloud.data(forKey: providerCloudKey("icloud.watchHistory.v1")),
            let remote = try? JSONDecoder().decode(SyncedHistoryPayload.self, from: data) {
+            let lookup: ProviderCatalogReconciler.CatalogLookup? = if
+                let store, let credentials, store.hasCatalog(for: credentials),
+                ProviderScopeKey.make(from: credentials, isDemoMode: store.isDemoMode) == activeProviderScopeKey {
+                store.catalogLookupForSavedItems()
+            } else {
+                nil
+            }
+            let local = takeHistoryForUpdate()
             let merged = UserLibrarySyncMerger.mergeHistory(
-                local: watchHistory,
+                local: local,
                 localClearedAt: historyClearedAt,
                 localDeletedAt: deletedHistoryIDs,
-                remote: remote
+                remote: remote,
+                limit: lookup == nil ? 50 : local.count + remote.entries.count
             )
-            if merged.entries != watchHistory || merged.clearedAt != historyClearedAt || merged.deletedEntryDates != deletedHistoryIDs {
-                watchHistory = merged.entries
+            let entries = if let lookup {
+                Array(ProviderCatalogReconciler.reconcileWatchHistory(merged.entries, using: lookup, deletedIDs: merged.deletedEntryDates).entries.prefix(50))
+            } else {
+                merged.entries
+            }
+            if entries != watchHistory || merged.clearedAt != historyClearedAt || merged.deletedEntryDates != deletedHistoryIDs {
+                watchHistory = entries
                 historyClearedAt = merged.clearedAt
                 deletedHistoryIDs = merged.deletedEntryDates
-                if let clearDate = merged.clearedAt {
-                    UserDefaults.standard.set(clearDate, forKey: scopedKey(Self.historyClearedAtKey))
-                }
-                Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
                 saveHistory(syncCloud: false)
                 didChange = true
             }
         }
 
-        if let data = cloud.data(forKey: scopedKey(Self.cloudFavouritesKey)),
+        if let data = cloud.data(forKey: providerCloudKey("icloud.favourites.v1")),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[FavouriteEntry]>.self, from: data) {
             let resolved = UserLibrarySyncMerger.resolveLatest(
                 local: favourites,
@@ -3233,7 +4407,7 @@ final class UserLibraryStore {
             }
         }
 
-        if let data = cloud.data(forKey: scopedKey(Self.cloudWatchLaterKey)),
+        if let data = cloud.data(forKey: providerCloudKey("icloud.watchLater.v1")),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[WatchLaterEntry]>.self, from: data) {
             let resolved = UserLibrarySyncMerger.resolveLatest(
                 local: watchLater,
@@ -3248,7 +4422,7 @@ final class UserLibraryStore {
             }
         }
 
-        if let data = cloud.data(forKey: scopedKey(Self.cloudHiddenCategoriesKey)),
+        if let data = cloud.data(forKey: providerCloudKey("icloud.hiddenCategories.v1")),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[String]>.self, from: data) {
             let resolved = UserLibrarySyncMerger.resolveLatest(
                 local: Array(hiddenCategoryKeys).sorted(),
@@ -3265,7 +4439,9 @@ final class UserLibraryStore {
 
         if let data = cloud.data(forKey: scopedKey(Self.cloudTasteProfileKey)),
            let remote = try? JSONDecoder().decode(TasteProfile.self, from: data) {
-            let mergedTaste = OzSyncMerger.mergeTasteProfile(local: tasteProfile, remote: remote)
+            // Merge only provider-independent taste preferences from unscoped cloud key so old provider IDs never bleed back
+            let sanitizedRemote = remote.clearingProviderScopedSignals(at: remote.updatedAt)
+            let mergedTaste = OzSyncMerger.mergeTasteProfile(local: tasteProfile, remote: sanitizedRemote)
             if mergedTaste != tasteProfile {
                 tasteProfile = mergedTaste
                 saveTasteProfile(syncCloud: false)
@@ -3273,7 +4449,7 @@ final class UserLibraryStore {
             }
         }
 
-        if let data = cloud.data(forKey: scopedKey(Self.cloudCustomListsKey)),
+        if let data = cloud.data(forKey: providerCloudKey("icloud.customChannelLists.v1")),
            let remote = try? JSONDecoder().decode([CustomChannelList].self, from: data),
            !remote.isEmpty, customChannelLists.isEmpty {
             customChannelLists = remote
@@ -3282,7 +4458,7 @@ final class UserLibraryStore {
             didChange = true
         }
 
-        if let data = cloud.data(forKey: scopedKey(Self.cloudPinnedCategoriesKey)),
+        if let data = cloud.data(forKey: providerCloudKey("icloud.pinnedCategories.v1")),
            let remote = try? JSONDecoder().decode([String].self, from: data),
            !remote.isEmpty, pinnedCategoryKeys.isEmpty {
             pinnedCategoryKeys = Set(remote)
@@ -3291,7 +4467,7 @@ final class UserLibraryStore {
             didChange = true
         }
 
-        if let data = cloud.data(forKey: scopedKey(Self.cloudRecentLiveKey)),
+        if let data = cloud.data(forKey: providerCloudKey("icloud.recentLive.v1")),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<LastChannelRecall>.self, from: data) {
             let mergedRecall = LastChannelRecall.merge(
                 local: lastChannelRecall,
@@ -3308,7 +4484,7 @@ final class UserLibraryStore {
             }
         }
 
-        if let data = cloud.data(forKey: scopedKey(Self.cloudNewEpisodeAlertsKey)),
+        if let data = cloud.data(forKey: providerCloudKey("icloud.newEpisodeAlerts.v1")),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[NewEpisodeAlert]>.self, from: data) {
             let resolved = UserLibrarySyncMerger.resolveLatest(
                 local: newEpisodeAlerts,
@@ -3341,7 +4517,7 @@ final class UserLibraryStore {
             if profile.id == activeProfile.id {
                 snapshots[profile.id] = ProfileSyncSnapshot(
                     taste: tasteProfile,
-                    watchHistory: Array(watchHistory.prefix(50)),
+                    watchHistory: Array((pendingCheckpointHistory ?? watchHistory).prefix(50)),
                     historyClearedAt: historyClearedAt,
                     deletedHistoryIDs: deletedHistoryIDs,
                     favourites: SyncedCollectionEnvelope(updatedAt: favouritesUpdatedAt, value: favourites),
@@ -3354,11 +4530,13 @@ final class UserLibraryStore {
                 )
             } else {
                 let p = profile.storagePrefix
-                let hist = Self.decode([WatchHistoryEntry].self, forKey: p + Self.historyKey, from: defaults) ?? []
-                let histCleared = defaults.object(forKey: p + Self.historyClearedAtKey) as? Date
-                let histDeleted = Self.decode([String: Date].self, forKey: p + Self.deletedHistoryIDsKey, from: defaults) ?? [:]
-                let favs = Self.decode([FavouriteEntry].self, forKey: p + Self.favouritesKey, from: defaults) ?? []
-                let favsAt = (defaults.object(forKey: p + Self.favouritesUpdatedAtKey) as? Date) ?? .distantPast
+                let attachedHist = ProviderScopeStorage.loadHistory(profilePrefix: p, scopeKey: activeProviderScopeKey, defaults: defaults)
+                let attachedFavs = ProviderScopeStorage.loadFavourites(profilePrefix: p, scopeKey: activeProviderScopeKey, defaults: defaults)
+                let hist = attachedHist.entries
+                let histCleared = attachedHist.clearedAt
+                let histDeleted = attachedHist.deletedIDs
+                let favs = attachedFavs.entries
+                let favsAt = attachedFavs.updatedAt
                 let wl = Self.decode([WatchLaterEntry].self, forKey: p + Self.watchLaterKey, from: defaults) ?? []
                 let wlAt = (defaults.object(forKey: p + Self.watchLaterUpdatedAtKey) as? Date) ?? .distantPast
                 let hidden = defaults.stringArray(forKey: p + Self.hiddenCategoriesKey) ?? []
@@ -3420,8 +4598,18 @@ final class UserLibraryStore {
     func applyMergedSyncBundle(
         _ merged: OzSyncBundle,
         currentSettings: inout AppSettings,
-        iptvStore: IPTVStore? = nil
+        iptvStore: IPTVStore? = nil,
+        allowCrossAccount: Bool = false
     ) -> Bool {
+        // Never allow an in-flight sync from a previous provider to overwrite the newly active provider's library
+        if !allowCrossAccount, !merged.accountKey.isEmpty, !activeProviderScopeKey.isEmpty {
+            let expectedWireKey = OzSyncAccountKey.make(from: cachedCredentials)
+            let matchesCanonical = (merged.accountKey == activeProviderScopeKey)
+            let matchesWire = (!expectedWireKey.isEmpty && merged.accountKey == expectedWireKey)
+            if !matchesCanonical && !matchesWire {
+                return false
+            }
+        }
         let defaults = UserDefaults.standard
 
         // 1. Profiles & tombstones
@@ -3436,16 +4624,26 @@ final class UserLibraryStore {
         }
 
         // 2. Write every profile's merged snapshot to UserDefaults (and hydrate activeProfile in memory)
+        // Always persist into the canonical activeProviderScopeKey rather than raw wire accountKey
+        let targetScopeKey = activeProviderScopeKey
         for profile in profiles {
             guard let snap = merged.profileData[profile.id] else { continue }
             let p = profile.storagePrefix
-            Self.encode(Array(snap.watchHistory.prefix(50)), forKey: p + Self.historyKey, into: defaults)
-            if let cleared = snap.historyClearedAt {
-                defaults.set(cleared, forKey: p + Self.historyClearedAtKey)
-            }
-            Self.encode(snap.deletedHistoryIDs, forKey: p + Self.deletedHistoryIDsKey, into: defaults)
-            Self.encode(snap.favourites.value, forKey: p + Self.favouritesKey, into: defaults)
-            defaults.set(snap.favourites.updatedAt, forKey: p + Self.favouritesUpdatedAtKey)
+            ProviderScopeStorage.saveHistory(
+                Array(snap.watchHistory.prefix(50)),
+                clearedAt: snap.historyClearedAt,
+                deletedIDs: snap.deletedHistoryIDs,
+                profilePrefix: p,
+                scopeKey: targetScopeKey,
+                defaults: defaults
+            )
+            ProviderScopeStorage.saveFavourites(
+                snap.favourites.value,
+                updatedAt: snap.favourites.updatedAt,
+                profilePrefix: p,
+                scopeKey: targetScopeKey,
+                defaults: defaults
+            )
             Self.encode(snap.watchLater.value, forKey: p + Self.watchLaterKey, into: defaults)
             defaults.set(snap.watchLater.updatedAt, forKey: p + Self.watchLaterUpdatedAtKey)
             defaults.set(snap.hiddenCategoryKeys.value.sorted(), forKey: p + Self.hiddenCategoriesKey)
@@ -3461,6 +4659,7 @@ final class UserLibraryStore {
             defaults.set(snap.newEpisodeAlerts.updatedAt, forKey: p + Self.newEpisodeAlertsUpdatedAtKey)
 
             if profile.id == activeProfile.id {
+                pendingCheckpointHistory = nil
                 watchHistory = Array(snap.watchHistory.prefix(50))
                 historyClearedAt = snap.historyClearedAt
                 deletedHistoryIDs = snap.deletedHistoryIDs
@@ -3544,14 +4743,22 @@ final class UserLibraryStore {
         let resolvedLang = (AppLanguage(rawValue: activeSettings.appLanguage) ?? .system).resolved()
         let restrictToFamilySafe = activeSettings.hasParentalPIN && activeSettings.maxMovieRating != "all"
 
-        let snapshotLastPlayed = lastPlayed
-        let snapshotContinueWatching = activeSettings.showContinueWatchingOnHome ? continueWatching : []
-        let snapshotFavourites = favourites
+        let snapshotLastPlayed = lastPlayed.flatMap { entry -> TopShelfEntry? in
+            guard let resolvedStore, resolvedStore.lastLibrarySyncDate != nil,
+                  entry.id.hasPrefix("\(LibrarySection.live.id)-") else { return entry }
+            let id = String(entry.id.dropFirst("\(LibrarySection.live.id)-".count))
+            return resolvedStore.item(withID: id, in: .live) == nil ? nil : entry
+        }
+        let snapshotContinueWatching = activeSettings.showContinueWatchingOnHome
+            ? continueWatching.filter { resolvedStore?.containsCatalogItem($0.item, in: $0.section) == true }
+            : []
+        let snapshotFavourites = favourites.filter { resolvedStore?.containsCatalogItem($0.item, in: $0.section) == true }
         let snapshotWatchLater = watchLater
         let snapshotHidden = hiddenCategoryKeys
         let snapshotTaste = tasteProfile
         let snapshotIsKids = activeProfile.isKids
         let snapshotShowSmartRecs = activeSettings.showSmartRecommendations
+        let snapshotShowTVGuide = resolvedStore?.isTVGuideEnabled(for: activeCredentials) == true
         let effectiveTopShelfContent = snapshotShowSmartRecs ? activeSettings.topShelfContent : "personal"
         let snapshotNewEpHints = activeNewEpisodeAlerts.map {
             TopShelfNewEpisodeHint(seriesID: $0.seriesID, seriesName: $0.seriesName, newCount: $0.newCount)
@@ -3596,6 +4803,9 @@ final class UserLibraryStore {
         let snapshotCategories = cachedCategories
         let snapshotMediaInfo = resolvedStore?.mediaInfoCache ?? [:]
         let style = activeSettings.topShelfStyle
+        let snapshotScopeKey = activeProviderScopeKey
+        topShelfGeneration &+= 1
+        let expectedTopShelfGen = topShelfGeneration
 
         topShelfEnrichmentTask?.cancel()
         topShelfEnrichmentTask = Task { [weak self] in
@@ -3624,34 +4834,41 @@ final class UserLibraryStore {
                     topShelfContent: effectiveTopShelfContent,
                     restrictToFamilySafe: restrictToFamilySafe || snapshotIsKids,
                     tasteProfile: snapshotTaste,
-                    newEpisodeHints: snapshotNewEpHints
+                    newEpisodeHints: snapshotNewEpHints,
+                    providerScopeKey: snapshotScopeKey
                 )
                 var entries = SharedTopShelfStore.carryForwardVerifiedArtwork(
                     into: result.entries,
-                    from: SharedTopShelfStore.load()
+                    from: SharedTopShelfStore.load(),
+                    expectedProviderScopeKey: snapshotScopeKey
                 )
                 for index in entries.indices {
                     if let info = snapshotMediaInfo[entries[index].id] {
                         entries[index].applyMediaInfo(info)
                     }
                 }
-                // Parallel multi-source HTTPS poster verification & rescue BEFORE saving to Keychain so HeadBoard never sees raw http:// or dead 404 URLs
+                // Parallel multi-source HTTPS poster verification & rescue BEFORE publishing to Keychain
                 let fastRescued = await TopShelfArtworkResolver.shared.enrichEntries(entries)
                 entries = fastRescued.entries
-                SharedTopShelfStore.save(
-                    TopShelfSnapshot(
-                        items: entries,
-                        updatedAt: Date(),
-                        style: style,
-                        languageCode: resolvedLang.rawValue,
-                        isKidsProfile: snapshotIsKids,
-                        showSmartRecommendations: snapshotShowSmartRecs
-                    )
-                )
                 return (entries: entries, targets: result.targets, backupMovies: result.backupMovies)
             }.value
 
-            guard !Task.isCancelled, let self else { return }
+            // Gate Keychain publication on @MainActor generation + scope so an old provider task can never resurrect stale Top Shelf items
+            guard !Task.isCancelled, let self,
+                  self.topShelfGeneration == expectedTopShelfGen,
+                  self.activeProviderScopeKey == snapshotScopeKey else { return }
+            SharedTopShelfStore.save(
+                TopShelfSnapshot(
+                    items: curated.entries,
+                    updatedAt: Date(),
+                    style: style,
+                    languageCode: resolvedLang.rawValue,
+                    isKidsProfile: snapshotIsKids,
+                    showSmartRecommendations: snapshotShowSmartRecs,
+                    showTVGuide: snapshotShowTVGuide,
+                    providerScopeKey: snapshotScopeKey
+                )
+            )
             // Persist rescued HTTPS artwork back onto lastPlayed so subsequent progress updates keep it immediately
             if var currentLast = self.lastPlayed,
                let enrichedLast = curated.entries.first(where: { $0.id == currentLast.id }) {
@@ -3701,31 +4918,6 @@ final class UserLibraryStore {
                     }
                 case .live:
                     let idx = matchingIndices[0]
-                    if let streamID = target.item.streamID {
-                        let programs = await resolvedStore.fetchShortEPG(
-                            streamID: streamID,
-                            server: activeCredentials.server,
-                            username: activeCredentials.username,
-                            password: activeCredentials.password
-                        )
-                        guard !Task.isCancelled else { return }
-                        let nowNext = EPGNowNext.resolve(from: programs)
-                        if let current = nowNext.current ?? nowNext.next {
-                            let prefix = nowNext.current != nil
-                                ? L10n.format("On Now: {1}", current.title, language: resolvedLang)
-                                : L10n.format("Up Next: {1}", current.title, language: resolvedLang)
-                            var liveSummary = prefix
-                            if let desc = MediaInfoParser.nonEmpty(current.description) {
-                                liveSummary += " — \(desc)"
-                            }
-                            if enriched[idx].summary != liveSummary || enriched[idx].statusText != current.title {
-                                enriched[idx].summary = liveSummary
-                                enriched[idx].statusText = current.title
-                                enriched[idx].contextTitle = "\(L10n.t("LIVE NOW", language: resolvedLang)) · \(current.title)"
-                                changed = true
-                            }
-                        }
-                    }
                     // Only backfill live artwork if Pass 1 couldn't resolve a verified brand icon (never clobber mzstatic.com icons with raw transparent PNGs)
                     if enriched[idx].artworkURL == nil,
                        let updatedLive = resolvedStore.item(withID: target.item.id, in: .live),
@@ -3775,33 +4967,41 @@ final class UserLibraryStore {
                 }
             }
 
-            guard !Task.isCancelled, changed else { return }
+            guard !Task.isCancelled, changed,
+                  self.topShelfGeneration == expectedTopShelfGen,
+                  self.activeProviderScopeKey == snapshotScopeKey else { return }
             // Run final reachability pass so any newly fetched MediaInfo URLs are guaranteed 200/206 HTTPS images
             let verifiedFinal = await TopShelfArtworkResolver.shared.enrichEntries(enriched).entries
-            guard !Task.isCancelled else { return }
-            await Task.detached(priority: .utility) {
-                SharedTopShelfStore.save(
-                    TopShelfSnapshot(
-                        items: verifiedFinal,
-                        updatedAt: Date(),
-                        style: style,
-                        languageCode: resolvedLang.rawValue,
-                        isKidsProfile: snapshotIsKids,
-                        showSmartRecommendations: snapshotShowSmartRecs
-                    )
+            guard !Task.isCancelled,
+                  self.topShelfGeneration == expectedTopShelfGen,
+                  self.activeProviderScopeKey == snapshotScopeKey else { return }
+            SharedTopShelfStore.save(
+                TopShelfSnapshot(
+                    items: verifiedFinal,
+                    updatedAt: Date(),
+                    style: style,
+                    languageCode: resolvedLang.rawValue,
+                    isKidsProfile: snapshotIsKids,
+                    showSmartRecommendations: snapshotShowSmartRecs,
+                    showTVGuide: snapshotShowTVGuide,
+                    providerScopeKey: snapshotScopeKey
                 )
-            }.value
-            guard !Task.isCancelled else { return }
+            )
             TVTopShelfContentProvider.topShelfContentDidChange()
         }
         #endif
     }
 
     private func saveHistory(syncCloud: Bool = true) {
-        Self.encode(watchHistory, forKey: scopedKey(Self.historyKey), into: UserDefaults.standard)
-        Self.encode(deletedHistoryIDs, forKey: scopedKey(Self.deletedHistoryIDsKey), into: UserDefaults.standard)
+        ProviderScopeStorage.saveHistory(
+            watchHistory,
+            clearedAt: historyClearedAt,
+            deletedIDs: deletedHistoryIDs,
+            profilePrefix: activeProfile.storagePrefix,
+            scopeKey: activeProviderScopeKey
+        )
         if syncCloud { syncMutationRevision &+= 1 }
-        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        guard syncCloud, !activeProviderScopeKey.isEmpty, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let payload = SyncedHistoryPayload(
             updatedAt: .now,
             clearedAt: historyClearedAt,
@@ -3810,7 +5010,7 @@ final class UserLibraryStore {
         )
         if let data = try? JSONEncoder().encode(payload) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: scopedKey(Self.cloudHistoryKey))
+            cloud.set(data, forKey: providerCloudKey("icloud.watchHistory.v1"))
             cloud.synchronize()
         }
     }
@@ -3819,11 +5019,11 @@ final class UserLibraryStore {
         Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
         UserDefaults.standard.set(lastChannelRecallUpdatedAt, forKey: scopedKey(Self.lastChannelRecallUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
-        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        guard syncCloud, !activeProviderScopeKey.isEmpty, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let envelope = SyncedCollectionEnvelope(updatedAt: lastChannelRecallUpdatedAt, value: lastChannelRecall)
         if let data = try? JSONEncoder().encode(envelope) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: scopedKey(Self.cloudRecentLiveKey))
+            cloud.set(data, forKey: providerCloudKey("icloud.recentLive.v1"))
             cloud.synchronize()
         }
     }
@@ -3832,27 +5032,31 @@ final class UserLibraryStore {
         NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
         UserDefaults.standard.set(newEpisodeAlertsUpdatedAt, forKey: scopedKey(Self.newEpisodeAlertsUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
-        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        guard syncCloud, !activeProviderScopeKey.isEmpty, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let envelope = SyncedCollectionEnvelope(updatedAt: newEpisodeAlertsUpdatedAt, value: newEpisodeAlerts)
         if let data = try? JSONEncoder().encode(envelope) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: scopedKey(Self.cloudNewEpisodeAlertsKey))
+            cloud.set(data, forKey: providerCloudKey("icloud.newEpisodeAlerts.v1"))
             cloud.synchronize()
         }
     }
 
     private func saveFavourites(syncCloud: Bool = true) {
-        Self.encode(favourites, forKey: scopedKey(Self.favouritesKey), into: UserDefaults.standard)
-        UserDefaults.standard.set(favouritesUpdatedAt, forKey: scopedKey(Self.favouritesUpdatedAtKey))
+        ProviderScopeStorage.saveFavourites(
+            favourites,
+            updatedAt: favouritesUpdatedAt,
+            profilePrefix: activeProfile.storagePrefix,
+            scopeKey: activeProviderScopeKey
+        )
         if syncCloud { syncMutationRevision &+= 1 }
         #if os(iOS)
         indexSpotlightItems()
         #endif
-        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        guard syncCloud, !activeProviderScopeKey.isEmpty, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let envelope = SyncedCollectionEnvelope(updatedAt: favouritesUpdatedAt, value: favourites)
         if let data = try? JSONEncoder().encode(envelope) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: scopedKey(Self.cloudFavouritesKey))
+            cloud.set(data, forKey: providerCloudKey("icloud.favourites.v1"))
             cloud.synchronize()
         }
     }
@@ -3861,11 +5065,11 @@ final class UserLibraryStore {
         Self.encode(watchLater, forKey: scopedKey(Self.watchLaterKey), into: UserDefaults.standard)
         UserDefaults.standard.set(watchLaterUpdatedAt, forKey: scopedKey(Self.watchLaterUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
-        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        guard syncCloud, !activeProviderScopeKey.isEmpty, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let envelope = SyncedCollectionEnvelope(updatedAt: watchLaterUpdatedAt, value: watchLater)
         if let data = try? JSONEncoder().encode(envelope) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: scopedKey(Self.cloudWatchLaterKey))
+            cloud.set(data, forKey: providerCloudKey("icloud.watchLater.v1"))
             cloud.synchronize()
         }
     }
@@ -3875,11 +5079,11 @@ final class UserLibraryStore {
         UserDefaults.standard.set(sorted, forKey: scopedKey(Self.hiddenCategoriesKey))
         UserDefaults.standard.set(hiddenCategoriesUpdatedAt, forKey: scopedKey(Self.hiddenCategoriesUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
-        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        guard syncCloud, !activeProviderScopeKey.isEmpty, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         let envelope = SyncedCollectionEnvelope(updatedAt: hiddenCategoriesUpdatedAt, value: sorted)
         if let data = try? JSONEncoder().encode(envelope) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: scopedKey(Self.cloudHiddenCategoriesKey))
+            cloud.set(data, forKey: providerCloudKey("icloud.hiddenCategories.v1"))
             cloud.synchronize()
         }
     }
@@ -3892,7 +5096,9 @@ final class UserLibraryStore {
         Self.encode(tasteProfile, forKey: scopedKey(Self.tasteProfileKey), into: UserDefaults.standard)
         if syncCloud { syncMutationRevision &+= 1 }
         guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
-        if let data = try? JSONEncoder().encode(tasteProfile) {
+        // Sync only provider-independent preferences to the shared cloud TasteProfile key
+        let portable = tasteProfile.clearingProviderScopedSignals(at: tasteProfile.updatedAt)
+        if let data = try? JSONEncoder().encode(portable) {
             let cloud = NSUbiquitousKeyValueStore.default
             cloud.set(data, forKey: scopedKey(Self.cloudTasteProfileKey))
             cloud.synchronize()
@@ -3904,10 +5110,10 @@ final class UserLibraryStore {
         Self.encode(customChannelLists, forKey: scopedKey(Self.customChannelListsKey), into: UserDefaults.standard)
         UserDefaults.standard.set(customListsUpdatedAt, forKey: scopedKey(Self.customChannelListsUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
-        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        guard syncCloud, !activeProviderScopeKey.isEmpty, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         if let data = try? JSONEncoder().encode(customChannelLists) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: scopedKey(Self.cloudCustomListsKey))
+            cloud.set(data, forKey: providerCloudKey("icloud.customChannelLists.v1"))
             cloud.synchronize()
         }
     }
@@ -3918,10 +5124,10 @@ final class UserLibraryStore {
         UserDefaults.standard.set(sorted, forKey: scopedKey(Self.pinnedCategoriesKey))
         UserDefaults.standard.set(pinnedCategoriesUpdatedAt, forKey: scopedKey(Self.pinnedCategoriesUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
-        guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
+        guard syncCloud, !activeProviderScopeKey.isEmpty, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
         if let data = try? JSONEncoder().encode(sorted) {
             let cloud = NSUbiquitousKeyValueStore.default
-            cloud.set(data, forKey: scopedKey(Self.cloudPinnedCategoriesKey))
+            cloud.set(data, forKey: providerCloudKey("icloud.pinnedCategories.v1"))
             cloud.synchronize()
         }
     }
@@ -3954,6 +5160,8 @@ final class NearbyProviderSync {
     @ObservationIgnored private var companionListener: NWListener?
     @ObservationIgnored private var browser: NWBrowser?
     @ObservationIgnored private var companionBrowser: NWBrowser?
+    @ObservationIgnored private var importConnection: NWConnection?
+    @ObservationIgnored private var importTimeout: Task<Void, Never>?
     var isSharing = false
     var isListeningForHandoff = false
     var isCompanionHostActive = false
@@ -4079,7 +5287,7 @@ final class NearbyProviderSync {
                             let replyStatus = CompanionNowPlayingState(
                                 deviceName: UIDevice.current.name,
                                 title: accepted ? "SETUP_OK" : "SETUP_REJECTED",
-                                subtitle: accepted ? "Configured" : "Invalid setup code",
+                                subtitle: accepted ? "Ready to review on Apple TV" : "Setup not accepted",
                                 section: .live,
                                 isPlaying: false,
                                 isMuted: false,
@@ -4302,8 +5510,10 @@ final class NearbyProviderSync {
         }
 
         // Layer 1: 2-way LAN Wi-Fi exchange with all discovered OzOTV peers matching this provider account
+        let expectedScopeKey = userStore.activeProviderScopeKey
         let peersSnapshot = companionTVPeers
         for peer in peersSnapshot {
+            guard userStore.activeProviderScopeKey == expectedScopeKey else { return }
             // Skip peers explicitly waiting for initial setup or bound to a different provider account
             if let status = remotePeerStatus[peer.name] {
                 if status.needsInitialSetup == true { continue }
@@ -4312,6 +5522,7 @@ final class NearbyProviderSync {
                 }
             }
             if let remoteMerged = await exchangeSyncBundle(workingBundle, with: peer) {
+                guard userStore.activeProviderScopeKey == expectedScopeKey else { return }
                 let outcome = OzSyncMerger.merge(local: workingBundle, remote: remoteMerged)
                 if outcome.didChangeLocal {
                     workingBundle = outcome.merged
@@ -4321,6 +5532,7 @@ final class NearbyProviderSync {
                 syncedPeers.append(peer.name)
             }
         }
+        guard userStore.activeProviderScopeKey == expectedScopeKey else { return }
 
         // Push final merged bundle back to iCloud if LAN peers brought newer changes
         if anyLocalChange && ProviderCredentialsStore.isICloudSyncEnabled() {
@@ -4526,9 +5738,9 @@ final class NearbyProviderSync {
                 }
             })
         }
-        listener.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            Task { @MainActor in
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            Task { @MainActor [weak self, weak listener] in
+                guard let self, let listener, self.listener === listener else { return }
                 switch state {
                 case .ready:
                     self.isSharing = true
@@ -4546,6 +5758,7 @@ final class NearbyProviderSync {
     }
 
     func stopSharing() {
+        if listener != nil || isSharing { statusMessage = nil }
         listener?.cancel()
         listener = nil
         isSharing = false
@@ -4652,42 +5865,55 @@ final class NearbyProviderSync {
     }
 
     func stopBrowsing() {
+        cancelCredentialImport()
         browser?.cancel()
         browser = nil
         discoveredPeers = []
     }
 
+    private func cancelCredentialImport() {
+        importTimeout?.cancel()
+        importTimeout = nil
+        let connection = importConnection
+        importConnection = nil
+        if connection != nil { statusMessage = nil }
+        connection?.cancel()
+    }
+
     func importCredentials(from peer: Peer, completion: @escaping @MainActor (ProviderCredentials?) -> Void) {
+        cancelCredentialImport()
         statusMessage = "Importing from \(peer.name)…"
         let connection = NWConnection(to: peer.endpoint, using: .tcp)
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        importConnection = connection
+        let finish: @MainActor (ProviderCredentials?, String) -> Void = { [weak self, weak connection] credentials, status in
+            guard let self, let connection, self.importConnection === connection else { return }
+            self.cancelCredentialImport()
+            self.statusMessage = status
+            completion(credentials)
+        }
+        importTimeout = Task {
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled else { return }
+            finish(nil, "No response from \(peer.name).")
+        }
+        connection.stateUpdateHandler = { [weak connection] state in
             switch state {
             case .ready:
-                connection.receiveMessage { [weak self] data, _, _, _ in
+                connection?.receiveMessage { data, _, _, _ in
                     let decoded: ProviderCredentials? = {
                         if let data, case let .credentials(creds) = NearbySyncEnvelope.decode(from: data) {
                             return creds.normalized
                         }
                         return nil
                     }()
-                    connection.cancel()
-                    guard let self else { return }
-                    Task { @MainActor in
-                        if let decoded, decoded.isComplete {
-                            self.statusMessage = "Imported from \(peer.name)."
-                            completion(decoded)
-                        } else {
-                            self.statusMessage = "Could not read credentials from \(peer.name)."
-                            completion(nil)
-                        }
+                    Task { @MainActor [decoded] in
+                        let valid = decoded.flatMap { $0.isComplete ? $0 : nil }
+                        finish(valid, valid == nil ? "Could not read credentials from \(peer.name)." : "Imported from \(peer.name).")
                     }
                 }
             case .failed:
-                connection.cancel()
                 Task { @MainActor in
-                    self.statusMessage = "Connection to \(peer.name) failed."
-                    completion(nil)
+                    finish(nil, "Connection to \(peer.name) failed.")
                 }
             default:
                 break
@@ -4881,6 +6107,7 @@ final class DownloadManager {
     var statusNotice: String?
     var lastCompletedTitle: String?
     var allowsCellularDownloads: Bool = false
+    var activeProviderScopeKey: String = ProviderScopeStorage.activeScopeKey()
 
     @ObservationIgnored private let storageDirectory: URL
     @ObservationIgnored private let manifestURL: URL
@@ -4971,16 +6198,28 @@ final class DownloadManager {
     }
 
     func downloadedItem(section: LibrarySection, itemID: String) -> DownloadedMediaItem? {
+        if itemID.hasPrefix("offline-") {
+            return downloads.first { $0.item.id == itemID }
+        }
         let id = DownloadedMediaItem.entryID(section: section, itemID: itemID)
-        return downloads.first { $0.id == id }
+        return downloads.first { entry in
+            guard entry.id == id, !entry.isDetachedOffline else { return false }
+            if let owner = entry.providerScopeKey, !owner.isEmpty, !activeProviderScopeKey.isEmpty {
+                return owner == activeProviderScopeKey
+            }
+            return true
+        }
     }
 
-    func localMediaURL(section: LibrarySection, itemID: String) -> URL? {
-        let id = DownloadedMediaItem.entryID(section: section, itemID: itemID)
-        guard let entry = downloads.first(where: { $0.id == id }) else { return nil }
+    func localMediaURL(for entry: DownloadedMediaItem) -> URL? {
         let fileURL = storageDirectory.appendingPathComponent(entry.fileName)
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
         return fileURL
+    }
+
+    func localMediaURL(section: LibrarySection, itemID: String) -> URL? {
+        guard let entry = downloadedItem(section: section, itemID: itemID) else { return nil }
+        return localMediaURL(for: entry)
     }
 
     func localArtworkURL(for entry: DownloadedMediaItem) -> URL? {
@@ -5019,7 +6258,11 @@ final class DownloadManager {
         }
 
         let ext = DownloadFilePolicy.preferredExtension(for: url, containerExtension: item.containerExtension)
-        let fileName = DownloadFilePolicy.safeFileName(entryID: id, extension: ext)
+        let baseFileName = DownloadFilePolicy.safeFileName(entryID: id, extension: ext)
+        // Avoid colliding with a detached offline file from a previous provider that shared the same numeric item ID
+        let fileName: String = downloads.contains(where: { $0.fileName == baseFileName })
+            ? DownloadFilePolicy.safeFileName(entryID: "\(id)-\(UUID().uuidString.prefix(8))", extension: ext)
+            : baseFileName
         let job = ActiveDownload(
             id: id,
             section: section,
@@ -5043,6 +6286,47 @@ final class DownloadManager {
         }
         activeJobs.removeAll { $0.id == id }
         startNextIfIdle()
+    }
+
+    /// Cancels all queued, active, paused, or failed download jobs holding old provider URLs.
+    @discardableResult
+    func cancelAllActiveJobs() -> Int {
+        let count = activeJobs.count
+        runningTask?.cancel()
+        runningTask = nil
+        runningJobID = nil
+        activeJobs.removeAll()
+        return count
+    }
+
+    /// Keeps completed local offline files intact while stripping old provider URLs, panel IDs, and remote artwork links.
+    /// Guarantees every detached entry has a unique `"offline-..."` ID so it can never collide with a new provider's download.
+    @discardableResult
+    func stripProviderLinksFromCompletedDownloads() -> Int {
+        guard !downloads.isEmpty else { return 0 }
+        var seenIDs: Set<String> = []
+        downloads = downloads.map { entry in
+            var stripped = entry.strippingProviderLinks()
+            if !seenIDs.insert(stripped.id).inserted {
+                let uniqueID = "\(stripped.id)-\(UUID().uuidString.prefix(8))"
+                stripped.id = uniqueID
+                stripped.item = StreamItem(
+                    id: uniqueID,
+                    name: stripped.item.name,
+                    containerExtension: stripped.item.containerExtension,
+                    episodeNumber: stripped.item.episodeNumber,
+                    rating: stripped.item.rating,
+                    addedTimestamp: stripped.item.addedTimestamp,
+                    releaseYear: stripped.item.releaseYear,
+                    genreText: stripped.item.genreText,
+                    country: stripped.item.country
+                )
+                seenIDs.insert(uniqueID)
+            }
+            return stripped
+        }
+        saveManifest()
+        return downloads.count
     }
 
     func pauseDownload(id: String) {
@@ -5107,6 +6391,18 @@ final class DownloadManager {
         }
         downloads.removeAll()
         saveManifest()
+    }
+
+    func adoptProviderScope(for credentials: ProviderCredentials) {
+        let scope = ProviderScopeKey.make(from: credentials)
+        activeProviderScopeKey = scope
+        guard !scope.isEmpty, let legacy = ProviderScopeKey.defaultPortAlias(from: credentials)?.scopeKey else { return }
+        var changed = false
+        for index in downloads.indices where downloads[index].providerScopeKey == legacy {
+            downloads[index].providerScopeKey = scope
+            changed = true
+        }
+        if changed { saveManifest() }
     }
 
     func refreshManifest() {
@@ -5180,9 +6476,11 @@ final class DownloadManager {
             fileName: fileName,
             artworkFileName: nil,
             fileSizeBytes: fileSize,
-            downloadedAt: .now
+            downloadedAt: .now,
+            providerScopeKey: activeProviderScopeKey.isEmpty ? nil : activeProviderScopeKey,
+            isDetachedOffline: false
         )
-        downloads.removeAll { $0.id == entryID }
+        downloads.removeAll { $0.id == entryID && !$0.isDetachedOffline }
         downloads.insert(entry, at: 0)
         saveManifest()
         cacheArtworkIfAvailable(for: entry)
@@ -5209,9 +6507,10 @@ final class DownloadManager {
 
     private func cacheArtworkIfAvailable(for entry: DownloadedMediaItem) {
         guard let artURL = entry.item.artwork ?? entry.parentSeries?.artwork else { return }
-        let entryID = entry.id
+        let targetFileName = entry.fileName
         let dir = storageDirectory
-        let artFileName = DownloadFilePolicy.safeFileName(entryID: "art-\(entryID)", extension: "img")
+        // Derive artwork filename from the already-unique media filename so colliding IDs across providers never share artwork files
+        let artFileName = DownloadFilePolicy.safeFileName(entryID: "art-\(targetFileName)", extension: "img")
         Task { [weak self] in
             var req = URLRequest(url: artURL)
             req.timeoutInterval = 10
@@ -5220,7 +6519,7 @@ final class DownloadManager {
                   !data.isEmpty else { return }
             let dest = dir.appendingPathComponent(artFileName)
             try? data.write(to: dest, options: .atomic)
-            guard let self, let idx = self.downloads.firstIndex(where: { $0.id == entryID }) else { return }
+            guard let self, let idx = self.downloads.firstIndex(where: { $0.fileName == targetFileName }) else { return }
             self.downloads[idx].artworkFileName = artFileName
             self.saveManifest()
         }

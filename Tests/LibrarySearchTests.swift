@@ -6,6 +6,7 @@ enum LibrarySearchTests {
     static func main() async throws {
         DiscoveryCoverageTests.run()
         try await PlaybackCoverageTests.run()
+        try testDefaultProviderPortMigration()
 
         let live: [StreamItem] = try decode(#"""
         [
@@ -294,6 +295,8 @@ enum LibrarySearchTests {
         let swSearchJSON = #"{"results":[{"media":{"slug":"inception-movie","type":"movie","externalIds":{"imdbId":"tt1375666"},"wise":{"watchFor":"Brief intense scene"}}}]}"#
         let swHit = MediaInfoParser.decodeScreenwiseSearch(from: Data(swSearchJSON.utf8), preferredIMDbID: "tt1375666")
         precondition(swHit?.slug == "inception-movie" && swHit?.watchFor == "Brief intense scene")
+        precondition(MediaInfoParser.decodeScreenwiseSearch(from: Data(swSearchJSON.utf8), preferredIMDbID: "tt9999999", requireIMDbIDMatch: true) == nil,
+                     "A known provider IMDb ID must not inherit a different title's parental guidance")
         let swDetailJSON = #"{"title":"Inception","releaseYear":2010,"developer":"Christopher Nolan","genres":["Action","Sci-Fi"],"synopsis":"Dream heist","ageRating":"PG-13","ageRange":{"low":14,"high":18},"externalIds":{"imdbId":"tt1375666"},"externalRatings":{"imdb":{"score":8.8,"votes":2700000},"rottenTomatoes":{"critics":87}},"wise":{"dimensions":{"safe":{"score":62,"reason":"PG-13 action violence"},"wholesome":{"score":68,"reason":"Complex themes"}}}}"#
         let swDetail = MediaInfoParser.decodeScreenwiseDetail(from: Data(swDetailJSON.utf8), watchFor: swHit?.watchFor, fallbackTitle: "Inception")
         precondition(swDetail?.rating == "8.8" && swDetail?.imdbVotes == 2_700_000 && swDetail?.rottenTomatoesScore == 87)
@@ -305,12 +308,30 @@ enum LibrarySearchTests {
         let parsedCreds = PhoneSetupHTTP.parseCredentials(fromFormBody: "server=http%3A%2F%2Fiptv.example.com%3A8080&username=john+doe&password=p%40ss%26word")
         precondition(parsedCreds == ProviderCredentials(server: "http://iptv.example.com:8080", username: "john doe", password: "p@ss&word"))
         precondition(PhoneSetupHTTP.parseCredentials(fromFormBody: "server=http%3A%2F%2Fx&username=&password=123") == nil)
+        let phonePlaylist = PhoneSetupHTTP.parseCredentials(
+            fromFormBody: "sourceType=m3u&playlist=https%3A%2F%2Ftv.example%2FList.m3u8%3Fkey%3DA%2BB"
+        )
+        precondition(phonePlaylist?.sourceType == .m3u && phonePlaylist?.server == "https://tv.example/List.m3u8?key=A+B")
+        precondition(phonePlaylist?.username == "" && phonePlaylist?.password == "")
+        precondition(PhoneSetupHTTP.parseCredentials(fromFormBody: "sourceType=m3u&playlist=file%3A%2F%2F%2Ftest.m3u") == nil,
+                     "A phone submission must not point the Apple TV at a local file.")
+        precondition(PhoneSetupHTTP.parseCredentials(fromFormBody: "sourceType=m3u&playlist=https%3A%2F%2F") == nil)
+        let qrBody = "server=https%3A%2F%2Ftv.example&username=viewer&password=full"
+        let qrHeader = "POST /save?t=fixture HTTP/1.1\r\nContent-Length: \(qrBody.utf8.count)\r\n\r\n"
+        if case .waiting = PhoneSetupHTTP.decodeRequest(Data((qrHeader + qrBody.dropLast()).utf8)) {
+            // A partial password still looks valid to form validation, so only a complete request can be accepted.
+        } else {
+            preconditionFailure("Incomplete QR submissions must wait for the rest of the form.")
+        }
+        if case .complete("POST", "/save?t=fixture", let completeBody) = PhoneSetupHTTP.decodeRequest(Data((qrHeader + qrBody).utf8)) {
+            precondition(PhoneSetupHTTP.parseCredentials(fromFormBody: completeBody)?.password == "full")
+        } else {
+            preconditionFailure("A complete QR submission should parse.")
+        }
 
         // AppSettingsStore & TrackLanguageMatcher
         var customSettings = AppSettings.default
-        precondition(customSettings.livePreviewMuted == true, "Live preview should default to muted to avoid distraction")
         customSettings.skipStepSeconds = 120
-        customSettings.livePreviewMuted = false
         customSettings.showMovieDetailsScreen = false
         customSettings.accentTheme = "amber"
         customSettings.startScreen = "lastChannel"
@@ -607,6 +628,7 @@ enum LibrarySearchTests {
         let keyA = LibraryCacheStore.accountKey(server: " https://TV.Example.com ", username: " Alice ")
         let keyB = LibraryCacheStore.accountKey(server: "https://tv.example.com", username: "bob")
         precondition(keyA == "https://tv.example.com|alice")
+        let embeddedGuide = URL(string: "https://epg.example.com/guide.xml.gz")!
         let snapshot = CachedLibrarySnapshot(
             accountKey: keyA,
             savedAt: baseNow,
@@ -614,14 +636,17 @@ enum LibrarySearchTests {
             movies: [movieItem],
             series: [],
             liveCategories: [],
-            movieCategories: [sciFiCat],
-            seriesCategories: []
+            movieCategories: [sciFiCat, ProviderCategory(id: sciFiCat.id, name: "Duplicate category")],
+            seriesCategories: [],
+            embeddedEPGURL: embeddedGuide
         )
         LibraryCacheStore.save(snapshot, directory: cacheTempDir)
         let loadedSnap = LibraryCacheStore.load(forAccountKey: keyA, directory: cacheTempDir)
         precondition(loadedSnap?.movies.count == 1)
         precondition(loadedSnap?.movies.first?.id == movieItem.id)
-        precondition(loadedSnap?.movieCategories.first?.name == "Sci-Fi")
+        precondition(loadedSnap?.movieCategories == [sciFiCat],
+                     "Old cached catalogs with duplicate IDs must keep the original category without crashing the browser")
+        precondition(loadedSnap?.embeddedEPGURL == embeddedGuide, "An on-demand Guide must remember the playlist's embedded feed across cached launches")
         precondition(LibraryCacheStore.load(forAccountKey: keyB, directory: cacheTempDir) == nil)
         LibraryCacheStore.clear(directory: cacheTempDir)
         precondition(LibraryCacheStore.load(forAccountKey: keyA, directory: cacheTempDir) == nil)
@@ -693,8 +718,84 @@ enum LibrarySearchTests {
         precondition(after1.count == 1 && after1[0].name == "one.example.com")
         let after2 = SavedProvidersStore.upsert(credentials: cred2, name: "Backup", defaults: provDefaults, syncToICloud: false)
         precondition(after2.count == 2 && after2[0].name == "Backup")
-        let afterRemove = SavedProvidersStore.remove(id: after2[0].id, defaults: provDefaults, syncToICloud: false)
+        let afterRemove = try SavedProvidersStore.remove(after2[0], defaults: provDefaults, syncToICloud: false)
         precondition(afterRemove.count == 1 && afterRemove[0].credentials == cred1)
+
+        let paired = PhoneSetupHTTP.parseCredentials(
+            fromFormBody: "server=+HTTPS%3A%2F%2FONE.example.com%3A8080%2F+&username=+u1+&password=p1"
+        )!
+        let legacyManual = SavedProviderProfile(id: "manual-id", name: "Home", credentials: cred1, addedAt: t1)
+        let legacyPaired = SavedProviderProfile(id: "paired-id", name: "Home", credentials: paired, addedAt: t2)
+        let legacyKey = "ozotv.savedProviders.v1"
+        provDefaults.set(try JSONEncoder().encode([legacyManual, legacyPaired]), forKey: legacyKey)
+        let migrated = SavedProvidersStore.load(defaults: provDefaults, includeICloud: false)
+        let onDisk = try JSONDecoder().decode([SavedProviderProfile].self, from: provDefaults.data(forKey: legacyKey)!)
+        precondition(migrated.count == 1 && onDisk == migrated && migrated[0].credentials == paired)
+        precondition(SavedProviderProfile.displayName(for: cred1, in: migrated) == "Home",
+                     "Home must show the saved provider name even if the active credentials use a different equivalent URL spelling.")
+        precondition(SavedProviderProfile.displayName(for: cred2, in: migrated) == "two.example.com",
+                     "An unrelated saved provider must not replace the active connection's display name.")
+        precondition(SavedProvidersStore.coalesced([legacyManual] + [legacyPaired]) == migrated)
+        let afterPairingAgain = SavedProvidersStore.upsert(credentials: cred1, defaults: provDefaults, syncToICloud: false)
+        precondition(afterPairingAgain.count == 1 && afterPairingAgain[0].id == migrated[0].id)
+
+        var http = cred1
+        http.server = "http://one.example.com:8080"
+        var anotherLogin = cred1
+        anotherLogin.username = "U1"
+        var anotherPlaylist = ProviderCredentials(server: "https://one.example.com/List.m3u?key=A", username: "", password: "", sourceType: .m3u)
+        let firstPlaylistID = SavedProviderProfile.profileID(for: anotherPlaylist)
+        anotherPlaylist.server = "https://one.example.com/list.m3u?key=A"
+        precondition(SavedProviderProfile.profileID(for: anotherPlaylist) != firstPlaylistID)
+        anotherPlaylist.server = "https://one.example.com/List.m3u?key=a"
+        precondition(SavedProviderProfile.profileID(for: anotherPlaylist) != firstPlaylistID)
+        precondition(SavedProviderProfile.profileID(for: cred1) != SavedProviderProfile.profileID(for: http))
+        precondition(SavedProviderProfile.profileID(for: cred1) != SavedProviderProfile.profileID(for: anotherLogin))
+
+        let duplicateDraft = SavedProviderDraft(credentials: paired, name: "New Name")
+        precondition(duplicateDraft.issue(in: afterPairingAgain) == .duplicate)
+        try SavedProvidersStore.commit(.save(SavedProviderDraft(credentials: cred2, name: "Home")), syncToICloud: false, updateSelection: false, defaults: provDefaults)
+        let sameName = SavedProvidersStore.load(defaults: provDefaults, includeICloud: false)
+        precondition(sameName.count == 2 && sameName.allSatisfy { $0.name == "Home" })
+        let current = sameName.first { $0.credentials == cred1 }!
+        var editedGuide = SavedProviderDraft(editing: current)
+        editedGuide.credentials.xmltvURL = "https://one.example.com/guide.xml"
+        editedGuide.credentials.epgOffsetMinutes = 60
+        let fromPhone = editedGuide.withConnection(paired, includeGuideSettings: false)
+        precondition(fromPhone.original == current && fromPhone.connection.server == paired.server)
+        precondition(fromPhone.connection.xmltvURL == editedGuide.credentials.xmltvURL && fromPhone.connection.epgOffsetMinutes == 60,
+                     "Phone entry edits the selected provider without overwriting its TV guide settings.")
+        var edit = SavedProviderDraft(editing: current)
+        edit.credentials.server = "https://"
+        let invalid = SavedProviderDraft(credentials: edit.credentials, name: "Keep this name")
+        let beforeInvalid = provDefaults.data(forKey: legacyKey)
+        do throws(SavedProviderIssue) {
+            try SavedProvidersStore.commit(.save(invalid), syncToICloud: false, updateSelection: false, defaults: provDefaults)
+            preconditionFailure("Invalid address was saved")
+        } catch {
+            precondition(error == .server && provDefaults.data(forKey: legacyKey) == beforeInvalid)
+        }
+        edit.credentials.server = "https://new.example.com"
+        precondition(SavedProviderRequest.save(edit).appliesToSelection(paired))
+        try SavedProvidersStore.commit(.save(edit), syncToICloud: false, updateSelection: false, defaults: provDefaults)
+        let edited = SavedProvidersStore.load(defaults: provDefaults, includeICloud: false)
+        precondition(edited.count == 2 && !edited.contains(where: { $0.id == current.id }))
+        precondition(edited.first?.credentials.server == "https://new.example.com")
+        // A stale local or cloud replica must not bring back the replaced row.
+        provDefaults.set(try JSONEncoder().encode(edited + [current]), forKey: legacyKey)
+        precondition(SavedProvidersStore.load(defaults: provDefaults, includeICloud: false) == edited)
+        precondition(SavedProvidersStore.upsert(credentials: cred1, defaults: provDefaults, syncToICloud: false, onlyIfMissing: true) == edited)
+        precondition(SavedProvidersStore.isRemoved(cred1, defaults: provDefaults, includeICloud: false))
+        _ = try SavedProvidersStore.remove(edited[0], defaults: provDefaults, syncToICloud: false)
+        _ = try SavedProvidersStore.remove(edited[1], defaults: provDefaults, syncToICloud: false)
+        precondition(SavedProvidersStore.load(defaults: provDefaults, includeICloud: false).isEmpty)
+        try SavedProvidersStore.commit(.save(SavedProviderDraft(credentials: cred1)), syncToICloud: false, updateSelection: false, defaults: provDefaults)
+        let reAdded = SavedProvidersStore.load(defaults: provDefaults, includeICloud: false)
+        precondition(reAdded.count == 1)
+        try SavedProvidersStore.remove(reAdded[0], defaults: provDefaults, syncToICloud: false)
+        let rePaired = SavedProvidersStore.upsert(credentials: paired, defaults: provDefaults, syncToICloud: false, allowReAdd: true)
+        precondition(rePaired.count == 1 && rePaired[0].id == current.id)
+        precondition(!SavedProvidersStore.isRemoved(paired, defaults: provDefaults, includeICloud: false))
 
         // Legal Demo Catalog
         precondition(!DemoCatalog.liveItems.isEmpty && !DemoCatalog.movieItems.isEmpty && !DemoCatalog.seriesItems.isEmpty)
@@ -1055,7 +1156,10 @@ enum LibrarySearchTests {
         precondition(TrackLanguageMatcher.inferLanguageCode(from: "Track 2 - Français [FR]") == "fr")
 
         let acctInfo = XtreamAccountInfo.decode(from: Data(#"{"user_info":{"status":"Active","max_connections":"2","active_cons":"1"}}"#.utf8))
-        precondition(acctInfo?.maxConnections == 2 && acctInfo?.activeConnections == 1)
+        precondition(acctInfo?.reportedMaxConnections == 2 && acctInfo?.activeConnections == 1)
+        let noReportedLimit = XtreamAccountInfo.decode(from: Data(#"{"user_info":{"status":"Active"}}"#.utf8))
+        precondition(noReportedLimit != nil && noReportedLimit?.reportedMaxConnections == nil,
+                     "Do not enforce a one-stream rule if the provider did not report a limit")
 
         var extSettings = AppSettings.default
         extSettings.subtitleColor = "yellow"
@@ -1415,7 +1519,7 @@ enum LibrarySearchTests {
             StreamItem(id: "ch-2", name: "BBC World News HD", streamID: "102", categoryID: "l-nw")
         ]
         let deskPills = LiveBroadcastDeskEngine.buildPills(allLive: liveChs, liveCategories: liveCats, favourites: [], customLists: [], recentChannelIDs: [], hiddenCategoryKeys: [], kidsMode: false)
-        precondition(deskPills.map(\.kind) == [.categories], "Empty Recently Played & Favourites must stay hidden until populated")
+        precondition(deskPills.map(\.kind) == [.categories, .allChannels], "Empty Recently Played & Favourites must stay hidden until populated")
         let deskPillsPopulated = LiveBroadcastDeskEngine.buildPills(
             allLive: liveChs,
             liveCategories: liveCats,
@@ -1425,7 +1529,7 @@ enum LibrarySearchTests {
             hiddenCategoryKeys: [],
             kidsMode: false
         )
-        precondition(deskPillsPopulated.map(\.kind) == [.recentlyPlayed, .favourites, .categories])
+        precondition(deskPillsPopulated.map(\.kind) == [.categories, .favourites, .recentlyPlayed, .allChannels])
         let catChs = LiveBroadcastDeskEngine.channelsInCategory("l-sp", allLive: liveChs, liveCategories: liveCats, hiddenCategoryKeys: [], kidsMode: false)
         precondition(catChs.count == 1 && catChs.first?.id == "ch-1")
 
@@ -1498,7 +1602,278 @@ enum LibrarySearchTests {
             preconditionFailure("Expected InSight companionStatus round-trip")
         }
 
+        // Provider-Scoped Switch, Migration, Attachment, Reconciliation & Security Gates:
+        let switchSuiteName = "ozotv.test.providerSwitch.\(UUID().uuidString)"
+        let switchDefaults = UserDefaults(suiteName: switchSuiteName)!
+        defer { switchDefaults.removePersistentDomain(forName: switchSuiteName) }
+
+        // 1. Every data surface has an explicit policy rule
+        precondition(ProviderSwitchPolicy.rules.count == ProviderDataSurface.allCases.count, "Every ProviderDataSurface must have an explicit policy")
+        precondition(ProviderSwitchPolicy.rule(for: .preferencesAndProfiles).action == .keep)
+        precondition(ProviderSwitchPolicy.rule(for: .tastePreferences).action == .keep)
+        precondition(ProviderSwitchPolicy.rule(for: .completedDownloads).action == .keep)
+        precondition(ProviderSwitchPolicy.rule(for: .favourites).action == .attachToProvider)
+        precondition(ProviderSwitchPolicy.rule(for: .watchHistoryAndContinueWatching).action == .attachToProvider)
+        precondition(ProviderSwitchPolicy.rule(for: .topShelfOffers).action == .recalculate)
+        precondition(ProviderSwitchPolicy.rule(for: .recommendations).action == .recalculate)
+        precondition(ProviderSwitchPolicy.rule(for: .programReminders).action == .clear)
+
+        // 2. Scope keys normalize trailing slashes/case on scheme+host while preserving URL path/query case
+        let credsA = ProviderCredentials(server: "https://Alpha.Example.com/", username: "Alice", password: "pw1")
+        let credsASame = ProviderCredentials(server: "https://alpha.example.com", username: "Alice", password: "pw2")
+        let credsB = ProviderCredentials(server: "https://beta.example.com", username: "Alice", password: "pw1")
+        let scopeA = ProviderScopeKey.make(from: credsA)
+        let scopeASame = ProviderScopeKey.make(from: credsASame)
+        let scopeB = ProviderScopeKey.make(from: credsB)
+        precondition(!scopeA.isEmpty && scopeA == scopeASame, "Password edits or trailing slashes must map to the same provider scope")
+        precondition(scopeA != scopeB && scopeA != ProviderScopeKey.demo)
+        precondition(ProviderScopeKey.make(from: .empty).isEmpty)
+        let m3uUpper = ProviderCredentials(server: "https://cdn.example.com/Playlist.m3u", username: "", password: "", sourceType: .m3u)
+        let m3uLower = ProviderCredentials(server: "https://cdn.example.com/playlist.m3u", username: "", password: "", sourceType: .m3u)
+        precondition(ProviderScopeKey.make(from: m3uUpper) != ProviderScopeKey.make(from: m3uLower), "Case-sensitive M3U paths must stay distinct")
+
+        // Signed-out upgrade keeps migration pending rather than dropping legacy data
+        let signedOutSuite = "ozotv.test.signedOut.\(UUID().uuidString)"
+        let signedOutDefaults = UserDefaults(suiteName: signedOutSuite)!
+        defer { signedOutDefaults.removePersistentDomain(forName: signedOutSuite) }
+        signedOutDefaults.set(try JSONEncoder().encode([FavouriteEntry(section: .movies, item: StreamItem(id: "77", name: "Legacy", streamID: "77"), addedAt: .now)]), forKey: "ozotv.favourites.v1")
+        precondition(!ProviderScopeStorage.migrateLegacyDataIfNeeded(activeScopeKey: "", profilePrefixes: [""], defaults: signedOutDefaults), "Signed-out launch must leave migration pending")
+        precondition(ProviderScopeStorage.migrateLegacyDataIfNeeded(activeScopeKey: scopeA, profilePrefixes: [""], defaults: signedOutDefaults), "Connecting after signed-out launch must run pending migration")
+        precondition(ProviderScopeStorage.loadFavourites(profilePrefix: "", scopeKey: scopeA, defaults: signedOutDefaults).entries.count == 1)
+
+        // 3. One-time migration attaches legacy unscoped favourites (+ watchLater) & history to active provider without wiping settings
+        var savedSettings = AppSettings.default
+        savedSettings.accentTheme = "crimson"
+        savedSettings.appLanguage = "ar"
+        AppSettingsStore.save(savedSettings, defaults: switchDefaults)
+        let legacyMovie = StreamItem(id: "101", name: "Old Movie", streamID: "101", directSource: URL(string: "https://alpha.example.com/old.mp4"))
+        let legacyWLMovie = StreamItem(id: "102", name: "Queued Movie", streamID: "102")
+        let legacyFavData = try JSONEncoder().encode([FavouriteEntry(section: .movies, item: legacyMovie, addedAt: .now)])
+        let legacyWLData = try JSONEncoder().encode([WatchLaterEntry(section: .movies, item: legacyWLMovie, addedAt: .now)])
+        let legacyHistData = try JSONEncoder().encode([WatchHistoryEntry(section: .movies, item: legacyMovie, episode: nil, seasonNumber: nil, positionSeconds: 600, durationSeconds: 3600, watchedAt: .now)])
+        switchDefaults.set(legacyFavData, forKey: "ozotv.favourites.v1")
+        switchDefaults.set(legacyWLData, forKey: "ozotv.watchLater.v1")
+        switchDefaults.set(legacyHistData, forKey: "ozotv.watchHistory.v1")
+
+        let didMigrate = ProviderScopeStorage.migrateLegacyDataIfNeeded(activeScopeKey: scopeA, profilePrefixes: ["", "profile.kids."], defaults: switchDefaults)
+        precondition(didMigrate, "First migration must run once")
+        precondition(!ProviderScopeStorage.migrateLegacyDataIfNeeded(activeScopeKey: scopeA, profilePrefixes: [""], defaults: switchDefaults), "Migration must be idempotent")
+        let migratedFavs = ProviderScopeStorage.loadFavourites(profilePrefix: "", scopeKey: scopeA, defaults: switchDefaults)
+        let migratedHist = ProviderScopeStorage.loadHistory(profilePrefix: "", scopeKey: scopeA, defaults: switchDefaults)
+        precondition(migratedFavs.entries.count == 2, "Migration must preserve favourites and merge legacy watchLater")
+        precondition(migratedHist.entries.count == 1 && migratedHist.entries.first?.positionSeconds == 600)
+        precondition(AppSettingsStore.load(defaults: switchDefaults).accentTheme == "crimson" && AppSettingsStore.load(defaults: switchDefaults).appLanguage == "ar", "Migration must never wipe user preferences")
+
+        // 4. Provider B is isolated from Provider A; switching back restores A; deleting A permanently purges A's data & cache
+        precondition(ProviderScopeStorage.loadFavourites(profilePrefix: "", scopeKey: scopeB, defaults: switchDefaults).entries.isEmpty)
+        precondition(ProviderScopeStorage.loadHistory(profilePrefix: "", scopeKey: scopeB, defaults: switchDefaults).entries.isEmpty)
+        let multiCacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("ozotv-multicache-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: multiCacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: multiCacheDir) }
+        let cacheKeyA = ProviderScopeKey.cacheAccountKey(from: credsA)
+        let cacheKeyB = ProviderScopeKey.cacheAccountKey(from: credsB)
+        LibraryCacheStore.save(CachedLibrarySnapshot(accountKey: cacheKeyA, savedAt: .now, live: [], movies: [legacyMovie], series: [], liveCategories: [], movieCategories: [], seriesCategories: []), directory: multiCacheDir)
+        LibraryCacheStore.save(CachedLibrarySnapshot(accountKey: cacheKeyB, savedAt: .now, live: [], movies: [StreamItem(id: "201", name: "Beta Film", streamID: "201")], series: [], liveCategories: [], movieCategories: [], seriesCategories: []), directory: multiCacheDir)
+        precondition(LibraryCacheStore.load(forAccountKey: cacheKeyA, directory: multiCacheDir) != nil)
+        precondition(LibraryCacheStore.load(forAccountKey: cacheKeyB, directory: multiCacheDir) != nil)
+
+        ProviderScopeStorage.purgeProviderData(scopeKey: scopeA, profilePrefixes: ["", "profile.kids."], cacheAccountKey: cacheKeyA, cacheDirectory: multiCacheDir, defaults: switchDefaults, cloud: nil)
+        precondition(ProviderScopeStorage.loadFavourites(profilePrefix: "", scopeKey: scopeA, defaults: switchDefaults).entries.isEmpty, "Deleting provider A must purge its attached favourites")
+        precondition(ProviderScopeStorage.loadHistory(profilePrefix: "", scopeKey: scopeA, defaults: switchDefaults).entries.isEmpty, "Deleting provider A must purge its attached watch history")
+        precondition(LibraryCacheStore.load(forAccountKey: cacheKeyA, directory: multiCacheDir) == nil, "Deleting provider A must remove its catalog cache")
+        precondition(LibraryCacheStore.load(forAccountKey: cacheKeyB, directory: multiCacheDir) != nil, "Deleting provider A must leave provider B cache intact")
+
+        // 5. A partial response must not erase saved entries, and a returning title should refresh in place.
+        let liveOnly = ProviderCatalogReconciler.buildLookup(from: [.live: [StreamItem(id: "101", name: "Live channel with the same ID")]])
+        let partialFavs = ProviderCatalogReconciler.reconcileFavourites(migratedFavs.entries, using: liveOnly)
+        let partialHist = ProviderCatalogReconciler.reconcileWatchHistory(migratedHist.entries, using: liveOnly)
+        precondition(partialFavs.entries == migratedFavs.entries && partialFavs.unavailableCount == 2,
+                     "A live-only refresh must retain movie favourites in their saved order")
+        precondition(partialHist.entries == migratedHist.entries && partialHist.unavailableCount == 1,
+                     "A live-only refresh must retain the movie's progress instead of matching a Live TV ID")
+        let refreshProfile = "profile.refresh."
+        ProviderScopeStorage.saveFavourites(partialFavs.entries, updatedAt: migratedFavs.updatedAt, profilePrefix: refreshProfile, scopeKey: scopeA, defaults: switchDefaults)
+        ProviderScopeStorage.saveHistory(partialHist.entries, clearedAt: migratedHist.clearedAt, deletedIDs: migratedHist.deletedIDs, profilePrefix: refreshProfile, scopeKey: scopeA, defaults: switchDefaults)
+        let savedFavs = ProviderScopeStorage.loadFavourites(profilePrefix: refreshProfile, scopeKey: scopeA, defaults: switchDefaults)
+        let savedHist = ProviderScopeStorage.loadHistory(profilePrefix: refreshProfile, scopeKey: scopeA, defaults: switchDefaults)
+        let fresh101 = StreamItem(id: "101", name: "Old Movie (Updated)", streamID: "101", directSource: URL(string: "https://alpha.example.com/fresh.mp4"))
+        let restoredMovies = ProviderCatalogReconciler.buildLookup(from: [.movies: [fresh101]])
+        let recFavs = ProviderCatalogReconciler.reconcileFavourites(savedFavs.entries, using: restoredMovies)
+        precondition(recFavs.entries.map(\.id) == migratedFavs.entries.map(\.id)
+                     && recFavs.unavailableCount == 1 && recFavs.entries.first { $0.item.id == fresh101.id }?.item == fresh101)
+        let recHist = ProviderCatalogReconciler.reconcileWatchHistory(savedHist.entries, using: restoredMovies)
+        precondition(recHist.entries.first?.item == fresh101 && recHist.entries.first?.positionSeconds == 600 && recHist.unavailableCount == 0)
+        let m3uOldRow = StreamItem(id: "m3u-2-abc", name: "Channel X", streamID: "m3u-2-abc", directSource: URL(string: "https://m3u.example.com/live/chx.m3u8"))
+        let m3uMovedRow = StreamItem(id: "m3u-9-abc", name: "Channel X", streamID: "m3u-9-abc", directSource: URL(string: "https://m3u.example.com/live/chx.m3u8"))
+        let movedPlaylist = ProviderCatalogReconciler.buildLookup(from: [.live: [m3uMovedRow]])
+        let m3uRec = ProviderCatalogReconciler.reconcileFavourites([FavouriteEntry(section: .live, item: m3uOldRow, addedAt: .now)], using: movedPlaylist)
+        precondition(m3uRec.entries.first?.item == m3uMovedRow && m3uRec.unavailableCount == 0, "M3U row reorder must match exact directSource URL")
+        let earlier = Date(timeIntervalSince1970: 100)
+        let later = earlier.addingTimeInterval(60)
+        let staleRow = WatchHistoryEntry(section: .movies, item: m3uOldRow, episode: nil, seasonNumber: nil, positionSeconds: 30, durationSeconds: 7200, watchedAt: earlier)
+        let currentRow = WatchHistoryEntry(section: .movies, item: m3uMovedRow, episode: nil, seasonNumber: nil, positionSeconds: 90, durationSeconds: 7200, watchedAt: later)
+        let movedMovie = ProviderCatalogReconciler.buildLookup(from: [.movies: [m3uMovedRow]])
+        let staleCloud = SyncedHistoryPayload(updatedAt: earlier, clearedAt: nil, entries: [staleRow])
+        let cloudMerge = UserLibrarySyncMerger.mergeHistory(local: [currentRow], localClearedAt: nil, remote: staleCloud, limit: 2)
+        let mergedRows = ProviderCatalogReconciler.reconcileWatchHistory(cloudMerge.entries, using: movedMovie, deletedIDs: cloudMerge.deletedEntryDates)
+        precondition(mergedRows.entries == [currentRow], "After sync, old and new playlist rows must keep only the latest watch position")
+        let deletedRow = ProviderCatalogReconciler.reconcileWatchHistory([staleRow], using: movedMovie, deletedIDs: [currentRow.id: later])
+        precondition(deletedRow.entries.isEmpty, "A stale playlist row must not resurrect history explicitly deleted under its current ID")
+
+        let savedEpisode = StreamItem(id: "ep-1", name: "One", directSource: URL(string: "https://old.example.org/one.mp4"))
+        let currentEpisode = StreamItem(id: "ep-1", name: "One", directSource: URL(string: "https://cdn.example.org/one.mp4"))
+        let parent = StreamItem(id: "series", name: "Series")
+        let seriesProgress = WatchHistoryEntry(section: .series, item: parent, episode: savedEpisode, seasonNumber: "1", positionSeconds: 480, durationSeconds: 1800, watchedAt: earlier)
+        let seriesCatalog = ProviderCatalogReconciler.buildLookup(from: [.series: [parent]])
+        precondition(ProviderCatalogReconciler.reconcileWatchHistory([seriesProgress], using: seriesCatalog).entries == [seriesProgress],
+                     "A parent record is not a reason to clear the saved episode or position")
+        precondition(SeriesDetails(info: nil, episodes: ["1": [currentEpisode]]).episode(matching: savedEpisode) == currentEpisode
+                     && SeriesDetails(info: nil, episodes: [:]).episode(matching: savedEpisode) == nil,
+                     "A saved episode resolves only from current details, even if its URL changed")
+
+        // 6. TasteProfile strips all provider-scoped IDs while preserving all user preferences
+        var richTaste = TasteProfile.default
+        richTaste.hasCompletedOnboarding = true
+        richTaste.contentLanguages = ["en", "ar"]
+        richTaste.genres = ["scifi", "drama"]
+        richTaste.moods = ["smart"]
+        richTaste.minRating = 7.5
+        richTaste.likedDirectors = ["Denis Villeneuve"]
+        richTaste.seedCategoryKeys = ["Movies-12"]
+        richTaste.lovedItemIDs = ["Movies-101"]
+        richTaste.dismissedItemIDs = ["Movies-999"]
+        richTaste.watchedItemIDs = ["Movies-555"]
+        richTaste.watchedCategoryKeys = ["Movies-12": 4]
+        let cleanedTaste = richTaste.clearingProviderScopedSignals()
+        precondition(cleanedTaste.hasCompletedOnboarding && cleanedTaste.contentLanguages == ["en", "ar"] && cleanedTaste.genres == ["scifi", "drama"] && cleanedTaste.likedDirectors == ["Denis Villeneuve"] && cleanedTaste.minRating == 7.5)
+        precondition(cleanedTaste.seedCategoryKeys.isEmpty && cleanedTaste.lovedItemIDs.isEmpty && cleanedTaste.dismissedItemIDs.isEmpty && cleanedTaste.watchedItemIDs.isEmpty && cleanedTaste.watchedCategoryKeys.isEmpty)
+
+        // 7. Completed offline download strips provider links while keeping local file & title
+        let switchDLItem = DownloadedMediaItem(
+            id: "Movies-101",
+            section: .movies,
+            item: legacyMovie,
+            parentSeries: nil,
+            seasonNumber: nil,
+            fileName: "Movies-101.mp4",
+            artworkFileName: "art-Movies-101.img",
+            fileSizeBytes: 1_048_576,
+            downloadedAt: .now
+        )
+        let strippedDL = switchDLItem.strippingProviderLinks()
+        precondition(strippedDL.id == "offline-Movies-101" && strippedDL.fileName == "Movies-101.mp4" && strippedDL.artworkFileName == "art-Movies-101.img" && strippedDL.displayTitle == "Old Movie")
+        precondition(strippedDL.isDetachedOffline && strippedDL.providerScopeKey == nil)
+        precondition(strippedDL.item.directSource == nil && strippedDL.item.streamID == nil && strippedDL.item.artwork == nil)
+        let roundTrippedDL = try JSONDecoder().decode(DownloadedMediaItem.self, from: JSONEncoder().encode(strippedDL))
+        precondition(roundTrippedDL.id == "offline-Movies-101" && roundTrippedDL.isDetachedOffline && roundTrippedDL.item.id.hasPrefix("offline-") && roundTrippedDL.item.directSource == nil, "JSON round-trip must never resurrect old provider panel IDs")
+
+        // 8. Top Shelf deep-link & artwork carry-forward reject mismatched providers
+        let scopedPayload = TopShelfPlayPayload(action: .play, section: .movies, item: legacyMovie, providerScopeKey: scopeA)
+        let encodedPayloadURL = scopedPayload.makeURL()!
+        let decodedScopedPayload = TopShelfPlayPayload.decode(from: encodedPayloadURL)!
+        precondition(decodedScopedPayload.isValidForProvider(scopeKey: scopeA))
+        precondition(!decodedScopedPayload.isValidForProvider(scopeKey: scopeB), "Old provider Top Shelf deep link must be rejected after switch")
+        precondition(!decodedScopedPayload.isValidForProvider(scopeKey: ""), "Item deep link must be rejected when signed out")
+        let quickPayload = TopShelfPlayPayload.decode(from: TopShelfPlayPayload.makeQuickURL(action: .openSearch)!)!
+        precondition(quickPayload.isValidForProvider(scopeKey: scopeB), "Quick navigation links remain valid across providers")
+
+        let prevArtEntry = TopShelfEntry(id: "Movies-101", title: "Old", contextTitle: "MOVIE", artworkURL: URL(string: "https://image.tmdb.org/t/p/w500/old.jpg"), playURL: encodedPayloadURL)
+        let newNoArtEntry = TopShelfEntry(id: "Movies-101", title: "New", contextTitle: "MOVIE", artworkURL: nil, playURL: encodedPayloadURL)
+        let carriedAcrossProviders = SharedTopShelfStore.carryForwardVerifiedArtwork(
+            into: [newNoArtEntry],
+            from: TopShelfSnapshot(items: [prevArtEntry], updatedAt: .now, providerScopeKey: scopeA),
+            expectedProviderScopeKey: scopeB
+        )
+        precondition(carriedAcrossProviders[0].artworkURL == nil, "Must never carry artwork from Provider A onto Provider B colliding item ID")
+
+        // 9. Direct streamID EPG overrides are stripped while grp: channel-name matches survive
+        ManualEPGOverrideStore.save(["101": "bbc1.uk", "grp:bbc|1|||": "bbc1.uk"], defaults: switchDefaults, cloud: nil)
+        let removedDirectEPG = ManualEPGOverrideStore.stripProviderDirectKeys(defaults: switchDefaults, cloud: nil)
+        precondition(removedDirectEPG == 1)
+        let remainingOverrides = ManualEPGOverrideStore.load(defaults: switchDefaults, cloud: nil)
+        precondition(remainingOverrides["101"] == nil && remainingOverrides["grp:bbc|1|||"] == "bbc1.uk")
+
+        // 10. Plain-language switch summary reflects explicit rules
+        let summary = ProviderSwitchSummary(
+            targetProviderName: "Beta TV",
+            targetScopeKey: scopeB,
+            profileID: UserProfile.defaultID,
+            restoredFavouritesCount: 3,
+            restoredHistoryCount: 2,
+            unavailableSavedItemCount: 1,
+            clearedHiddenCategoriesCount: 2,
+            cancelledRemindersCount: 1,
+            keptLocalDownloadsCount: 2
+        )
+        precondition(summary.headline == "Switched to Beta TV")
+        precondition(summary.applies(to: scopeB, profileID: UserProfile.defaultID))
+        precondition(!summary.applies(to: scopeA, profileID: UserProfile.defaultID) && !summary.applies(to: scopeB, profileID: "kids"),
+                     "A switch result must only appear for the provider and profile it was generated for.")
+        precondition(summary.unavailableSavedItemCount == 1)
+        precondition(summary.details.contains(where: { $0.contains("Kept: your settings") }))
+        precondition(summary.details.contains(where: { $0.contains("3 favourites and 2 watch history items") }))
+        precondition(summary.details.contains(where: { $0.contains("Kept 1 saved item not currently available") }))
+        precondition(summary.details.contains(where: { $0.contains("2 completed offline downloads") }))
+
         print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later, downloads, M3U/XMLTV, catch-up, TV guide, custom lists, profiles, handoff, diagnostics & OzOTV 3.0 Full Rogue: all checks passed.")
+    }
+
+    private static func testDefaultProviderPortMigration() throws {
+        let provider = ProviderCredentials(server: "https://tv.example.com", username: "fixture", password: "example")
+        let explicit = ProviderCredentials(server: "https://tv.example.com:443/", username: provider.username, password: provider.password)
+        let otherPort = ProviderCredentials(server: "https://tv.example.com:8443/", username: provider.username, password: provider.password)
+        let scope = ProviderScopeKey.make(from: provider)
+        let otherScope = ProviderScopeKey.make(from: otherPort)
+        let alias = ProviderScopeKey.defaultPortAlias(from: provider)!
+        precondition(scope == ProviderScopeKey.make(from: explicit) && scope != otherScope && scope != alias.scopeKey)
+        precondition(ProviderScopeKey.cacheAccountKey(from: explicit) == ProviderScopeKey.cacheAccountKey(from: provider))
+        precondition(ProviderScopeKey.defaultPortAlias(from: otherPort) == nil)
+
+        let suite = "ozotv-default-port-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = StreamItem(id: "one", name: "One", streamID: "one")
+        let second = StreamItem(id: "two", name: "Two", streamID: "two")
+        let earlier = Date(timeIntervalSince1970: 1_798_000_000)
+        let newer = earlier.addingTimeInterval(60)
+        let saved = FavouriteEntry(section: .movies, item: first, addedAt: earlier)
+        let current = FavouriteEntry(section: .movies, item: second, addedAt: newer)
+        ProviderScopeStorage.saveFavourites([saved], updatedAt: earlier, profilePrefix: "", scopeKey: alias.scopeKey, defaults: defaults)
+        ProviderScopeStorage.saveFavourites([current], updatedAt: newer, profilePrefix: "", scopeKey: scope, defaults: defaults)
+        ProviderScopeStorage.saveFavourites([saved], updatedAt: earlier, profilePrefix: "", scopeKey: otherScope, defaults: defaults)
+        let oldOne = WatchHistoryEntry(section: .movies, item: first, episode: nil, seasonNumber: nil, positionSeconds: 30, durationSeconds: 3600, watchedAt: earlier)
+        let oldTwo = WatchHistoryEntry(section: .movies, item: second, episode: nil, seasonNumber: nil, positionSeconds: 90, durationSeconds: 3600, watchedAt: earlier)
+        ProviderScopeStorage.saveHistory([oldOne, oldTwo], clearedAt: nil, deletedIDs: [:], profilePrefix: "", scopeKey: alias.scopeKey, defaults: defaults)
+        ProviderScopeStorage.saveHistory([], clearedAt: nil, deletedIDs: [oldOne.id: newer], profilePrefix: "", scopeKey: scope, defaults: defaults)
+
+        ProviderScopeStorage.migrateDefaultPortAlias(credentials: explicit, profilePrefixes: [""], defaults: defaults)
+        let merged = ProviderScopeStorage.loadFavourites(profilePrefix: "", scopeKey: scope, defaults: defaults)
+        precondition(merged.entries.map(\.id) == [current.id, saved.id], "Combine bookmarks without splitting the same account")
+        precondition(ProviderScopeStorage.loadFavourites(profilePrefix: "", scopeKey: otherScope, defaults: defaults).entries == [saved])
+        precondition(ProviderScopeStorage.loadHistory(profilePrefix: "", scopeKey: scope, defaults: defaults).entries == [oldTwo],
+                     "A deleted history entry must not reappear from a legacy endpoint spelling")
+        ProviderScopeStorage.saveFavourites([], updatedAt: newer, profilePrefix: "", scopeKey: scope, defaults: defaults)
+        ProviderScopeStorage.migrateDefaultPortAlias(credentials: provider, profilePrefixes: [""], defaults: defaults)
+        precondition(ProviderScopeStorage.loadFavourites(profilePrefix: "", scopeKey: scope, defaults: defaults).entries.isEmpty,
+                     "Reopening an equivalent address must not rerun an already applied migration")
+
+        let old = CachedLibrarySnapshot(accountKey: alias.cacheKey, savedAt: earlier, live: [], movies: [first], series: [],
+                                        liveCategories: [], movieCategories: [], seriesCategories: [])
+        LibraryCacheStore.save(old, directory: directory)
+        precondition(LibraryCacheStore.load(for: provider, directory: directory)?.movies == [first]
+                     && LibraryCacheStore.load(forAccountKey: ProviderScopeKey.cacheAccountKey(from: explicit), directory: directory)?.movies == [first]
+                     && LibraryCacheStore.load(for: otherPort, directory: directory) == nil,
+                     "Recover the old offline catalog only for the equivalent provider")
+        var ambiguous = old
+        ambiguous.accountKey = LibraryCacheStore.accountKey(server: otherPort.server, username: otherPort.username)
+        let legacyFile = LibraryCacheStore.cacheFileURL(in: directory)!
+        try JSONEncoder().encode(ambiguous).write(to: legacyFile)
+        precondition(LibraryCacheStore.load(for: otherPort, directory: directory) == nil
+                     && FileManager.default.fileExists(atPath: legacyFile.path),
+                     "An old case-folded v1 snapshot does not establish exact account ownership and must not be deleted")
     }
 
     private static func decode<T: Decodable>(_ json: String) throws -> T {

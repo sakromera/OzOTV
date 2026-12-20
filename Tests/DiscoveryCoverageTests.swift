@@ -8,6 +8,7 @@ enum DiscoveryCoverageTests {
         testLiveDesk()
         testInSightAndSearch()
         testPlaybackEstimates()
+        testHomeFreshReleases()
         testOzRecV2EraAndLanguageBalance()
         testMultiDeviceSyncArchitecture()
     }
@@ -185,22 +186,22 @@ enum DiscoveryCoverageTests {
             allLive: channels, liveCategories: categories, favourites: saved, customLists: [list],
             recentChannelIDs: ["42", "hidden", "kids"], hiddenCategoryKeys: hidden, kidsMode: false
         )
-        precondition(pills.map(\.kind) == [.recentlyPlayed, .favourites, .categories, .customList(id: list.id)],
-                     "Show Recently Played, Favourites, Categories, and user Custom Lists when both are populated")
+        precondition(pills.map(\.kind) == [.categories, .favourites, .recentlyPlayed, .allChannels, .customList(id: list.id)],
+                     "Open Live on Categories while keeping Favourites, Recently Played, All Channels, and custom lists accessible")
 
         let dayOnePills = LiveBroadcastDeskEngine.buildPills(
             allLive: channels, liveCategories: categories, favourites: [], customLists: [],
             recentChannelIDs: [], hiddenCategoryKeys: hidden, kidsMode: false
         )
-        precondition(dayOnePills.map(\.kind) == [.categories],
-                     "Hide empty Recently Played and Favourites on Day 1 so Live TV opens straight into Categories")
+        precondition(dayOnePills.map(\.kind) == [.categories, .allChannels],
+                     "Keep Categories and All Channels available on day one")
 
         let hiddenOnlyPills = LiveBroadcastDeskEngine.buildPills(
             allLive: channels, liveCategories: categories,
             favourites: [FavouriteEntry(section: .live, item: hiddenChannel, addedAt: .distantPast)],
             customLists: [], recentChannelIDs: ["hidden"], hiddenCategoryKeys: hidden, kidsMode: false
         )
-        precondition(hiddenOnlyPills.map(\.kind) == [.categories],
+        precondition(hiddenOnlyPills.map(\.kind) == [.categories, .allChannels],
                      "Hide Recently Played and Favourites when their only channels belong to hidden categories")
 
         func resolve(_ kind: LiveDeskPill.Kind, recent: [String] = ["42", "hidden", "kids"], favs: [FavouriteEntry] = saved, kidsOnly: Bool = false) -> [String] {
@@ -239,15 +240,18 @@ enum DiscoveryCoverageTests {
             "sports", allLive: channels, liveCategories: categories, hiddenCategoryKeys: hidden, kidsMode: false
         ).map(\.id) == ["stadium"])
 
-        // Top autoplay stageChannel must stay pinned across Categories / empty Favourites without playing hidden channels
-        precondition(LiveBroadcastDeskEngine.stageChannel(
-            preferredID: favourite.id, allLive: channels, liveCategories: categories,
-            favourites: [], lastChannelID: "42", hiddenCategoryKeys: hidden, kidsMode: false
-        ) == favourite, "Keep currently selected channel playing when switching to Categories or empty Favourites")
-        precondition(LiveBroadcastDeskEngine.stageChannel(
-            preferredID: hiddenChannel.id, allLive: channels, liveCategories: categories,
-            favourites: saved, lastChannelID: "42", hiddenCategoryKeys: hidden, kidsMode: false
-        ) == last, "Fall back to lastChannelID when preferred channel is hidden")
+        let uncategorized = (1...260).map { StreamItem(id: "ch-\($0)", name: "Channel \($0)") }
+        let adult = StreamItem(id: "adult", name: "Adult Network", categoryID: "adult")
+        let separator = StreamItem(id: "separator", name: "### News ###")
+        let allChannels = LiveBroadcastDeskEngine.channels(
+            for: pills.first { $0.kind == .allChannels }!, allLive: channels + uncategorized + [last, adult, separator],
+            liveCategories: categories + [categories[0]], favourites: [], customLists: [],
+            lastChannelID: nil, hiddenCategoryKeys: hidden, kidsMode: false, tasteProfile: .default
+        )
+        precondition(allChannels.map(\.id) == [kids.id, favourite.id, last.id] + uncategorized.map(\.id),
+                     "All Channels includes every allowed row, even without category or EPG metadata, without duplicate focus IDs")
+        precondition(resolve(.allChannels, kidsOnly: true) == [kids.id],
+                     "All Channels must not bypass Kids or hidden-category restrictions")
     }
 
     private static func testInSightAndSearch() {
@@ -309,6 +313,56 @@ enum DiscoveryCoverageTests {
                      "A liked actor who also directs should produce a single discovery tile")
         precondition(!ZeroQueryDiscoveryEngine.quickPromptTiles(tasteProfile: .default, kidsMode: true)
             .contains(where: { $0.id == "thriller" }), "Kids search should not suggest an adult-profile browse theme")
+        let expectedYear = String(Calendar.current.component(.year, from: .now))
+        precondition(prompts.contains(where: { $0.label == "\(expectedYear) Releases" && $0.query == expectedYear }),
+                     "Release-year discovery tile should track the current calendar year")
+    }
+
+    private static func testHomeFreshReleases() {
+        let art = URL(string: "https://example.com/poster.jpg")!
+        let cats = [
+            ProviderCategory(id: "en", name: "English Movies"),
+            ProviderCategory(id: "hidden", name: "Hidden Vault"),
+            ProviderCategory(id: "kids", name: "Kids & Family"),
+            ProviderCategory(id: "adult", name: "Adult 18+")
+        ]
+        let hidden = Set([HiddenCategories.key(section: .movies, categoryID: "hidden")])
+
+        // 1. Undated / M3U feeds must hide the shelf
+        let undated = (1...10).map { StreamItem(id: "u-\($0)", name: "Undated \($0)", categoryID: "en", artwork: art) }
+        precondition(HomeFreshReleases.items(in: .movies, from: undated, categories: cats, hiddenCategoryKeys: hidden, kidsMode: false).isEmpty,
+                     "Undated catalogs must not show New Movies")
+
+        // 2. Genuine dated items + duplicate 4K/FHD variants + hidden/adult/no-artwork + >500-item bulk re-upload day
+        let dayFresh = 1_750_000_000
+        let dayBulk = 1_760_000_000
+        var catalog: [StreamItem] = (1...6).map { i in
+            StreamItem(id: "m-\(i)", name: "EN | Feature \(i) 4K (2026)", categoryID: "en", artwork: art, addedTimestamp: dayFresh + i * 60)
+        }
+        // Duplicate FHD variant of Feature 6 (older timestamp -> must be deduplicated)
+        catalog.append(StreamItem(id: "m-6-dup", name: "EN | Feature 6 FHD (2026)", categoryID: "en", artwork: art, addedTimestamp: dayFresh + 10))
+        // Hidden, adult, and artwork-less items with newer timestamps (must be excluded)
+        catalog.append(StreamItem(id: "m-hid", name: "Secret Film", categoryID: "hidden", artwork: art, addedTimestamp: dayFresh + 999))
+        catalog.append(StreamItem(id: "m-adult", name: "Late Night", categoryID: "adult", artwork: art, addedTimestamp: dayFresh + 999))
+        catalog.append(StreamItem(id: "m-noart", name: "Blank Poster", categoryID: "en", artwork: nil, addedTimestamp: dayFresh + 999))
+        // Bulk re-upload spike: 505 items sharing the same newer day (must be skipped!)
+        catalog.append(contentsOf: (1...505).map { i in
+            StreamItem(id: "bulk-\(i)", name: "Bulk Sync \(i)", categoryID: "en", artwork: art, addedTimestamp: dayBulk + (i % 3600))
+        })
+
+        let fresh = HomeFreshReleases.items(in: .movies, from: catalog, categories: cats, hiddenCategoryKeys: hidden, kidsMode: false, limit: 16)
+        precondition(fresh.map(\.id) == ["m-6", "m-5", "m-4", "m-3", "m-2", "m-1"],
+                     "New Movies must exclude bulk re-upload days, hidden/adult/no-art items, and deduplicate 4K/FHD variants")
+
+        // 3. Kids mode requires >= 6 kids-safe items (otherwise hides the shelf)
+        precondition(HomeFreshReleases.items(in: .movies, from: catalog, categories: cats, hiddenCategoryKeys: hidden, kidsMode: true).isEmpty,
+                     "Kids mode must hide New Movies when fewer than 6 kids-safe dated titles exist")
+
+        let kidsCatalog = (1...6).map { i in
+            StreamItem(id: "k-\(i)", name: "Cartoon Adventure \(i)", categoryID: "kids", artwork: art, addedTimestamp: dayFresh + i * 60)
+        }
+        precondition(HomeFreshReleases.items(in: .movies, from: catalog + kidsCatalog, categories: cats, hiddenCategoryKeys: hidden, kidsMode: true).count == 6,
+                     "Kids mode should surface genuine kids-safe dated titles once at least 6 exist")
     }
 
     private static func testPlaybackEstimates() {
@@ -985,6 +1039,25 @@ enum DiscoveryCoverageTests {
                      "Already Watched item must stay at the end after cross-device history sync merge")
         precondition(!WatchHistory.continueWatching(from: syncedAfterManual.entries).contains(where: { $0.item.id == manualMovie.id }),
                      "Stale remote Continue Watching entry must NOT resurrect an Already Watched title into Up Next")
+
+        let alert = NewEpisodeAlert(seriesID: show.id, seriesName: show.name, knownEpisodeCount: 1, latestEpisodeCount: 2, detectedAt: t2)
+        let movieWithSameID = WatchHistoryEntry(section: .movies, item: show, episode: nil, seasonNumber: nil, positionSeconds: 200, durationSeconds: 3000, watchedAt: t2)
+        let staleUpNext = HomeUpNext(alerts: [alert], continueEntries: [], watchHistory: [movieWithSameID], findSeries: { _ in nil })
+        precondition(staleUpNext.isEmpty, "An alert without a series must not render an empty Up Next shelf or use a movie's matching ID.")
+        let resumeShow = WatchHistoryEntry(section: .series, item: show, episode: ep1, seasonNumber: "1", positionSeconds: 600, durationSeconds: 3000, watchedAt: t2)
+        let catalogUpNext = HomeUpNext(
+            alerts: [alert],
+            continueEntries: [resumeShow, movieWithSameID],
+            watchHistory: [],
+            findSeries: { $0 == show.id ? show : nil }
+        )
+        precondition(catalogUpNext.newEpisodes.first?.series == show && catalogUpNext.continueEntries == [movieWithSameID],
+                     "A renderable series alert replaces only that series' resume card.")
+        let cachedUpNext = HomeUpNext(
+            alerts: [alert], continueEntries: [resumeShow], watchHistory: [movieWithSameID, resumeShow], findSeries: { _ in nil }
+        )
+        precondition(cachedUpNext.newEpisodes.first?.series == show && cachedUpNext.continueEntries.isEmpty,
+                     "Series history can still render a valid alert while the catalog is loading.")
 
         // 9. HandoffPlaybackPayload preserves optional parent seriesItem and decodes legacy payloads cleanly
         let handoffWithSeries = HandoffPlaybackPayload(

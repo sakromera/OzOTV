@@ -231,14 +231,141 @@ nonisolated struct XMLTVChannelDescriptor: Codable, Equatable, Hashable, Sendabl
 nonisolated struct ParsedXMLTVFeed: Codable, Sendable {
     var programsByChannelID: [String: [EPGProgram]]
     var channels: [XMLTVChannelDescriptor]
+    var supplementalChannelIDs: Set<String>? = nil
+    var shiftedProgrammes: [String: [Int: [EPGProgram]]]? = nil
+    var refreshAfterByChannel: [String: Date]? = nil
 
     var isEmpty: Bool { programsByChannelID.isEmpty }
+
+    func needsNativeScheduleCheck(channelID: String, manualOverride: String?) -> Bool {
+        let manualID = manualOverride?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return manualID != channelID && supplementalChannelIDs?.contains(channelID) == true
+    }
+
+    func programmes(channelID: String, offsetMinutes: Int) -> [EPGProgram]? {
+        shiftedProgrammes?[channelID]?[offsetMinutes] ?? programsByChannelID[channelID]
+    }
+
+    func hasExpiredWindow(at reference: Date, for channelIDs: Set<String>? = nil) -> Bool {
+        guard let refreshAfterByChannel else { return false }
+        if let channelIDs {
+            return channelIDs.contains { id in refreshAfterByChannel[id].map { $0 <= reference } ?? false }
+        }
+        return refreshAfterByChannel.values.contains { $0 <= reference }
+    }
+}
+
+private nonisolated struct XMLTVProgrammeWindow {
+    struct Key: Hashable {
+        let channelID: String
+        let offsetMinutes: Int
+
+        func reference(from now: Date) -> Date {
+            now.addingTimeInterval(-Double(offsetMinutes) * 60)
+        }
+    }
+
+    enum Bucket: Equatable {
+        case archive, schedule
+    }
+
+    struct Slot {
+        let bucket: Bucket
+        let index: Int
+        let eviction: Bucket?
+    }
+
+    private var archive: [EPGProgram] = []
+    private var schedule: [EPGProgram] = []
+    private var latestStart: Date?
+
+    var chronological: [EPGProgram] { (archive + schedule).sorted { $0.start < $1.start } }
+
+    mutating func slot(start: Date, end: Date, now: Date, limit: Int) -> Slot? {
+        guard limit > 0 else { return nil }
+        latestStart = max(latestStart ?? start, start)
+        let bucket: Bucket = end <= now ? .archive : .schedule
+        let programmes = bucket == .archive ? archive : schedule
+        func isPreferred(over programme: EPGProgram) -> Bool {
+            if bucket == .archive {
+                return end == programme.end ? start > programme.start : end > programme.end
+            }
+            return start < programme.start
+        }
+
+        var eviction: Bucket?
+        if archive.count + schedule.count == limit {
+            // Each side can borrow unused slots, but the archive cannot crowd out Now and Next.
+            let archiveShare = limit / 3
+            let canReclaim = bucket == .archive ? archive.count < archiveShare : archive.count > archiveShare
+            if canReclaim {
+                eviction = bucket == .archive ? .schedule : .archive
+            } else {
+                guard let last = programmes.last, isPreferred(over: last) else { return nil }
+                eviction = bucket
+            }
+        }
+
+        let index = programmes.firstIndex(where: isPreferred) ?? programmes.endIndex
+        return Slot(bucket: bucket, index: index, eviction: eviction)
+    }
+
+    mutating func insert(_ programme: EPGProgram, at slot: Slot) {
+        switch slot.eviction {
+        case .archive: archive.removeLast()
+        case .schedule: schedule.removeLast()
+        case nil: break
+        }
+        switch slot.bucket {
+        case .archive: archive.insert(programme, at: slot.index)
+        case .schedule: schedule.insert(programme, at: slot.index)
+        }
+    }
+
+    func missingSuccessorStart(at now: Date) -> Date? {
+        guard let current = schedule.first, current.start <= now,
+              let latestStart, latestStart >= current.end,
+              !schedule.contains(where: { $0.start >= current.end }) else { return nil }
+        return current.end
+    }
+
+    mutating func keepRepairedSuccessor(_ programme: EPGProgram) {
+        guard let last = schedule.last, last.start < programme.start else { return }
+        if schedule.count > 1 {
+            schedule.removeLast()
+        } else if !archive.isEmpty {
+            archive.removeLast()
+        } else {
+            return
+        }
+        schedule.append(programme)
+    }
+
+    var expiresAt: Date? {
+        guard let latestStart, let last = schedule.last, latestStart > last.start else { return nil }
+        return schedule.map(\.end).max()
+    }
 }
 
 nonisolated enum XMLTVParser {
+    static let guideProgrammeLimit = 36
+
     private static func buildFeed(from delegate: XMLTVDelegate) -> ParsedXMLTVFeed {
-        let sorted = delegate.result.mapValues { list in
-            list.sorted { $0.start < $1.start }
+        var sorted: [String: [EPGProgram]] = [:]
+        var shifted: [String: [Int: [EPGProgram]]] = [:]
+        var refreshAfter: [String: Date] = [:]
+        for (key, window) in delegate.windows {
+            let programmes = window.chronological
+            guard !programmes.isEmpty else { continue }
+            if key.offsetMinutes == 0 {
+                sorted[key.channelID] = programmes
+            } else {
+                shifted[key.channelID, default: [:]][key.offsetMinutes] = programmes
+            }
+            if let expiry = window.expiresAt {
+                let wallReference = expiry.addingTimeInterval(Double(key.offsetMinutes) * 60)
+                refreshAfter[key.channelID] = min(refreshAfter[key.channelID] ?? wallReference, wallReference)
+            }
         }
         var descriptors: [XMLTVChannelDescriptor] = []
         descriptors.reserveCapacity(sorted.count)
@@ -256,11 +383,50 @@ nonisolated enum XMLTVParser {
         for key in sorted.keys where !seenIDs.contains(key) {
             descriptors.append(XMLTVChannelDescriptor(id: key, displayNames: [], iconURLString: nil))
         }
-        return ParsedXMLTVFeed(programsByChannelID: sorted, channels: descriptors)
+        return ParsedXMLTVFeed(
+            programsByChannelID: sorted, channels: descriptors,
+            shiftedProgrammes: shifted.isEmpty ? nil : shifted,
+            refreshAfterByChannel: refreshAfter.isEmpty ? nil : refreshAfter
+        )
+    }
+
+    private static func parseFeed(
+        maxProgramsPerChannel: Int,
+        now: Date,
+        channelOffsets: [String: Set<Int>],
+        makeParser: () -> XMLParser?
+    ) -> ParsedXMLTVFeed {
+        let empty = ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
+        guard maxProgramsPerChannel > 0, let parser = makeParser() else { return empty }
+        let delegate = XMLTVDelegate(maxPerChannel: maxProgramsPerChannel, now: now, channelOffsets: channelOffsets)
+        parser.delegate = delegate
+        parser.parse()
+        guard !Task.isCancelled else { return empty }
+
+        if maxProgramsPerChannel > 1 {
+            var missingStarts: [XMLTVProgrammeWindow.Key: Date] = [:]
+            for (key, window) in delegate.windows {
+                if let start = window.missingSuccessorStart(at: key.reference(from: now)) {
+                    missingStarts[key] = start
+                }
+            }
+            if !missingStarts.isEmpty, let repairParser = makeParser() {
+                let repair = XMLTVDelegate(maxPerChannel: 1, now: now, channelOffsets: channelOffsets, minimumStarts: missingStarts)
+                repairParser.delegate = repair
+                repairParser.parse()
+                guard !Task.isCancelled else { return empty }
+                for (key, window) in repair.windows {
+                    if let successor = window.chronological.first {
+                        delegate.windows[key]?.keepRepairedSuccessor(successor)
+                    }
+                }
+            }
+        }
+        return buildFeed(from: delegate)
     }
 
     /// Streams `.xml` or `.xml.gz` directly from disk in 64 KB chunks so large 50-150 MB custom XMLTV feeds never spike Apple TV RAM.
-    static func parseFeed(fromFile fileURL: URL, maxProgramsPerChannel: Int = 48, now: Date = .now) -> ParsedXMLTVFeed {
+    static func parseFeed(fromFile fileURL: URL, maxProgramsPerChannel: Int = 48, now: Date = .now, channelOffsets: [String: Set<Int>] = [:]) -> ParsedXMLTVFeed {
         guard let inHandle = try? FileHandle(forReadingFrom: fileURL) else {
             return ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
         }
@@ -288,16 +454,12 @@ nonisolated enum XMLTVParser {
             }
         }
 
-        let delegate = XMLTVDelegate(maxPerChannel: maxProgramsPerChannel, now: now)
-        guard let parser = XMLParser(contentsOf: xmlURL) else {
-            return ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
+        return parseFeed(maxProgramsPerChannel: maxProgramsPerChannel, now: now, channelOffsets: channelOffsets) {
+            XMLParser(contentsOf: xmlURL)
         }
-        parser.delegate = delegate
-        parser.parse()
-        return buildFeed(from: delegate)
     }
 
-    static func parseFeed(data: Data, maxProgramsPerChannel: Int = 48, now: Date = .now) -> ParsedXMLTVFeed {
+    static func parseFeed(data: Data, maxProgramsPerChannel: Int = 48, now: Date = .now, channelOffsets: [String: Set<Int>] = [:]) -> ParsedXMLTVFeed {
         guard !data.isEmpty else { return ParsedXMLTVFeed(programsByChannelID: [:], channels: []) }
         // Stream large gzipped archives (>1 MB compressed) through disk instead of inflating into heap RAM
         if isGzipped(data) && data.count > 1_048_576 {
@@ -305,7 +467,7 @@ nonisolated enum XMLTVParser {
                 .appendingPathComponent("ozotv-epg-src-\(UUID().uuidString).xml.gz")
             defer { try? FileManager.default.removeItem(at: tempGz) }
             if (try? data.write(to: tempGz, options: .atomic)) != nil {
-                return parseFeed(fromFile: tempGz, maxProgramsPerChannel: maxProgramsPerChannel, now: now)
+                return parseFeed(fromFile: tempGz, maxProgramsPerChannel: maxProgramsPerChannel, now: now, channelOffsets: channelOffsets)
             }
         }
         let xmlData: Data
@@ -317,11 +479,9 @@ nonisolated enum XMLTVParser {
         } else {
             xmlData = data
         }
-        let delegate = XMLTVDelegate(maxPerChannel: maxProgramsPerChannel, now: now)
-        let parser = XMLParser(data: xmlData)
-        parser.delegate = delegate
-        parser.parse()
-        return buildFeed(from: delegate)
+        return parseFeed(maxProgramsPerChannel: maxProgramsPerChannel, now: now, channelOffsets: channelOffsets) {
+            XMLParser(data: xmlData)
+        }
     }
 
     static func parse(data: Data, maxProgramsPerChannel: Int = 80, now: Date = .now) -> [String: [EPGProgram]] {
@@ -398,7 +558,7 @@ nonisolated enum XMLTVParser {
         var outBuffer = [UInt8](repeating: 0, count: chunkSize)
 
         while true {
-            guard let inChunk = try? inHandle.read(upToCount: chunkSize), !inChunk.isEmpty else {
+            guard !Task.isCancelled, let inChunk = try? inHandle.read(upToCount: chunkSize), !inChunk.isEmpty else {
                 return false
             }
             var reachedEnd = false
@@ -501,16 +661,22 @@ nonisolated enum XMLTVParser {
 
     private final class XMLTVDelegate: NSObject, XMLParserDelegate {
         let maxPerChannel: Int
-        var result: [String: [EPGProgram]] = [:]
+        var windows: [XMLTVProgrammeWindow.Key: XMLTVProgrammeWindow] = [:]
         var channelOrder: [String] = []
         var displayNamesByID: [String: [String]] = [:]
         var iconsByID: [String: String] = [:]
 
-        private var currentChannel: String?
+        private struct PendingProgramme {
+            let channel: String
+            let start: Date
+            let end: Date
+            let baseSlot: XMLTVProgrammeWindow.Slot?
+            let shiftedSlots: [(XMLTVProgrammeWindow.Key, XMLTVProgrammeWindow.Slot)]
+        }
+
+        private var currentProgramme: PendingProgramme?
         private var currentChannelDefID: String?
         private var currentDisplayName = ""
-        private var currentStart: Date?
-        private var currentEnd: Date?
         private var currentTitle = ""
         private var currentSubtitle = ""
         private var currentCategory = ""
@@ -518,13 +684,30 @@ nonisolated enum XMLTVParser {
         private var currentIsLive = false
         private var currentDesc = ""
         private var activeElement: String?
+        private let now: Date
         private let cutoffPast: Date
         private let cutoffFuture: Date
+        private let channelOffsets: [String: Set<Int>]
+        private let minimumStarts: [XMLTVProgrammeWindow.Key: Date]?
+        private let repairChannelIDs: Set<String>?
 
-        init(maxPerChannel: Int, now: Date) {
+        init(maxPerChannel: Int, now: Date, channelOffsets: [String: Set<Int>], minimumStarts: [XMLTVProgrammeWindow.Key: Date]? = nil) {
             self.maxPerChannel = maxPerChannel
+            self.now = now
+            self.channelOffsets = channelOffsets
+            self.minimumStarts = minimumStarts
+            self.repairChannelIDs = minimumStarts.map { Set($0.keys.map(\.channelID)) }
             cutoffPast = now.addingTimeInterval(-7 * 86400)
             cutoffFuture = now.addingTimeInterval(3 * 86400)
+        }
+
+        private func admit(_ key: XMLTVProgrammeWindow.Key, start: Date, end: Date) -> XMLTVProgrammeWindow.Slot? {
+            if let minimumStarts {
+                guard let minimum = minimumStarts[key], start >= minimum else { return nil }
+            }
+            return windows[key, default: XMLTVProgrammeWindow()].slot(
+                start: start, end: end, now: key.reference(from: now), limit: maxPerChannel
+            )
         }
 
         func parser(
@@ -534,6 +717,10 @@ nonisolated enum XMLTVParser {
             qualifiedName qName: String?,
             attributes attributeDict: [String: String] = [:]
         ) {
+            if Task.isCancelled {
+                parser.abortParsing()
+                return
+            }
             let lower = elementName.lowercased()
             if lower == "channel" {
                 if let cid = attributeDict["id"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !cid.isEmpty {
@@ -549,19 +736,23 @@ nonisolated enum XMLTVParser {
                     iconsByID[cid] = src
                 }
             } else if lower == "programme" {
-                // Early-reject out-of-window or already-capped programmes BEFORE accumulating child strings
-                if let rawChan = attributeDict["channel"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !rawChan.isEmpty,
+                // Skip text for entries that cannot improve the bounded window.
+                if let key = attributeDict["channel"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !key.isEmpty,
+                   repairChannelIDs?.contains(key) != false,
                    let start = attributeDict["start"].flatMap(XMLTVParser.parseDate),
                    let end = attributeDict["stop"].flatMap(XMLTVParser.parseDate),
                    end > start,
                    end >= cutoffPast,
                    start <= cutoffFuture {
-                    let key = rawChan.lowercased()
-                    if (result[key]?.count ?? 0) < maxPerChannel {
-                        currentChannel = key
-                        currentStart = start
-                        currentEnd = end
+                    let base = admit(.init(channelID: key, offsetMinutes: 0), start: start, end: end)
+                    let shifted: [(XMLTVProgrammeWindow.Key, XMLTVProgrammeWindow.Slot)] = channelOffsets[key]?.compactMap { minutes in
+                        let selection = XMLTVProgrammeWindow.Key(channelID: key, offsetMinutes: minutes)
+                        guard minutes != 0, let slot = admit(selection, start: start, end: end) else { return nil }
+                        return (selection, slot)
+                    } ?? []
+                    if base != nil || !shifted.isEmpty {
+                        currentProgramme = PendingProgramme(channel: key, start: start, end: end, baseSlot: base, shiftedSlots: shifted)
                         currentTitle = ""
                         currentSubtitle = ""
                         currentCategory = ""
@@ -571,10 +762,8 @@ nonisolated enum XMLTVParser {
                         return
                     }
                 }
-                currentChannel = nil
-                currentStart = nil
-                currentEnd = nil
-            } else if currentChannel != nil {
+                currentProgramme = nil
+            } else if currentProgramme != nil {
                 if lower == "title" || lower == "desc" || lower == "sub-title" || lower == "category" {
                     activeElement = lower
                 } else if lower == "icon", currentProgIcon == nil,
@@ -623,9 +812,7 @@ nonisolated enum XMLTVParser {
                 activeElement = nil
             } else if lower == "programme" {
                 defer {
-                    currentChannel = nil
-                    currentStart = nil
-                    currentEnd = nil
+                    currentProgramme = nil
                     currentTitle = ""
                     currentSubtitle = ""
                     currentCategory = ""
@@ -633,12 +820,9 @@ nonisolated enum XMLTVParser {
                     currentIsLive = false
                     currentDesc = ""
                 }
-                guard let key = currentChannel, !key.isEmpty,
-                      let start = currentStart,
-                      let end = currentEnd else { return }
+                guard let pending = currentProgramme else { return }
                 let title = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !title.isEmpty else { return }
-                if (result[key]?.count ?? 0) >= maxPerChannel { return }
                 let desc = currentDesc.trimmingCharacters(in: .whitespacesAndNewlines)
                 let sub = currentSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cat = currentCategory.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -647,17 +831,22 @@ nonisolated enum XMLTVParser {
                     || title.localizedCaseInsensitiveContains("(live)")
                     || title.localizedCaseInsensitiveContains("live:")
                 let program = EPGProgram(
-                    id: "\(key)-\(Int(start.timeIntervalSince1970))",
+                    id: "\(pending.channel)-\(Int(pending.start.timeIntervalSince1970))",
                     title: title,
                     description: desc,
-                    start: start,
-                    end: end,
+                    start: pending.start,
+                    end: pending.end,
                     subtitle: sub.isEmpty ? nil : sub,
                     category: cat.isEmpty ? nil : cat,
                     iconURLString: currentProgIcon,
                     isLiveBroadcast: liveFlag
                 )
-                result[key, default: []].append(program)
+                if let base = pending.baseSlot {
+                    windows[.init(channelID: pending.channel, offsetMinutes: 0), default: XMLTVProgrammeWindow()].insert(program, at: base)
+                }
+                for (key, slot) in pending.shiftedSlots {
+                    windows[key, default: XMLTVProgrammeWindow()].insert(program, at: slot)
+                }
             }
         }
     }
@@ -994,6 +1183,61 @@ nonisolated struct PublicEPGPack: Identifiable, Hashable, Sendable {
     let url: URL
 }
 
+nonisolated struct TVGuideOptions: Equatable, Sendable {
+    struct Source: Equatable, Sendable {
+        let url: URL
+        let isSupplemental: Bool
+    }
+
+    var isEnabled = false
+    var publicPackIDs: Set<String> = []
+    var manualChannelIDs: [String: String] = [:]
+
+    static func load(providerID: String, defaults: UserDefaults = .standard) -> Self {
+        let key = "ozotv.tvGuide.v1.\(providerID)"
+        return Self(
+            isEnabled: defaults.bool(forKey: "\(key).enabled"),
+            publicPackIDs: Set(defaults.stringArray(forKey: "\(key).packs") ?? []),
+            manualChannelIDs: defaults.dictionary(forKey: "\(key).matches") as? [String: String] ?? [:]
+        )
+    }
+
+    func save(providerID: String, defaults: UserDefaults = .standard) {
+        let key = "ozotv.tvGuide.v1.\(providerID)"
+        defaults.set(isEnabled, forKey: "\(key).enabled")
+        defaults.set(publicPackIDs.sorted(), forKey: "\(key).packs")
+        defaults.set(manualChannelIDs, forKey: "\(key).matches")
+    }
+
+    var selectedPacks: [PublicEPGPack] {
+        PublicEPGPackCatalog.allPacks.filter { publicPackIDs.contains($0.id) }
+    }
+
+    func sources(for credentials: ProviderCredentials, embeddedURL: URL?) -> [Source] {
+        guard isEnabled else { return [] }
+        let clean = credentials.normalized
+        let primary: [URL]
+        if !clean.xmltvURL.isEmpty {
+            primary = PublicEPGPackCatalog.parseCustomURLs(from: clean.xmltvURL)
+        } else if clean.isM3U, let embeddedURL, ["http", "https"].contains(embeddedURL.scheme?.lowercased() ?? "") {
+            primary = [embeddedURL]
+        } else {
+            primary = EPGChannelMatcher.xtreamXMLTVURL(for: clean).map { [$0] } ?? []
+        }
+        let sources = primary.map { Source(url: $0, isSupplemental: false) }
+            + selectedPacks.map { Source(url: $0.url, isSupplemental: true) }
+        var seen: Set<URL> = []
+        return sources.filter { seen.insert($0.url).inserted }
+    }
+
+    static func cacheSignature(providerID: String, sources: [Source], offsetSignature: String = "") -> String {
+        // Do not reuse a cache built with fuzzy matches or implicit public feeds.
+        let input = ([providerID, offsetSignature] + sources.map { "\($0.isSupplemental):\($0.url.absoluteString)" }).joined(separator: "\n")
+        let digest = SHA256.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "tv-verified-1|\(digest)"
+    }
+}
+
 nonisolated enum PublicEPGPackCatalog {
     static let allPacks: [PublicEPGPack] = [
         PublicEPGPack(id: "bein-sports", title: "beIN Sports & Alkass", url: URL(string: "https://epgshare01.online/epgshare01/epg_ripper_BEIN1.xml.gz")!),
@@ -1281,29 +1525,58 @@ nonisolated enum ManualEPGOverrideStore {
         }
         return 0
     }
+
+    /// Removes provider-scoped direct `streamID` EPG overrides & offsets while keeping name-based `grp:` sibling keys intact.
+    /// Returns the number of direct provider keys removed.
+    @discardableResult
+    static func stripProviderDirectKeys(
+        defaults: UserDefaults = .standard,
+        cloud: NSUbiquitousKeyValueStore? = .default
+    ) -> Int {
+        let overrides = load(defaults: defaults, cloud: cloud)
+        let keptOverrides = overrides.filter { $0.key.hasPrefix("grp:") }
+        let removedOverrides = overrides.count - keptOverrides.count
+        if removedOverrides > 0 {
+            save(keptOverrides, defaults: defaults, cloud: cloud)
+        }
+
+        let offsets = loadOffsets(defaults: defaults, cloud: cloud)
+        let keptOffsets = offsets.filter { $0.key.hasPrefix("grp:") }
+        let removedOffsets = offsets.count - keptOffsets.count
+        if removedOffsets > 0 {
+            saveOffsets(keptOffsets, defaults: defaults, cloud: cloud)
+        }
+        return removedOverrides + removedOffsets
+    }
 }
 
 nonisolated struct SmartEPGDiskSnapshot: Codable, Sendable {
     var savedAt: Date
     var packSignature: String
     var feed: ParsedXMLTVFeed
+    var windowVersion: Int? = nil
 }
 
 nonisolated enum SmartEPGDiskCache {
     private static let fileName = "ozotv-smart-epg-v2.json"
+    private static let windowVersion = 1
     static let ttlSeconds: TimeInterval = 12 * 3600
 
     static func loadWithMetadata(
         expectedSignature: String,
         directory: URL? = nil,
-        now: Date = .now
+        now: Date = .now,
+        scheduleReference: Date? = nil,
+        guideChannelIDs: Set<String>? = nil
     ) -> (feed: ParsedXMLTVFeed, savedAt: Date)? {
         let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
         guard let url = base?.appendingPathComponent(fileName),
               let data = try? Data(contentsOf: url),
               let snap = try? JSONDecoder().decode(SmartEPGDiskSnapshot.self, from: data),
+              snap.windowVersion == windowVersion,
               snap.packSignature == expectedSignature,
               now.timeIntervalSince(snap.savedAt) < ttlSeconds,
+              !snap.feed.hasExpiredWindow(at: scheduleReference ?? now, for: guideChannelIDs),
               !snap.feed.isEmpty else {
             return nil
         }
@@ -1314,26 +1587,61 @@ nonisolated enum SmartEPGDiskCache {
         loadWithMetadata(expectedSignature: expectedSignature, directory: directory, now: now)?.feed
     }
 
-    static func save(feed: ParsedXMLTVFeed, signature: String, directory: URL? = nil, now: Date = .now) {
+    static func save(feed: ParsedXMLTVFeed, signature: String, directory: URL? = nil, now: Date = .now, scheduleReference: Date? = nil) {
         guard !feed.isEmpty else { return }
         let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
         guard let url = base?.appendingPathComponent(fileName) else { return }
         // Prune cached window to [-12h, +36h] and max 36 entries/channel so disk cache stays compact (~1-3 MB)
-        let minEnd = now.addingTimeInterval(-12 * 3600)
-        let maxStart = now.addingTimeInterval(36 * 3600)
+        let reference = scheduleReference ?? now
+        var refreshAfter = feed.refreshAfterByChannel ?? [:]
+        func prune(_ progs: [EPGProgram], id: String, offset: Int) -> [EPGProgram] {
+            let anchor = reference.addingTimeInterval(-Double(offset) * 60)
+            let minEnd = anchor.addingTimeInterval(-12 * 3600)
+            let maxStart = anchor.addingTimeInterval(36 * 3600)
+            let inWindow = progs.filter { $0.end >= minEnd && $0.start <= maxStart }
+            let limit = XMLTVParser.guideProgrammeLimit
+            guard inWindow.count > limit else { return inWindow }
+            var window = XMLTVProgrammeWindow()
+            for programme in inWindow {
+                if let slot = window.slot(start: programme.start, end: programme.end, now: anchor, limit: limit) {
+                    window.insert(programme, at: slot)
+                }
+            }
+            if let cutoff = window.missingSuccessorStart(at: anchor),
+               let next = inWindow.filter({ $0.start >= cutoff }).min(by: { $0.start < $1.start }) {
+                window.keepRepairedSuccessor(next)
+            }
+            if let expiration = window.expiresAt {
+                let wallReference = expiration.addingTimeInterval(Double(offset) * 60)
+                refreshAfter[id] = min(refreshAfter[id] ?? wallReference, wallReference)
+            }
+            return window.chronological
+        }
+
         var prunedPrograms: [String: [EPGProgram]] = [:]
-        prunedPrograms.reserveCapacity(feed.programsByChannelID.count)
-        for (cid, progs) in feed.programsByChannelID {
-            let kept = Array(progs.filter { $0.end >= minEnd && $0.start <= maxStart }.prefix(36))
+        var prunedShifts: [String: [Int: [EPGProgram]]] = [:]
+        for (id, programmes) in feed.programsByChannelID {
+            let kept = prune(programmes, id: id, offset: 0)
             if !kept.isEmpty {
-                prunedPrograms[cid] = kept
+                prunedPrograms[id] = kept
+                for (offset, alternative) in feed.shiftedProgrammes?[id] ?? [:] {
+                    let shifted = prune(alternative, id: id, offset: offset)
+                    if !shifted.isEmpty { prunedShifts[id, default: [:]][offset] = shifted }
+                }
             }
         }
         let prunedChannels = feed.channels.filter { prunedPrograms[$0.id] != nil }
         let snapshot = SmartEPGDiskSnapshot(
             savedAt: now,
             packSignature: signature,
-            feed: ParsedXMLTVFeed(programsByChannelID: prunedPrograms, channels: prunedChannels)
+            feed: ParsedXMLTVFeed(
+                programsByChannelID: prunedPrograms,
+                channels: prunedChannels,
+                supplementalChannelIDs: feed.supplementalChannelIDs?.intersection(prunedPrograms.keys),
+                shiftedProgrammes: prunedShifts.isEmpty ? nil : prunedShifts,
+                refreshAfterByChannel: refreshAfter.filter { prunedPrograms[$0.key] != nil }
+            ),
+            windowVersion: windowVersion
         )
         if let data = try? JSONEncoder().encode(snapshot) {
             try? data.write(to: url, options: .atomic)
@@ -1349,23 +1657,31 @@ nonisolated enum SmartEPGLinker {
     }
 
     /// Merges multiple `ParsedXMLTVFeed` packs, preferring the feed with richer schedule coverage on ID collisions.
-    static func mergeFeeds(_ feeds: [ParsedXMLTVFeed]) -> ParsedXMLTVFeed {
+    static func mergeFeeds(_ feeds: [ParsedXMLTVFeed], preserveSourcePriority: Bool = false) -> ParsedXMLTVFeed {
         var mergedPrograms: [String: [EPGProgram]] = [:]
+        var supplementalIDs: Set<String> = []
+        var shifted: [String: [Int: [EPGProgram]]] = [:]
+        var refreshAfter: [String: Date] = [:]
         var descriptorsByID: [String: XMLTVChannelDescriptor] = [:]
         var order: [String] = []
 
         for feed in feeds {
             for (cid, progs) in feed.programsByChannelID where !progs.isEmpty {
-                if let existing = mergedPrograms[cid] {
-                    if progs.count > existing.count {
-                        mergedPrograms[cid] = progs
-                    }
+                if let existing = mergedPrograms[cid], preserveSourcePriority || progs.count <= existing.count {
+                    continue
+                }
+                mergedPrograms[cid] = progs
+                shifted[cid] = feed.shiftedProgrammes?[cid]
+                refreshAfter[cid] = feed.refreshAfterByChannel?[cid]
+                if feed.supplementalChannelIDs?.contains(cid) == true {
+                    supplementalIDs.insert(cid)
                 } else {
-                    mergedPrograms[cid] = progs
+                    supplementalIDs.remove(cid)
                 }
             }
             for ch in feed.channels {
                 if var existing = descriptorsByID[ch.id] {
+                    if preserveSourcePriority { continue }
                     for dn in ch.displayNames where !existing.displayNames.contains(dn) {
                         existing.displayNames.append(dn)
                     }
@@ -1381,7 +1697,41 @@ nonisolated enum SmartEPGLinker {
             guard mergedPrograms[id] != nil else { return nil }
             return descriptorsByID[id]
         }
-        return ParsedXMLTVFeed(programsByChannelID: mergedPrograms, channels: finalChannels)
+        return ParsedXMLTVFeed(
+            programsByChannelID: mergedPrograms,
+            channels: finalChannels,
+            supplementalChannelIDs: supplementalIDs.isEmpty ? nil : supplementalIDs,
+            shiftedProgrammes: shifted.isEmpty ? nil : shifted,
+            refreshAfterByChannel: refreshAfter.isEmpty ? nil : refreshAfter
+        )
+    }
+
+    static func exactChannelID(
+        for item: StreamItem,
+        in programs: [String: [EPGProgram]],
+        manualOverride: String? = nil
+    ) -> String? {
+        func availableID(_ raw: String?) -> String? {
+            guard let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  programs[id]?.isEmpty == false else { return nil }
+            return id
+        }
+        return availableID(manualOverride) ?? availableID(item.epgChannelID)
+    }
+
+    static func linkExactChannels(
+        _ streams: [StreamItem],
+        in feed: ParsedXMLTVFeed,
+        manualOverrides: [String: String]
+    ) -> [String: String] {
+        var links: [String: String] = [:]
+        for stream in streams {
+            if let id = exactChannelID(for: stream, in: feed.programsByChannelID, manualOverride: manualOverrides[stream.id]),
+               !LiveChannelCleaner.isSeparatorOrPlaceholder(stream.name) {
+                links[stream.id] = id
+            }
+        }
+        return links
     }
 
     /// Links an entire Live TV catalog (`stream.id -> epgChannelID`) in a single fast background pass.
@@ -1774,6 +2124,10 @@ nonisolated enum ProgramReminderStore {
         let trimmed = Array(reminders.prefix(40))
         guard let data = try? JSONEncoder().encode(trimmed) else { return }
         defaults.set(data, forKey: key)
+    }
+
+    static func clearAll(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
     }
 }
 
@@ -2789,6 +3143,9 @@ nonisolated struct StreamDiagnosticsSnapshot: Equatable, Sendable {
     var droppedFrames: Int
     var lateFrames: Int
     var decoderMode: String
+    var playedAudioBuffers: UInt64 = 0
+    var lostAudioBuffers: UInt64 = 0
+    var selectedAudioTrack: String? = nil
 
     static let empty = StreamDiagnosticsSnapshot(
         resolution: "—",
@@ -2800,6 +3157,25 @@ nonisolated struct StreamDiagnosticsSnapshot: Equatable, Sendable {
         lateFrames: 0,
         decoderMode: "HW"
     )
+}
+
+nonisolated struct PlaybackDoctorTiming: Equatable, Sendable {
+    private let startedAt: TimeInterval
+    private(set) var firstPictureMilliseconds: Int?
+    private(set) var reconnects = 0
+
+    init(startedAt: TimeInterval = 0) {
+        self.startedAt = startedAt
+    }
+
+    mutating func recordPicture(displayedCount: UInt64, uptime: TimeInterval) {
+        guard displayedCount > 0, firstPictureMilliseconds == nil, startedAt > 0, uptime >= startedAt else { return }
+        firstPictureMilliseconds = Int(((uptime - startedAt) * 1000).rounded())
+    }
+
+    mutating func recordReconnect() {
+        reconnects += 1
+    }
 }
 
 nonisolated enum StreamDiagnosticsFormatter {
@@ -2863,6 +3239,82 @@ nonisolated enum StreamDiagnosticsFormatter {
 
 // MARK: - Multi-View Layout
 
+// Prototype for authorized, unencrypted MPEG-TS samples. Not connected to provider playback.
+nonisolated struct LiveRewindPrototype {
+    enum Failure: Error, Equatable {
+        case invalidBudget, invalidSegment, segmentExceedsBudget
+    }
+
+    struct Segment: Equatable, Sendable {
+        let sequence: Int
+        let duration: TimeInterval
+        let data: Data
+
+        var filename: String { "rewind-\(sequence).ts" }
+    }
+
+    struct Clip: Sendable {
+        let segments: [Segment]
+        let playlist: String
+    }
+
+    private let byteLimit: Int
+    private let timeLimit: TimeInterval
+    private var segments: [Segment] = []
+    private(set) var bufferedBytes = 0
+    private(set) var bufferedSeconds: TimeInterval = 0
+
+    init(byteLimit: Int, timeLimit: TimeInterval) throws {
+        guard byteLimit > 0, timeLimit.isFinite, timeLimit > 0, timeLimit <= 3600 else { throw Failure.invalidBudget }
+        self.byteLimit = byteLimit
+        self.timeLimit = timeLimit
+    }
+
+    mutating func append(_ segment: Segment) throws {
+        let size = segment.data.count
+        guard segment.sequence >= 0, segment.duration.isFinite, segment.duration > 0,
+              size >= 188, size.isMultiple(of: 188) else { throw Failure.invalidSegment }
+        guard size <= byteLimit, segment.duration <= timeLimit else { throw Failure.segmentExceedsBudget }
+        guard stride(from: 0, to: size, by: 188).allSatisfy({ segment.data[segment.data.startIndex + $0] == 0x47 }) else {
+            throw Failure.invalidSegment
+        }
+
+        if let latest = segments.last {
+            if segment.sequence <= latest.sequence { return }
+            if segment.sequence - latest.sequence != 1 {
+                segments.removeAll()
+                bufferedBytes = 0
+                bufferedSeconds = 0
+            }
+        }
+        while let oldest = segments.first,
+              size > byteLimit - bufferedBytes || bufferedSeconds + segment.duration > timeLimit {
+            segments.removeFirst()
+            bufferedBytes -= oldest.data.count
+            bufferedSeconds -= oldest.duration
+        }
+        segments.append(segment)
+        bufferedBytes += size
+        bufferedSeconds += segment.duration
+    }
+
+    func clip() -> Clip? {
+        guard let first = segments.first, let longest = segments.map(\.duration).max() else { return nil }
+        var lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            "#EXT-X-TARGETDURATION:\(Int(ceil(longest)))",
+            "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
+        ]
+        for segment in segments {
+            lines.append(String(format: "#EXTINF:%.3f,", locale: Locale(identifier: "en_US_POSIX"), segment.duration))
+            lines.append(segment.filename)
+        }
+        lines.append("#EXT-X-ENDLIST")
+        return Clip(segments: segments, playlist: lines.joined(separator: "\n") + "\n")
+    }
+}
+
 nonisolated enum MultiViewLayout: String, CaseIterable, Identifiable, Codable, Sendable {
     case sideBySide = "2 Channels"
     case mainPlusTwo = "1 + 2"
@@ -2881,6 +3333,15 @@ nonisolated enum MultiViewLayout: String, CaseIterable, Identifiable, Codable, S
         case .mainPlusTwo: return 3
         case .quad: return 4
         }
+    }
+
+    func playableSlotCount(providerLimit: Int?) -> Int {
+        guard let providerLimit, providerLimit > 0 else { return slotCount }
+        return min(providerLimit, slotCount)
+    }
+
+    func limited(to providerLimit: Int?) -> Self {
+        Self.forChannelCount(playableSlotCount(providerLimit: providerLimit))
     }
 }
 
@@ -3001,6 +3462,7 @@ nonisolated struct XtreamAccountInfo: Equatable, Sendable {
     var maxConnections: Int
     var activeConnections: Int
     var expirationDate: Date?
+    var reportedMaxConnections: Int? = nil
 
     private struct Envelope: Decodable {
         struct UserInfo: Decodable {
@@ -3039,14 +3501,15 @@ nonisolated struct XtreamAccountInfo: Equatable, Sendable {
     static func decode(from data: Data) -> XtreamAccountInfo? {
         guard let env = try? JSONDecoder().decode(Envelope.self, from: data),
               let info = env.userInfo else { return nil }
-        let maxConn = max(Int(info.maxConnections ?? "") ?? 1, 1)
+        let reportedMax = Int(info.maxConnections ?? "").flatMap { $0 > 0 ? $0 : nil }
         let active = Int(info.activeCons ?? "") ?? 0
         let exp = info.expDate.flatMap(Double.init).map(Date.init(timeIntervalSince1970:))
         return XtreamAccountInfo(
             status: info.status ?? "Active",
-            maxConnections: maxConn,
+            maxConnections: reportedMax ?? 1,
             activeConnections: active,
-            expirationDate: exp
+            expirationDate: exp,
+            reportedMaxConnections: reportedMax
         )
     }
 }

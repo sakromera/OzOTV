@@ -3,7 +3,10 @@ package com.ozotv.byd
 import com.ozotv.byd.data.DemoCatalog
 import com.ozotv.byd.data.PhonePairingServer
 import com.ozotv.byd.model.AppSettings
+import com.ozotv.byd.model.ProviderProfile
 import com.ozotv.byd.model.ProviderSourceType
+import com.ozotv.byd.model.VehicleGear
+import com.ozotv.byd.model.VehiclePlaybackMode
 import com.ozotv.byd.state.OzOTVUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +34,30 @@ class PairingAndDemoTest {
         assertEquals(ProviderSourceType.M3U, m3u!!.sourceType)
         assertEquals("https://example.com/list.m3u8", m3u.m3uUrl)
         assertTrue(m3u.isValid)
+    }
+
+    @Test
+    fun migratesManualAndPairedDuplicatesWithoutChangingActiveSelection() {
+        val manual = ProviderProfile("manual", "Home", ProviderSourceType.XTREAM, "https://example.com", "viewer", "pass")
+        val paired = PhonePairingServer.parseFormBody(
+            "mode=xtream&name=Home&server=+HTTPS%3A%2F%2FEXAMPLE.com%3A443%2F+&username=+viewer+&password=pass"
+        )!!
+        val other = manual.copy(id = "other-login", username = "Viewer")
+        val http = manual.copy(id = "http-only", server = "http://example.com")
+        assertEquals(listOf(paired, other, http), ProviderProfile.migrateSaved(listOf(manual, paired, other, http), paired.id))
+        assertNotNull(ProviderProfile.saveError(paired, null, listOf(manual)))
+        assertEquals(null, ProviderProfile.saveError(other, null, listOf(manual)))
+    }
+
+    @Test
+    fun validatesEditsAndKeepsCaseSensitivePlaylistsDistinct() {
+        val original = ProviderProfile("saved", "Home", ProviderSourceType.M3U, m3uUrl = "https://example.com/Playlist.m3u?key=A")
+        val other = original.copy(id = "other", m3uUrl = "https://example.com/playlist.m3u?key=A")
+        assertEquals(listOf(original, other), ProviderProfile.migrateSaved(listOf(original, other), null))
+        val malformed = original.copy(m3uUrl = "https://")
+        assertNotNull(ProviderProfile.saveError(malformed, original, listOf(original)))
+        assertNotNull(ProviderProfile.saveError(other, original, listOf(original, other)))
+        assertEquals(null, ProviderProfile.saveError(other.copy(m3uUrl = "https://example.com/new.m3u"), original, listOf(original, other)))
     }
 
     @Test
@@ -64,5 +91,21 @@ class PairingAndDemoTest {
 
         val carForcedOff = OzOTVUiState(isCarHardware = true, settings = AppSettings(carModeEnabled = false))
         assertFalse(carForcedOff.isCarModeEffective)
+    }
+
+    @Test
+    fun videoRequiresVerifiedParkAndDriveAudioCanBeTurnedOff() {
+        val car = OzOTVUiState(isCarHardware = true, parkedConfirmed = true, settings = AppSettings(carModeEnabled = false))
+        assertEquals(VehiclePlaybackMode.AUDIO_ONLY, car.vehiclePlaybackMode)
+
+        val parked = car.copy(vehicleGear = VehicleGear.fromDiLink5(1))
+        assertEquals(VehiclePlaybackMode.VIDEO, parked.vehiclePlaybackMode)
+        val drive = parked.copy(vehicleGear = VehicleGear.fromDiLink5(4))
+        assertEquals(VehiclePlaybackMode.AUDIO_ONLY, drive.vehiclePlaybackMode)
+        val audioOff = drive.copy(settings = drive.settings.copy(automaticDriveAudio = false))
+        assertEquals(VehiclePlaybackMode.PAUSED, audioOff.vehiclePlaybackMode)
+        assertEquals(VehiclePlaybackMode.PAUSED, audioOff.copy(vehicleGear = VehicleGear.fromDiLink5(-1)).vehiclePlaybackMode)
+        assertEquals(VehiclePlaybackMode.VIDEO, audioOff.copy(vehicleGear = VehicleGear.PARK).vehiclePlaybackMode)
+        assertEquals(VehiclePlaybackMode.VIDEO, OzOTVUiState().vehiclePlaybackMode)
     }
 }

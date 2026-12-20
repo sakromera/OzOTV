@@ -84,6 +84,13 @@ object XtreamUrlResolver {
             .toString()
     }
 
+    fun resolveXtreamLiveHlsFallback(item: StreamItem, provider: ProviderProfile): String? {
+        if (provider.sourceType != ProviderSourceType.XTREAM || !item.directSource.isNullOrBlank() ||
+            item.containerExtension.equals("m3u8", ignoreCase = true)
+        ) return null
+        return resolvePlaybackUrl(item.copy(containerExtension = "m3u8"), LibrarySection.LIVE, provider)
+    }
+
     fun parseArtworkUrl(raw: String?, isBackdrop: Boolean = false): String? {
         val trimmed = raw?.trim() ?: return null
         if (trimmed.isEmpty() || trimmed.equals("n/a", true) || trimmed.equals("null", true) || trimmed == "0") {
@@ -143,6 +150,10 @@ class XtreamClient(
         val parsed = executeStream(url) { stream ->
             M3UParser.parse(stream.bufferedReader(Charsets.UTF_8))
         }
+        // Reject non-playlist responses (e.g. 200 OK HTML login/error pages) while staying 100% streaming and supporting lowercase/URL-only playlists.
+        if (parsed.live.isEmpty() && parsed.movies.isEmpty() && parsed.series.isEmpty()) {
+            throw IOException("Playlist contains no playable streams")
+        }
         return LoadedLibraryPayload(
             items = mapOf(
                 LibrarySection.LIVE to parsed.live,
@@ -158,10 +169,11 @@ class XtreamClient(
     }
 
     private suspend fun loadXtream(provider: ProviderProfile): LoadedLibraryPayload = coroutineScope {
+        // Validate credentials before committing any catalog so 200 OK auth failures roll back instead of clearing the library.
+        val accountInfo = fetchAccountInfo(provider)
         val liveCatsDeferred = async { fetchCategoriesStreaming(provider, "get_live_categories") }
         val movieCatsDeferred = async { fetchCategoriesStreaming(provider, "get_vod_categories") }
         val seriesCatsDeferred = async { fetchCategoriesStreaming(provider, "get_series_categories") }
-        val accountDeferred = async { runCatching { fetchAccountInfo(provider) }.getOrNull() }
 
         // Stream-parse the 3 potentially huge catalogs sequentially to keep peak heap low on BYD head units.
         val liveItems = fetchStreamsStreaming(provider, "get_live_streams")
@@ -179,7 +191,7 @@ class XtreamClient(
                 LibrarySection.MOVIES to movieCatsDeferred.await(),
                 LibrarySection.SERIES to seriesCatsDeferred.await()
             ),
-            accountInfo = accountDeferred.await()
+            accountInfo = accountInfo
         )
     }
 
@@ -263,9 +275,12 @@ class XtreamClient(
         }
 
     private fun fetchAccountInfo(provider: ProviderProfile): AccountInfo? {
-        val url = buildApiUrl(provider, action = null) ?: return null
+        val url = buildApiUrl(provider, action = null) ?: throw IOException("Invalid Xtream server URL")
         val root = json.parseToJsonElement(fetchText(url)).jsonObject
-        val userInfo = root["user_info"] as? JsonObject ?: return null
+        val userInfo = root["user_info"] as? JsonObject ?: throw IOException("Invalid Xtream account response")
+        if (userInfo.intVal("auth") == 0) {
+            throw IOException("Provider authentication failed")
+        }
         return AccountInfo(
             status = userInfo.str("status") ?: "Active",
             expDateEpochSec = userInfo.longVal("exp_date"),
@@ -319,7 +334,9 @@ class XtreamClient(
             val seenIds = HashSet<String>(256)
             JsonReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                 reader.isLenient = true
-                if (reader.peek() != JsonToken.BEGIN_ARRAY) return@executeStream emptyList()
+                if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+                    throw IOException("Unexpected Xtream response for $action")
+                }
                 reader.beginArray()
                 var dupCounter = 0
                 while (reader.hasNext()) {

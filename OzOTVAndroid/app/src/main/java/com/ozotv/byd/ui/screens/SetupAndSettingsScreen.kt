@@ -12,23 +12,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCode2
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,11 +39,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.ozotv.byd.data.DemoCatalog
-import com.ozotv.byd.data.XtreamUrlResolver
 import com.ozotv.byd.model.LowDataMode
 import com.ozotv.byd.model.OzAccentTheme
 import com.ozotv.byd.model.ProviderProfile
 import com.ozotv.byd.model.ProviderSourceType
+import com.ozotv.byd.model.VehicleGear
 import com.ozotv.byd.state.OzOTVUiState
 import com.ozotv.byd.state.OzOTVViewModel
 import com.ozotv.byd.ui.components.CarChip
@@ -51,7 +51,8 @@ import com.ozotv.byd.ui.components.CarPrimaryButton
 import com.ozotv.byd.ui.components.CarSecondaryButton
 import com.ozotv.byd.ui.components.QrCodeView
 import com.ozotv.byd.ui.theme.LocalOzPalette
-import java.util.UUID
+
+private data class ProviderConfirmation(val message: String, val button: String, val confirm: () -> Unit)
 
 @Composable
 fun SetupAndSettingsScreen(
@@ -59,17 +60,159 @@ fun SetupAndSettingsScreen(
     viewModel: OzOTVViewModel
 ) {
     val palette = LocalOzPalette.current
-    var addMode by remember { mutableStateOf(ProviderSourceType.XTREAM) }
-    var displayName by remember { mutableStateOf("") }
-    var server by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var m3uUrl by remember { mutableStateOf("") }
     var pinDraft by remember(state.settings.parentalPin) { mutableStateOf(state.settings.parentalPin) }
+    var draft by remember { mutableStateOf<ProviderProfile?>(null) }
+    var original by remember { mutableStateOf<ProviderProfile?>(null) }
     var formError by remember { mutableStateOf<String?>(null) }
+    var confirmation by remember { mutableStateOf<ProviderConfirmation?>(null) }
+    var confirmDisableDriveAudio by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    val savedProviders = state.providers.filter { it.sourceType != ProviderSourceType.DEMO }
+    fun labelFor(provider: ProviderProfile): String {
+        val label = provider.connectionLabel
+        val matches = savedProviders.filter { it.name == provider.name && it.connectionLabel == label }
+        return if (matches.size > 1) "$label · ${matches.indexOf(provider) + 1}" else label
+    }
+
+    LaunchedEffect(state.pairedProvider, draft == null, saving) {
+        if (draft == null && !saving) {
+            state.pairedProvider?.let {
+                original = null
+                draft = it
+                formError = null
+                viewModel.clearPairedProvider()
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose { viewModel.stopPhonePairing() }
+    }
+
+    if (confirmDisableDriveAudio) {
+        AlertDialog(
+            onDismissRequest = { confirmDisableDriveAudio = false },
+            title = { Text("Turn off automatic driving audio?") },
+            text = { Text("Playback will pause outside Park or when the gear cannot be verified. Video and Picture in Picture will still be blocked.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.setAutomaticDriveAudio(false)
+                    confirmDisableDriveAudio = false
+                }) { Text("Turn off") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDisableDriveAudio = false }) { Text("Cancel") } }
+        )
+    }
+
+    draft?.let { value ->
+        if (confirmation == null) {
+            val editing = original
+            val validation = ProviderProfile.saveError(value, editing, state.providers)
+            val button = if (editing == null) "Save & Connect" else "Save Changes"
+            val clean = value.copy(name = value.name.trim().ifEmpty { value.defaultName }).let { profile ->
+                if (profile.sourceType == ProviderSourceType.M3U) {
+                    profile.copy(server = "", username = "", password = "", m3uUrl = profile.m3uUrl.trim())
+                } else {
+                    profile.copy(server = profile.server.trim(), username = profile.username.trim(), m3uUrl = "")
+                }
+            }
+            fun update(profile: ProviderProfile) {
+                draft = profile
+                formError = null
+            }
+            fun close() {
+                draft = null
+                formError = null
+            }
+            fun save() {
+                saving = true
+                viewModel.saveProvider(clean, editing) { error ->
+                    saving = false
+                    formError = error
+                    if (error == null) close()
+                }
+            }
+            AlertDialog(
+                onDismissRequest = { if (!saving) close() },
+                title = { Text(if (editing == null) "Add Provider" else "Edit Provider") },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            if (editing == null) "Adding saves the connection and makes it active."
+                            else "Editing replaces the saved details. If this provider is active and its connection changed, OzOTV reconnects."
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CarChip("Xtream Codes", selected = value.sourceType == ProviderSourceType.XTREAM, onClick = {
+                                if (!saving) update(value.copy(sourceType = ProviderSourceType.XTREAM))
+                            })
+                            CarChip("M3U/M3U8", selected = value.sourceType == ProviderSourceType.M3U, onClick = {
+                                if (!saving) update(value.copy(sourceType = ProviderSourceType.M3U))
+                            })
+                        }
+                        OutlinedTextField(
+                            value.name, { update(value.copy(name = it)) }, modifier = Modifier.fillMaxWidth(),
+                            enabled = !saving, label = { Text("Display name (optional)") }, singleLine = true
+                        )
+                        if (value.sourceType == ProviderSourceType.XTREAM) {
+                            OutlinedTextField(
+                                value.server, { update(value.copy(server = it)) }, modifier = Modifier.fillMaxWidth(),
+                                enabled = !saving, label = { Text("Server URL") }, singleLine = true
+                            )
+                            OutlinedTextField(
+                                value.username, { update(value.copy(username = it)) }, modifier = Modifier.fillMaxWidth(),
+                                enabled = !saving, label = { Text("Username") }, singleLine = true
+                            )
+                            OutlinedTextField(
+                                value.password, { update(value.copy(password = it)) }, modifier = Modifier.fillMaxWidth(),
+                                enabled = !saving, label = { Text("Password") }, singleLine = true,
+                                visualTransformation = PasswordVisualTransformation()
+                            )
+                        } else {
+                            OutlinedTextField(
+                                value.m3uUrl, { update(value.copy(m3uUrl = it)) }, modifier = Modifier.fillMaxWidth(),
+                                enabled = !saving, label = { Text("Playlist URL") }, singleLine = true
+                            )
+                        }
+                        (validation ?: formError)?.let { Text(it, color = palette.danger) }
+                        if (saving) CircularProgressIndicator()
+                    }
+                },
+                confirmButton = {
+                    TextButton(enabled = validation == null && !saving && !state.isSwitchingProvider, onClick = {
+                        when {
+                            editing != null -> {
+                                val effect = if (editing.id == state.activeProvider.id && !clean.hasSameConnection(editing)) {
+                                    "OzOTV will connect with the new details."
+                                } else "The active provider will not change."
+                                confirmation = ProviderConfirmation(
+                                    "Replace the saved details for ${editing.name}?\n${labelFor(editing)}\n$effect", button, ::save
+                                )
+                            }
+                            savedProviders.isNotEmpty() -> confirmation = ProviderConfirmation(
+                                "This saves the new provider and uses it instead of ${state.activeProvider.name}.", button, ::save
+                            )
+                            else -> save()
+                        }
+                    }) { Text(button) }
+                },
+                dismissButton = { TextButton(onClick = ::close, enabled = !saving) { Text("Cancel") } }
+            )
+        }
+    }
+
+    confirmation?.let { action ->
+        AlertDialog(
+            onDismissRequest = { confirmation = null },
+            title = { Text("Confirm provider change") },
+            text = { Text(action.message) },
+            confirmButton = {
+                TextButton(onClick = { confirmation = null; action.confirm() }) { Text(action.button) }
+            },
+            dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } }
+        )
     }
 
     LazyColumn(
@@ -100,7 +243,7 @@ fun SetupAndSettingsScreen(
                     ) {
                         Text("Phone Quick Pairing (QR)", style = MaterialTheme.typography.titleLarge, color = palette.accent)
                         Text(
-                            "Skip typing long Xtream or M3U URLs on a TV, tablet, or car screen. Connect both devices to the same Wi-Fi/hotspot, scan the QR code, and send credentials straight from your phone.",
+                            "Connect both devices to the same Wi-Fi or hotspot, scan the code, then review and save the provider here.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary
                         )
@@ -156,168 +299,83 @@ fun SetupAndSettingsScreen(
                                 )
                             }
                         }
-                        CarSecondaryButton(
-                            text = "Refresh Library",
-                            icon = Icons.Rounded.Refresh,
+                        TextButton(
+                            enabled = !state.isSwitchingProvider,
                             onClick = { viewModel.loadLibrary(forceRefresh = true) }
-                        )
+                        ) { Text("Refresh Library") }
                     }
 
-                    state.providers.forEach { provider ->
+                    Text("A provider is your TV service login or playlist link. OzOTV uses it to load channels, movies, and shows.")
+                    if (savedProviders.isEmpty()) {
+                        Text("No providers saved yet. Add the login or playlist link from your TV service.")
+                    }
+                    CarPrimaryButton(
+                        text = "Add Provider",
+                        enabled = !state.isSwitchingProvider,
+                        onClick = {
+                            original = null
+                            formError = null
+                            draft = ProviderProfile("", "", ProviderSourceType.XTREAM)
+                        }
+                    )
+
+                    savedProviders.forEach { provider ->
                         val isActive = provider.id == state.activeProvider.id
                         Surface(
-                            onClick = { viewModel.selectProvider(provider) },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
                             color = if (isActive) palette.accentContainer.copy(alpha = 0.45f) else palette.surfaceElevated,
                             border = BorderStroke(1.dp, if (isActive) palette.accent else palette.border)
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(provider.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                    Text(
-                                        text = when (provider.sourceType) {
-                                            ProviderSourceType.DEMO -> "Built-in legal Apple HLS & Blender open films"
-                                            ProviderSourceType.XTREAM -> "Xtream · ${provider.server}"
-                                            ProviderSourceType.M3U -> "M3U · ${provider.m3uUrl}"
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = palette.textSecondary
-                                    )
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (isActive) {
-                                        Icon(Icons.Rounded.CheckCircle, contentDescription = "Active", tint = palette.accent)
+                                Text(provider.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Text(labelFor(provider), style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+                                if (isActive) Text("Active", color = palette.accent)
+                                Row {
+                                    if (!isActive) {
+                                        TextButton(enabled = !state.isSwitchingProvider, onClick = {
+                                            confirmation = ProviderConfirmation(
+                                                "Use ${provider.name} instead of ${state.activeProvider.name}?\n${labelFor(provider)}", "Use"
+                                            ) { viewModel.selectProvider(provider) }
+                                        }) { Text("Use") }
                                     }
-                                    if (provider.sourceType != ProviderSourceType.DEMO) {
-                                        IconButton(onClick = { viewModel.removeProvider(provider) }) {
-                                            Icon(Icons.Rounded.Delete, contentDescription = "Remove", tint = palette.danger)
+                                    TextButton(enabled = !state.isSwitchingProvider, onClick = {
+                                        original = provider
+                                        draft = provider
+                                        formError = null
+                                    }) { Text("Edit") }
+                                    TextButton(enabled = !state.isSwitchingProvider, onClick = {
+                                        val next = state.providers.firstOrNull { it.id != provider.id } ?: DemoCatalog.demoProvider
+                                        val shared = savedProviders.any { it.id != provider.id && it.accountKey == provider.accountKey }
+                                        val deletion = if (shared) {
+                                            "This deletes the saved connection. The cached library and profile data shared with another saved provider will be kept."
+                                        } else {
+                                            "This deletes its saved connection, cached library, and its data for every profile, including favourites, Watch Later, and watch history."
                                         }
-                                    }
+                                        val effect = if (!isActive) {
+                                            "The active provider will not change."
+                                        } else if (next.sourceType == ProviderSourceType.DEMO) {
+                                            "OzOTV will switch to Demo Streams."
+                                        } else {
+                                            "OzOTV will switch to ${next.name}, or to Demo Streams if it can’t connect."
+                                        }
+                                        confirmation = ProviderConfirmation(
+                                            "Remove ${provider.name}?\n${labelFor(provider)}\n$deletion $effect",
+                                            "Remove"
+                                        ) { viewModel.removeProvider(provider) }
+                                    }) { Text("Remove", color = palette.danger) }
                                 }
                             }
                         }
                     }
-                }
-            }
-        }
-
-        // 3. Add Xtream or M3U Manually
-        item {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp),
-                color = palette.surface,
-                border = BorderStroke(1.dp, palette.border)
-            ) {
-                Column(
-                    modifier = Modifier.padding(22.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Text("Add Provider Manually", style = MaterialTheme.typography.titleLarge)
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        CarChip(
-                            label = "Xtream Codes",
-                            selected = addMode == ProviderSourceType.XTREAM,
-                            onClick = { addMode = ProviderSourceType.XTREAM; formError = null }
-                        )
-                        CarChip(
-                            label = "M3U / M3U8 URL",
-                            selected = addMode == ProviderSourceType.M3U,
-                            onClick = { addMode = ProviderSourceType.M3U; formError = null }
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = displayName,
-                        onValueChange = { displayName = it },
-                        label = { Text("Display Name (optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (addMode == ProviderSourceType.XTREAM) {
-                        OutlinedTextField(
-                            value = server,
-                            onValueChange = { server = it },
-                            label = { Text("Server URL (e.g. http://provider.example:8080)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedTextField(
-                                value = username,
-                                onValueChange = { username = it },
-                                label = { Text("Username") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = password,
-                                onValueChange = { password = it },
-                                label = { Text("Password") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    } else {
-                        OutlinedTextField(
-                            value = m3uUrl,
-                            onValueChange = { m3uUrl = it },
-                            label = { Text("M3U / M3U8 Playlist URL") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
-                    if (formError != null) {
-                        Text(formError!!, color = palette.danger, style = MaterialTheme.typography.bodyMedium)
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        CarPrimaryButton(
-                            text = "Connect & Save",
-                            icon = Icons.Rounded.PlayArrow,
-                            onClick = {
-                                val profile = if (addMode == ProviderSourceType.XTREAM) {
-                                    val cleanServer = XtreamUrlResolver.normalizeServer(server)
-                                    ProviderProfile(
-                                        id = "provider-${UUID.randomUUID().toString().take(8)}",
-                                        name = displayName.trim().ifEmpty {
-                                            cleanServer.removePrefix("https://").removePrefix("http://").substringBefore("/")
-                                        }.ifEmpty { "Xtream Provider" },
-                                        sourceType = ProviderSourceType.XTREAM,
-                                        server = cleanServer,
-                                        username = username.trim(),
-                                        password = password.trim()
-                                    )
-                                } else {
-                                    ProviderProfile(
-                                        id = "provider-${UUID.randomUUID().toString().take(8)}",
-                                        name = displayName.trim().ifEmpty { "M3U Playlist" },
-                                        sourceType = ProviderSourceType.M3U,
-                                        m3uUrl = m3uUrl.trim()
-                                    )
-                                }
-                                if (!profile.isValid) {
-                                    formError = "Please enter valid URL and credentials."
-                                } else {
-                                    formError = null
-                                    viewModel.addOrUpdateProvider(profile)
-                                    displayName = ""; server = ""; username = ""; password = ""; m3uUrl = ""
-                                }
-                            }
-                        )
-                        CarSecondaryButton(
-                            text = "Try Demo Streams",
-                            onClick = { viewModel.selectProvider(DemoCatalog.demoProvider) }
-                        )
-                    }
+                    TextButton(enabled = !state.isSwitchingProvider && state.activeProvider.sourceType != ProviderSourceType.DEMO, onClick = {
+                        confirmation = ProviderConfirmation(
+                            "Use Demo Streams instead of ${state.activeProvider.name}? Your provider will stay saved.", "Use"
+                        ) { viewModel.selectProvider(DemoCatalog.demoProvider) }
+                    }) { Text(if (state.activeProvider.sourceType == ProviderSourceType.DEMO) "Demo Streams are active" else "Try Demo Streams") }
                 }
             }
         }
@@ -342,9 +400,9 @@ fun SetupAndSettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Car Mode (Parked Gate & Charging Timer)", style = MaterialTheme.typography.titleMedium)
+                            Text("Car Mode", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Auto-enabled on car head units (like BYD DiLink); off by default on phones, tablets & Android TV",
+                                "Shows car controls and the charging timer. Turning this off does not remove the Park requirement on car head units.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textSecondary
                             )
@@ -354,6 +412,31 @@ fun SetupAndSettingsScreen(
                             checked = state.isCarModeEffective,
                             onCheckedChange = { viewModel.setCarModeEnabled(it) }
                         )
+                    }
+
+                    if (state.isCarHardware) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Automatic audio-only while driving", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Keep listening outside Park. When off, playback pauses. Video and Picture in Picture require verified Park.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.textSecondary
+                                )
+                                if (state.vehicleGear == VehicleGear.UNKNOWN) {
+                                    Text(
+                                        "Gear unavailable on this device. OzOTV will not show video until it can verify Park.",
+                                        color = palette.warning,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = state.settings.automaticDriveAudio,
+                                onCheckedChange = { if (it) viewModel.setAutomaticDriveAudio(true) else confirmDisableDriveAudio = true }
+                            )
+                        }
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

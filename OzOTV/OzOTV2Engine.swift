@@ -539,6 +539,35 @@ nonisolated struct NewEpisodeAlert: Identifiable, Codable, Equatable, Hashable, 
     var newCount: Int { max(0, latestEpisodeCount - knownEpisodeCount) }
 }
 
+nonisolated struct HomeUpNext {
+    struct NewEpisode: Identifiable {
+        let alert: NewEpisodeAlert
+        let series: StreamItem
+        var id: String { alert.id }
+    }
+
+    let newEpisodes: [NewEpisode]
+    let continueEntries: [WatchHistoryEntry]
+    var isEmpty: Bool { newEpisodes.isEmpty && continueEntries.isEmpty }
+
+    init(
+        alerts: [NewEpisodeAlert],
+        continueEntries: [WatchHistoryEntry],
+        watchHistory: [WatchHistoryEntry],
+        findSeries: (String) -> StreamItem?
+    ) {
+        newEpisodes = alerts.compactMap { alert in
+            let series = findSeries(alert.seriesID)
+                ?? watchHistory.first { $0.section == .series && $0.item.id == alert.seriesID }?.item
+            return series.map { NewEpisode(alert: alert, series: $0) }
+        }
+        let featuredSeriesIDs = Set(newEpisodes.map(\.series.id))
+        self.continueEntries = continueEntries.filter {
+            $0.section != .series || !featuredSeriesIDs.contains($0.item.id)
+        }
+    }
+}
+
 nonisolated enum NewEpisodeRadarStore {
     private static let countsKey = "ozotv.seriesKnownEpCounts.v1"
     private static let alertsKey = "ozotv.newEpisodeAlerts.v1"
@@ -567,6 +596,11 @@ nonisolated enum NewEpisodeRadarStore {
     static func saveAlerts(_ alerts: [NewEpisodeAlert], profilePrefix: String = "", defaults: UserDefaults = .standard) {
         guard let data = try? JSONEncoder().encode(alerts) else { return }
         defaults.set(data, forKey: profilePrefix + alertsKey)
+    }
+
+    static func clearAll(profilePrefix: String = "", defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: profilePrefix + countsKey)
+        defaults.removeObject(forKey: profilePrefix + alertsKey)
     }
 
     static func evaluate(
@@ -1462,6 +1496,7 @@ nonisolated enum OzStorefrontEngine {
 
 nonisolated struct LiveDeskPill: Identifiable, Hashable, Sendable {
     enum Kind: Hashable, Sendable {
+        case allChannels
         case recentlyPlayed
         case favourites
         case categories
@@ -1475,8 +1510,14 @@ nonisolated struct LiveDeskPill: Identifiable, Hashable, Sendable {
 }
 
 nonisolated enum LiveBroadcastDeskEngine {
+    static let categoriesID = "categories"
+    static let allChannelsID = "all"
     private static let adultTokens = ["xxx", "adult", "18+", "+18", "porn", "erotic", "nsfw"]
     private static let kidsKeywords = ["kids", "cartoon", "disney", "nick", "baby", "spacetoon", "mbc3", "أطفال", "كرتون"]
+
+    private static func categoryNames(_ categories: [ProviderCategory]) -> [String: String] {
+        Dictionary(categories.map { ($0.id, $0.name.lowercased()) }, uniquingKeysWith: { first, _ in first })
+    }
 
     private static func isChannelAllowed(
         _ item: StreamItem,
@@ -1495,36 +1536,6 @@ nonisolated enum LiveBroadcastDeskEngine {
         return true
     }
 
-    /// Resolves the top autoplay channel across tab & inline-category switches so browsing Categories never interrupts playback.
-    static func stageChannel(
-        preferredID: String?,
-        allLive: [StreamItem],
-        liveCategories: [ProviderCategory],
-        favourites: [FavouriteEntry],
-        lastChannelID: String?,
-        hiddenCategoryKeys: Set<String>,
-        includeHidden: Bool = false,
-        kidsMode: Bool
-    ) -> StreamItem? {
-        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
-        func allowed(_ item: StreamItem) -> Bool {
-            isChannelAllowed(item, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: includeHidden, kidsMode: kidsMode)
-        }
-
-        if let preferredID,
-           let current = allLive.first(where: { ($0.id == preferredID || $0.streamID == preferredID) && allowed($0) }) {
-            return current
-        }
-        if let lastID = lastChannelID,
-           let last = allLive.first(where: { ($0.id == lastID || $0.streamID == lastID) && allowed($0) }) {
-            return last
-        }
-        if let firstFav = favourites.first(where: { $0.section == .live && allowed($0.item) })?.item {
-            return firstFav
-        }
-        return allLive.first(where: allowed)
-    }
-
     static func buildPills(
         allLive: [StreamItem] = [],
         liveCategories: [ProviderCategory],
@@ -1535,7 +1546,7 @@ nonisolated enum LiveBroadcastDeskEngine {
         hiddenCategoryKeys: Set<String>,
         kidsMode: Bool
     ) -> [LiveDeskPill] {
-        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
+        let catMap = categoryNames(liveCategories)
         func allowed(_ item: StreamItem) -> Bool {
             isChannelAllowed(item, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: false, kidsMode: kidsMode)
         }
@@ -1551,14 +1562,14 @@ nonisolated enum LiveBroadcastDeskEngine {
         }()
         let hasVisibleFavs = favourites.contains { $0.section == .live && allowed($0.item) }
 
-        var pills: [LiveDeskPill] = []
-        if hasVisibleRecent {
-            pills.append(LiveDeskPill(id: "recent", title: "Recently Played", icon: "clock.arrow.circlepath", kind: .recentlyPlayed))
-        }
+        var pills = [LiveDeskPill(id: categoriesID, title: "Categories", icon: "square.grid.2x2.fill", kind: .categories)]
         if hasVisibleFavs {
             pills.append(LiveDeskPill(id: "favs", title: "Favourites", icon: "heart.fill", kind: .favourites))
         }
-        pills.append(LiveDeskPill(id: "categories", title: "Categories", icon: "square.grid.2x2.fill", kind: .categories))
+        if hasVisibleRecent {
+            pills.append(LiveDeskPill(id: "recent", title: "Recently Played", icon: "clock.arrow.circlepath", kind: .recentlyPlayed))
+        }
+        pills.append(LiveDeskPill(id: allChannelsID, title: "All Channels", icon: "tv", kind: .allChannels))
         for list in customLists.prefix(4) {
             pills.append(LiveDeskPill(id: "list-\(list.id)", title: list.name, icon: "list.star", kind: .customList(id: list.id)))
         }
@@ -1579,14 +1590,16 @@ nonisolated enum LiveBroadcastDeskEngine {
             hiddenKeys: hiddenCategoryKeys,
             includeHidden: includeHidden
         )
-        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
+        let catMap = categoryNames(liveCategories)
         var kidsAllowedCatIDs: Set<String> = []
         if kidsMode {
             for ch in allLive where isChannelAllowed(ch, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: includeHidden, kidsMode: true) {
                 if let cid = ch.categoryID { kidsAllowedCatIDs.insert(cid) }
             }
         }
+        var seenIDs: Set<String> = []
         let filtered = base.filter { cat in
+            guard seenIDs.insert(cat.id).inserted else { return false }
             let lower = cat.name.lowercased()
             if adultTokens.contains(where: { lower.contains($0) }) { return false }
             if kidsMode {
@@ -1610,10 +1623,24 @@ nonisolated enum LiveBroadcastDeskEngine {
         includeHidden: Bool = false,
         kidsMode: Bool
     ) -> [StreamItem] {
-        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
+        let catMap = categoryNames(liveCategories)
         return allLive.filter { ch in
             ch.categoryID == categoryID
                 && isChannelAllowed(ch, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: includeHidden, kidsMode: kidsMode)
+        }
+    }
+
+    static func allChannels(
+        _ items: [StreamItem],
+        liveCategories: [ProviderCategory],
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool
+    ) -> [StreamItem] {
+        let names = categoryNames(liveCategories)
+        var seenIDs: Set<String> = []
+        return items.filter {
+            isChannelAllowed($0, catMap: names, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode)
+                && seenIDs.insert($0.id).inserted
         }
     }
 
@@ -1631,12 +1658,14 @@ nonisolated enum LiveBroadcastDeskEngine {
         limit: Int = 240
     ) -> [StreamItem] {
         _ = tasteProfile
-        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name.lowercased()) })
+        let catMap = categoryNames(liveCategories)
         func allowed(_ item: StreamItem) -> Bool {
             isChannelAllowed(item, catMap: catMap, hiddenCategoryKeys: hiddenCategoryKeys, includeHidden: false, kidsMode: kidsMode)
         }
 
         switch pill.kind {
+        case .allChannels:
+            return allChannels(allLive, liveCategories: liveCategories, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode)
         case .categories:
             // Flat M3U / single-folder fallback: skip an extra folder click when <= 1 visible category exists
             let visCats = visibleCategories(
@@ -2106,14 +2135,15 @@ nonisolated struct ZeroQueryPromptTile: Identifiable, Hashable, Sendable {
 
 nonisolated enum ZeroQueryDiscoveryEngine {
     static func quickPromptTiles(tasteProfile: TasteProfile, kidsMode: Bool) -> [ZeroQueryPromptTile] {
+        let currentYear = String(Calendar.current.component(.year, from: .now))
         var tiles: [ZeroQueryPromptTile] = kidsMode ? [
             ZeroQueryPromptTile(id: "disney", label: "Disney & Pixar", query: "Disney", icon: "sparkles", accentHex: "38BDF8"),
             ZeroQueryPromptTile(id: "cartoon", label: "Animation", query: "Animation", icon: "tv.and.mediabox", accentHex: "FB923C"),
             ZeroQueryPromptTile(id: "family", label: "Family Night", query: "Family", icon: "figure.and.child.holdinghands", accentHex: "22C55E"),
-            ZeroQueryPromptTile(id: "2025", label: "New Releases", query: "2025", icon: "calendar", accentHex: "A855F7")
+            ZeroQueryPromptTile(id: "year-\(currentYear)", label: "New Releases", query: currentYear, icon: "calendar", accentHex: "A855F7")
         ] : [
             ZeroQueryPromptTile(id: "4k", label: "4K Ultra HD", query: "4K", icon: "4k.tv.fill", accentHex: "38BDF8"),
-            ZeroQueryPromptTile(id: "2025", label: "2025 Releases", query: "2025", icon: "sparkles", accentHex: "A855F7"),
+            ZeroQueryPromptTile(id: "year-\(currentYear)", label: "\(currentYear) Releases", query: currentYear, icon: "sparkles", accentHex: "A855F7"),
             ZeroQueryPromptTile(id: "imax", label: "IMAX & Dolby", query: "IMAX", icon: "film.stack.fill", accentHex: "F59E0B"),
             ZeroQueryPromptTile(id: "sports", label: "Live Sports", query: "Sport", icon: "sportscourt.fill", accentHex: "22C55E"),
             ZeroQueryPromptTile(id: "thriller", label: "Thrillers", query: "Thriller", icon: "bolt.fill", accentHex: "EF4444"),
@@ -2144,6 +2174,88 @@ nonisolated enum ZeroQueryDiscoveryEngine {
 }
 
 // MARK: - EPG Live & Upcoming Program Search + VOD Cross-Link + "On Now" Shelves
+
+nonisolated struct MatchdaySchedule: Sendable {
+    struct ChannelSchedule: Sendable {
+        let channel: StreamItem
+        let programmes: [EPGProgram]
+    }
+
+    struct Feed: Identifiable, Sendable {
+        let channel: StreamItem
+        let programme: EPGProgram
+        var id: String { "\(channel.id)|\(programme.id)" }
+    }
+
+    struct Event: Identifiable, Sendable {
+        let id: String
+        let title: String
+        let kickoff: Date
+        var feeds: [Feed]
+    }
+
+    var live: [Event] = []
+    var upcoming: [Event] = []
+    var replays: [Feed] = []
+
+    var isEmpty: Bool { live.isEmpty && upcoming.isEmpty && replays.isEmpty }
+
+    func wallChannels(providerLimit: Int) -> [StreamItem] {
+        guard providerLimit >= 2 else { return [] }
+        var used: Set<String> = []
+        var channels: [StreamItem] = []
+        for event in live {
+            if let feed = event.feeds.first(where: { !used.contains($0.channel.id) }) {
+                used.insert(feed.channel.id)
+                channels.append(feed.channel)
+            }
+            if channels.count >= min(providerLimit, 4) { break }
+        }
+        return channels.count >= 2 ? channels : []
+    }
+
+    static func build(from schedules: [ChannelSchedule], now: Date = .now) -> Self {
+        let horizon = now.addingTimeInterval(24 * 3600)
+        var events: [String: Event] = [:]
+        var replayIDs: Set<String> = []
+        var result = Self()
+
+        for schedule in schedules {
+            if Task.isCancelled { return Self() }
+            for programme in schedule.programmes where programme.start <= horizon && programme.isSportsProgram {
+                let feed = Feed(channel: schedule.channel, programme: programme)
+                if programme.end <= now {
+                    if CatchUpURLBuilder.isEligible(programme, for: schedule.channel, now: now),
+                       replayIDs.insert(feed.id).inserted {
+                        result.replays.append(feed)
+                    }
+                    continue
+                }
+
+                let title = programme.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = title.lowercased()
+                let isSpecificMatch = [" vs ", " vs. ", " v ", " @ "].contains(where: key.contains)
+                let identity = isSpecificMatch ? key : "\(schedule.channel.id)|\(programme.id)"
+                let id = "\(programme.start.timeIntervalSince1970)|\(identity)"
+                if events[id] == nil {
+                    events[id] = Event(id: id, title: title, kickoff: programme.start, feeds: [])
+                }
+                if events[id]?.feeds.contains(where: { $0.channel.id == schedule.channel.id }) == false {
+                    events[id]?.feeds.append(feed)
+                }
+            }
+        }
+        let ordered = events.values.sorted {
+            $0.kickoff == $1.kickoff ? $0.id < $1.id : $0.kickoff < $1.kickoff
+        }
+        result.live = Array(ordered.lazy.filter { $0.kickoff <= now }.prefix(16))
+        result.upcoming = Array(ordered.lazy.filter { $0.kickoff > now }.prefix(16))
+        result.replays = Array(result.replays.sorted { lhs, rhs in
+            lhs.programme.end == rhs.programme.end ? lhs.id < rhs.id : lhs.programme.end > rhs.programme.end
+        }.prefix(16))
+        return result
+    }
+}
 
 nonisolated struct LiveBroadcastMatch: Identifiable, Equatable, Hashable, Sendable {
     let channel: StreamItem
@@ -2254,7 +2366,7 @@ nonisolated enum LiveEPGDiscoveryEngine {
         hiddenCategoryKeys: Set<String> = [],
         kidsMode: Bool = false
     ) -> [IndexedLiveChannel] {
-        let catMap = Dictionary(uniqueKeysWithValues: liveCategories.map { ($0.id, $0.name) })
+        let catMap = Dictionary(liveCategories.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         var bestByEPG: [String: (channel: StreamItem, catLower: String, rank: Int)] = [:]
 
         for ch in liveItems {
@@ -2310,6 +2422,7 @@ nonisolated enum LiveEPGDiscoveryEngine {
         primaries: [IndexedLiveChannel],
         vodLookup: [String: StreamItem],
         xmltvPrograms: [String: [EPGProgram]],
+        shiftedProgrammes: [String: [Int: [EPGProgram]]]? = nil,
         providerOffsetMinutes: Int = 0,
         channelOffsets: [String: Int] = [:],
         hiddenCategoryKeys: Set<String> = [],
@@ -2318,7 +2431,7 @@ nonisolated enum LiveEPGDiscoveryEngine {
         limit: Int = 24
     ) -> [LiveBroadcastMatch] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, !xmltvPrograms.isEmpty, !primaries.isEmpty else { return [] }
+        guard limit > 0, trimmed.count >= 2, !xmltvPrograms.isEmpty, !primaries.isEmpty else { return [] }
         let queryFolded = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
         let queryWords = queryFolded.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
         guard !queryWords.isEmpty else { return [] }
@@ -2328,12 +2441,15 @@ nonisolated enum LiveEPGDiscoveryEngine {
         var scored: [(match: LiveBroadcastMatch, score: Int)] = []
 
         for entry in visiblePrimaries {
-            guard let rawPrograms = xmltvPrograms[entry.epgID], !rawPrograms.isEmpty else { continue }
-            let totalOffset = providerOffsetMinutes + ManualEPGOverrideStore.resolveOffset(
+            guard !Task.isCancelled else { return [] }
+            let channelOffset = ManualEPGOverrideStore.resolveOffset(
                 for: entry.channel,
                 categoryName: entry.categoryLower,
                 in: channelOffsets
             )
+            guard let rawPrograms = shiftedProgrammes?[entry.epgID]?[channelOffset] ?? xmltvPrograms[entry.epgID],
+                  !rawPrograms.isEmpty else { continue }
+            let totalOffset = providerOffsetMinutes + channelOffset
 
             for rawProg in rawPrograms {
                 let prog = rawProg.shifted(byMinutes: totalOffset)
@@ -2362,8 +2478,16 @@ nonisolated enum LiveEPGDiscoveryEngine {
                 if isLiveNow { matchScore += 40 }
                 if prog.isLiveBroadcast { matchScore += 10 }
 
+                if scored.count == limit, let last = scored.last,
+                   matchScore < last.score || (matchScore == last.score && prog.start >= last.match.program.start) {
+                    continue
+                }
+                let rank = scored.firstIndex {
+                    $0.score < matchScore || ($0.score == matchScore && prog.start < $0.match.program.start)
+                } ?? scored.endIndex
+                guard rank < limit else { continue }
                 let vodHit = matchingVODMovie(for: prog, in: vodLookup)
-                scored.append((
+                scored.insert((
                     LiveBroadcastMatch(
                         channel: entry.channel,
                         program: prog,
@@ -2371,15 +2495,12 @@ nonisolated enum LiveEPGDiscoveryEngine {
                         matchedVODMovie: vodHit
                     ),
                     matchScore
-                ))
+                ), at: rank)
+                if scored.count > limit { scored.removeLast() }
             }
         }
 
-        scored.sort { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.match.program.start < rhs.match.program.start
-        }
-        return Array(scored.prefix(limit).map(\.match))
+        return scored.map(\.match)
     }
 
     /// Searches currently airing and upcoming (`+24h`) EPG programs across all linked Live channels, attaching any matching VOD movie.
@@ -2427,4 +2548,81 @@ nonisolated enum LiveEPGDiscoveryEngine {
         )
     }
 }
+
+/// Trust-gated "New Movies" / "New Series" builder for Home: requires valid Xtream `added` dates, skips bulk re-upload spikes (>500 items on one day), filters hidden/adult/kids categories, deduplicates variants by clean title, and hides the row unless at least 6 distinct titles pass.
+nonisolated enum HomeFreshReleases {
+    static let minimumTimestamp = 946_684_800 // 2000-01-01 UTC
+    static let maxItemsPerSingleDay = 500
+    static let minimumShelfCount = 6
+
+    private static let adultTokens = ["xxx", "adult", "18+", "+18", "porn", "erotic", "nsfw"]
+    private static let kidsTokens = ["kids", "cartoon", "animation", "family", "disney", "pixar", "nick", "أطفال", "كرتون"]
+
+    static func items(
+        in section: LibrarySection,
+        from rawItems: [StreamItem],
+        categories: [ProviderCategory],
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        limit: Int = 16
+    ) -> [StreamItem] {
+        guard section == .movies || section == .series, limit > 0, !rawItems.isEmpty else { return [] }
+
+        let catNames = Dictionary(
+            categories.map { ($0.id, $0.name.lowercased()) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var dated: [StreamItem] = []
+        dated.reserveCapacity(min(rawItems.count, 4096))
+        var countsByDay: [Int: Int] = [:]
+
+        for item in rawItems {
+            guard let ts = item.addedTimestamp, ts >= minimumTimestamp else { continue }
+            guard item.artwork != nil || item.backdrop != nil else { continue }
+            if let cid = item.categoryID, HiddenCategories.contains(hiddenCategoryKeys, section: section, categoryID: cid) {
+                continue
+            }
+            let catLower = item.categoryID.flatMap { catNames[$0] } ?? ""
+            let hay = "\(catLower) \(item.name.lowercased())"
+            if adultTokens.contains(where: { hay.contains($0) }) { continue }
+            if kidsMode && !kidsTokens.contains(where: { hay.contains($0) }) { continue }
+
+            dated.append(item)
+            countsByDay[ts / 86_400, default: 0] += 1
+        }
+
+        // Ignore days where the provider bulk-reimported >500 titles at once
+        let genuine = dated.filter { item in
+            guard let ts = item.addedTimestamp else { return false }
+            return (countsByDay[ts / 86_400] ?? 0) <= maxItemsPerSingleDay
+        }
+        guard genuine.count >= minimumShelfCount else { return [] }
+
+        let sorted = genuine.sorted { lhs, rhs in
+            let lt = lhs.addedTimestamp ?? 0
+            let rt = rhs.addedTimestamp ?? 0
+            if lt != rt { return lt > rt }
+            let lr = lhs.rating ?? 0
+            let rr = rhs.rating ?? 0
+            if lr != rr { return lr > rr }
+            return lhs.id < rhs.id
+        }
+
+        var seenTitles = Set<String>()
+        var result: [StreamItem] = []
+        result.reserveCapacity(limit)
+        for item in sorted {
+            let key = TopShelfEntry.cleanDisplayTitle(item.name)
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, seenTitles.insert(key).inserted else { continue }
+            result.append(item)
+            if result.count >= limit { break }
+        }
+
+        return result.count >= minimumShelfCount ? result : []
+    }
+}
+
 

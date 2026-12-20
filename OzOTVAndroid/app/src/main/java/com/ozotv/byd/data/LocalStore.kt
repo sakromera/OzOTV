@@ -1,6 +1,7 @@
 package com.ozotv.byd.data
 
 import android.content.Context
+import android.util.Log
 import com.ozotv.byd.model.AppSettings
 import com.ozotv.byd.model.CachedLibrarySnapshot
 import com.ozotv.byd.model.ProfileDataBundle
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.encodeToStream
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.security.MessageDigest
 
 class LocalStore(private val context: Context) {
     private val prefs = context.getSharedPreferences("ozotv_byd_prefs", Context.MODE_PRIVATE)
@@ -27,12 +29,25 @@ class LocalStore(private val context: Context) {
         private const val KEY_PROFILES = "user_profiles"
         private const val KEY_SETTINGS = "app_settings"
         private const val KEY_PROFILE_DATA_PREFIX = "profile_data_"
+        private const val KEY_PROVIDER_PROFILE_DATA_PREFIX = "provider_profile_data_"
+        private const val KEY_PROVIDER_SCOPE_MIGRATION_VERSION = "provider_scope_migration_version"
+        private const val CURRENT_MIGRATION_VERSION = 1
         const val CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
 
         val defaultProfiles = listOf(
             UserProfile(id = "profile-main", name = "Driver / Family", isKids = false, avatarColorHex = 0xFF06B6D4L),
             UserProfile(id = "profile-kids", name = "Kids Lounge", isKids = true, avatarColorHex = 0xFFF59E0BL)
         )
+
+        /** Collision-resistant SHA-256 storage key (128-bit hex) preserving case-sensitive accountKeys. */
+        fun providerScopeHash(accountKey: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(accountKey.trim().toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(32)
+            for (i in 0 until 16) {
+                sb.append(String.format("%02x", digest[i]))
+            }
+            return sb.toString()
+        }
     }
 
     fun loadSettings(): AppSettings {
@@ -44,10 +59,17 @@ class LocalStore(private val context: Context) {
         prefs.edit().putString(KEY_SETTINGS, json.encodeToString(settings)).apply()
     }
 
-    fun loadProviders(): List<ProviderProfile> {
+    fun loadProviders(selectedId: String?): List<ProviderProfile> {
         val raw = prefs.getString(KEY_PROVIDERS, null) ?: return listOf(DemoCatalog.demoProvider)
-        val parsed = runCatching { json.decodeFromString<List<ProviderProfile>>(raw) }.getOrNull()
-        return if (parsed.isNullOrEmpty()) listOf(DemoCatalog.demoProvider) else parsed
+        val parsed = try {
+            json.decodeFromString<List<ProviderProfile>>(raw)
+        } catch (_: kotlinx.serialization.SerializationException) {
+            Log.e("LocalStore", "Could not read saved providers")
+            return listOf(DemoCatalog.demoProvider)
+        }
+        val migrated = ProviderProfile.migrateSaved(parsed, selectedId)
+        if (migrated != parsed) saveProviders(migrated)
+        return migrated.ifEmpty { listOf(DemoCatalog.demoProvider) }
     }
 
     fun saveProviders(providers: List<ProviderProfile>) {
@@ -64,24 +86,64 @@ class LocalStore(private val context: Context) {
         prefs.edit().putString(KEY_PROFILES, json.encodeToString(profiles)).apply()
     }
 
-    fun loadProfileData(profileId: String): ProfileDataBundle {
-        val raw = prefs.getString(KEY_PROFILE_DATA_PREFIX + profileId, null) ?: return ProfileDataBundle()
+    private fun scopedProfileDataKey(profileId: String, providerAccountKey: String): String {
+        return "${KEY_PROVIDER_PROFILE_DATA_PREFIX}${providerScopeHash(providerAccountKey)}_$profileId"
+    }
+
+    fun loadProfileData(profileId: String, providerAccountKey: String): ProfileDataBundle {
+        val raw = prefs.getString(scopedProfileDataKey(profileId, providerAccountKey), null)
+            ?: return ProfileDataBundle()
         return runCatching { json.decodeFromString<ProfileDataBundle>(raw) }.getOrDefault(ProfileDataBundle())
     }
 
-    fun saveProfileData(profileId: String, data: ProfileDataBundle) {
-        prefs.edit().putString(KEY_PROFILE_DATA_PREFIX + profileId, json.encodeToString(data)).apply()
+    fun saveProfileData(profileId: String, providerAccountKey: String, data: ProfileDataBundle) {
+        prefs.edit().putString(scopedProfileDataKey(profileId, providerAccountKey), json.encodeToString(data)).apply()
+    }
+
+    /**
+     * One-time idempotent migration for existing users: attaches legacy unscoped profile data
+     * (favourites, watch later, watch history) to the currently active provider without touching AppSettings or profiles.
+     */
+    fun migrateLegacyProfileDataIfNeeded(activeProviderAccountKey: String, profileIds: List<String>): Boolean {
+        if (prefs.getInt(KEY_PROVIDER_SCOPE_MIGRATION_VERSION, 0) >= CURRENT_MIGRATION_VERSION) {
+            return false
+        }
+        val editor = prefs.edit()
+        for (profileId in profileIds) {
+            val legacyRaw = prefs.getString(KEY_PROFILE_DATA_PREFIX + profileId, null) ?: continue
+            val scopedKey = scopedProfileDataKey(profileId, activeProviderAccountKey)
+            if (!prefs.contains(scopedKey)) {
+                editor.putString(scopedKey, legacyRaw)
+            }
+        }
+        editor.putInt(KEY_PROVIDER_SCOPE_MIGRATION_VERSION, CURRENT_MIGRATION_VERSION)
+        editor.apply()
+        return true
+    }
+
+    /**
+     * Permanently deletes provider-attached watch history, favourites, Watch Later, and catalog cache
+     * across all user profiles when a saved provider is deleted.
+     */
+    fun purgeProviderData(providerAccountKey: String, profileIds: List<String>) {
+        val editor = prefs.edit()
+        for (profileId in profileIds) {
+            editor.remove(scopedProfileDataKey(profileId, providerAccountKey))
+        }
+        editor.apply()
+        clearCachedLibrary(providerAccountKey)
     }
 
     @OptIn(ExperimentalSerializationApi::class)
     fun loadCachedLibrary(accountKey: String): CachedLibrarySnapshot? {
         val file = cacheFile(accountKey)
         if (!file.exists()) return null
-        return runCatching {
+        val decoded = runCatching {
             BufferedInputStream(file.inputStream()).use { input ->
                 json.decodeFromStream<CachedLibrarySnapshot>(input)
             }
-        }.getOrNull()
+        }.getOrNull() ?: return null
+        return if (decoded.accountKey == accountKey) decoded else null
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -107,7 +169,7 @@ class LocalStore(private val context: Context) {
     }
 
     private fun cacheFile(accountKey: String): File {
-        val safeName = accountKey.hashCode().toUInt().toString(16)
+        val safeName = providerScopeHash(accountKey)
         return File(context.cacheDir, "library_cache_$safeName.json")
     }
 }

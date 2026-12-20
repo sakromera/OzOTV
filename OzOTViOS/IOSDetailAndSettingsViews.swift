@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -1008,97 +1009,38 @@ struct IOSProviderSheet: View {
     let initialCredentials: ProviderCredentials
     let initialSync: Bool
     let lanSync: NearbyProviderSync
-    let isDemoMode: Bool
+    var isDemoMode = false
     let onTryDemo: (() -> Void)?
-    let onSave: (ProviderCredentials, Bool) -> Void
+    let onRemoveProvider: (SavedProviderProfile, Bool) -> Void
+    let onSave: (SavedProviderRequest, Bool) async -> SavedProviderIssue?
 
-    @State private var sourceType: ProviderSourceType
-    @State private var server: String
-    @State private var username: String
-    @State private var password: String
-    @State private var xmltvURL: String
-    @State private var epgOffsetMinutes: Int
-    @State private var syncWithICloud: Bool
-    @State private var savedProviders: [SavedProviderProfile] = []
+    @State private var draft: SavedProviderDraft?
+    @State private var saving = false
     @State private var importStatus: String?
     @State private var showM3UFileImporter = false
-
-    init(
-        initialCredentials: ProviderCredentials,
-        initialSync: Bool,
-        lanSync: NearbyProviderSync,
-        isDemoMode: Bool = false,
-        onTryDemo: (() -> Void)? = nil,
-        onSave: @escaping (ProviderCredentials, Bool) -> Void
-    ) {
-        self.initialCredentials = initialCredentials
-        self.initialSync = initialSync
-        self.lanSync = lanSync
-        self.isDemoMode = isDemoMode
-        self.onTryDemo = onTryDemo
-        self.onSave = onSave
-        _sourceType = State(initialValue: initialCredentials.isM3U ? .m3u : .xtream)
-        _server = State(initialValue: initialCredentials.server)
-        _username = State(initialValue: initialCredentials.username)
-        _password = State(initialValue: initialCredentials.password)
-        _xmltvURL = State(initialValue: initialCredentials.xmltvURL)
-        _epgOffsetMinutes = State(initialValue: initialCredentials.epgOffsetMinutes)
-        _syncWithICloud = State(initialValue: initialSync)
-    }
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
     var body: some View {
         NavigationStack {
-            Form {
-                if !savedProviders.isEmpty {
-                    Section(t("Saved Providers")) {
-                        ForEach(savedProviders) { profile in
-                            let isCurrent = profile.credentials.normalized == initialCredentials.normalized && !isDemoMode
-                            Button {
-                                sourceType = profile.credentials.isM3U ? .m3u : .xtream
-                                server = profile.credentials.server
-                                username = profile.credentials.username
-                                password = profile.credentials.password
-                                xmltvURL = profile.credentials.xmltvURL
-                                epgOffsetMinutes = profile.credentials.epgOffsetMinutes
-                                onSave(profile.credentials, syncWithICloud)
-                                dismiss()
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(profile.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        Text(profile.credentials.isM3U ? "M3U Playlist" : profile.credentials.username)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if isCurrent {
-                                        Text(t("Active"))
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(theme.accent)
-                                    } else {
-                                        Text(t("Switch"))
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    savedProviders = SavedProvidersStore.remove(id: profile.id, syncToICloud: syncWithICloud)
-                                } label: {
-                                    Label(t("Remove"), systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    SavedProvidersPanel(
+                        draft: $draft,
+                        saving: $saving,
+                        active: initialCredentials,
+                        syncEnabled: initialSync,
+                        isDemoMode: isDemoMode,
+                        onPickPlaylist: { showM3UFileImporter = true },
+                        onDemo: onTryDemo.map { run in
+                            { run(); dismiss() }
+                        },
+                        onRemove: onRemoveProvider,
+                        onSubmit: onSave
+                    )
 
-                if !lanSync.discoveredPeers.isEmpty {
-                    Section(t("Nearby Devices on Wi-Fi")) {
+                    if draft == nil && !lanSync.discoveredPeers.isEmpty {
+                        Text(t("Nearby Devices on Wi-Fi")).font(.headline)
                         ForEach(lanSync.discoveredPeers) { peer in
                             Button {
                                 lanSync.importCredentials(from: peer) { imported in
@@ -1106,125 +1048,33 @@ struct IOSProviderSheet: View {
                                         importStatus = lanSync.statusMessage
                                         return
                                     }
-                                    sourceType = imported.isM3U ? .m3u : .xtream
-                                    server = imported.server
-                                    username = imported.username
-                                    password = imported.password
-                                    xmltvURL = imported.xmltvURL
-                                    epgOffsetMinutes = imported.epgOffsetMinutes
-                                    onSave(imported, syncWithICloud)
-                                    dismiss()
+                                    if draft == nil && !saving {
+                                        importStatus = nil
+                                        draft = SavedProviderDraft(credentials: imported)
+                                    }
                                 }
                             } label: {
                                 Label(peer.name, systemImage: "appletv.fill")
                                     .foregroundStyle(theme.accent)
-                            }
+                            }.disabled(saving)
                         }
                     }
-                }
 
-                Section(t("Provider Type")) {
-                    Picker(t("Provider Type"), selection: $sourceType) {
-                        Text("Xtream Codes").tag(ProviderSourceType.xtream)
-                        Text("M3U / M3U8 Playlist").tag(ProviderSourceType.m3u)
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                if sourceType == .xtream {
-                    Section(t("Xtream Provider")) {
-                        TextField("http://server:port", text: $server)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                        TextField(t("Username"), text: $username)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        SecureField(t("Password"), text: $password)
-                        TextField(t("Optional XMLTV EPG URL (.xml / .xml.gz)"), text: $xmltvURL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                        Picker("EPG Time Shift", selection: $epgOffsetMinutes) {
-                            ForEach(EPGOffsetFormatter.standardMinuteOptions, id: \.self) { mins in
-                                Text(EPGOffsetFormatter.label(forMinutes: mins)).tag(mins)
-                            }
-                        }
-                    }
-                } else {
-                    Section(t("M3U / M3U8 Playlist")) {
-                        TextField("https://example.com/playlist.m3u", text: $server)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                        TextField(t("Optional XMLTV EPG URL (.xml / .xml.gz)"), text: $xmltvURL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                        Picker("EPG Time Shift", selection: $epgOffsetMinutes) {
-                            ForEach(EPGOffsetFormatter.standardMinuteOptions, id: \.self) { mins in
-                                Text(EPGOffsetFormatter.label(forMinutes: mins)).tag(mins)
-                            }
-                        }
-                        Button {
-                            showM3UFileImporter = true
-                        } label: {
-                            Label(t("Import Local .m3u / .m3u8 File"), systemImage: "doc.badge.plus")
-                                .foregroundStyle(theme.accent)
-                        }
-                    }
-                }
-
-                Section {
-                    Toggle(t("Sync across devices"), isOn: $syncWithICloud)
-                    if let onTryDemo {
-                        Button {
-                            onTryDemo()
-                            dismiss()
-                        } label: {
-                            Label(
-                                t(isDemoMode ? "Exit Demo" : "Try Demo Streams"),
-                                systemImage: isDemoMode ? "xmark.circle" : "play.rectangle.on.rectangle"
-                            )
-                            .foregroundStyle(theme.accent)
-                        }
-                    }
-                } footer: {
-                    Text(t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions."))
-                }
-
-                if let importStatus {
-                    Section {
+                    if let importStatus {
                         Text(importStatus).font(.caption).foregroundStyle(.secondary)
                     }
+                    Text(t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
+                .padding()
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .navigationTitle(t("Provider"))
+            .navigationTitle(t("Provider Settings"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(t("Cancel")) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(t("Save")) {
-                        let creds = ProviderCredentials(
-                            server: server,
-                            username: sourceType == .m3u ? "" : username,
-                            password: sourceType == .m3u ? "" : password,
-                            sourceType: sourceType,
-                            xmltvURL: xmltvURL,
-                            epgOffsetMinutes: epgOffsetMinutes
-                        ).normalized
-                        onSave(creds, syncWithICloud)
-                        dismiss()
-                    }
-                    .disabled(
-                        sourceType == .m3u
-                            ? server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            : (server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                               || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                               || password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    )
+                    Button(t("Close")) { dismiss() }.disabled(saving)
                 }
             }
             .fileImporter(
@@ -1232,30 +1082,43 @@ struct IOSProviderSheet: View {
                 allowedContentTypes: [UTType.m3uPlaylist, UTType.plainText, UTType.data],
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result, let picked = urls.first {
-                    let accessed = picked.startAccessingSecurityScopedResource()
-                    defer { if accessed { picked.stopAccessingSecurityScopedResource() } }
-                    if let docs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-                        let dir = docs.appendingPathComponent("OzOTV", isDirectory: true)
-                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                        let dest = dir.appendingPathComponent("imported-\(picked.lastPathComponent)")
-                        try? FileManager.default.removeItem(at: dest)
-                        if (try? FileManager.default.copyItem(at: picked, to: dest)) != nil {
-                            sourceType = .m3u
-                            server = dest.absoluteString
-                            importStatus = "Loaded local file: \(picked.lastPathComponent)"
-                        } else {
-                            importStatus = "Could not import playlist file."
-                        }
-                    }
+                do {
+                    if let picked = try result.get().first { try importPlaylist(picked) }
+                } catch {
+                    importStatus = t("Could not import the playlist file. Choose an M3U or M3U8 file and try again.")
                 }
             }
-            .onAppear {
-                savedProviders = SavedProvidersStore.load(includeICloud: syncWithICloud)
-                lanSync.startBrowsing()
-            }
+            .onAppear { lanSync.startBrowsing() }
             .onDisappear { lanSync.stopBrowsing() }
         }
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func importPlaylist(_ file: URL) throws {
+        guard var draft else { return }
+        let accessed = file.startAccessingSecurityScopedResource()
+        defer { if accessed { file.stopAccessingSecurityScopedResource() } }
+        let files = FileManager.default
+        let directory = try files.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("OzOTV", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        let header = String(decoding: data.prefix(16_384), as: UTF8.self)
+        guard header.contains("#EXTM3U") || header.contains("#EXTINF:") else { throw SavedProviderIssue.playlist }
+        let legacy = directory.appendingPathComponent("imported-\(file.lastPathComponent)")
+        let destination: URL
+        if files.contentsEqual(atPath: file.path, andPath: legacy.path) {
+            destination = legacy
+        } else {
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            destination = directory.appendingPathComponent("playlist-\(digest).m3u")
+            if !files.fileExists(atPath: destination.path) { try data.write(to: destination, options: .atomic) }
+        }
+        draft.credentials.sourceType = .m3u
+        draft.credentials.server = destination.absoluteString
+        if draft.name.isEmpty { draft.name = file.deletingPathExtension().lastPathComponent }
+        self.draft = draft
+        importStatus = nil
     }
 }
 

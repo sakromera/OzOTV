@@ -1,9 +1,41 @@
 import AVFoundation
 import AVKit
 import MediaPlayer
+import OSLog
 import SwiftUI
 import UIKit
 import VLCKit
+
+final class IOSWatchOrientationDelegate: NSObject, UIApplicationDelegate {
+    private static var active: [ObjectIdentifier: (session: UUID, mask: UIInterfaceOrientationMask)] = [:]
+
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        if let scene = window?.windowScene, let allowed = Self.active[ObjectIdentifier(scene)] {
+            return allowed.mask
+        }
+        return UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+
+    @discardableResult
+    static func set(_ mask: UIInterfaceOrientationMask?, for scene: UIWindowScene, session: UUID) -> Bool {
+        let key = ObjectIdentifier(scene)
+        if let mask {
+            guard active[key]?.session != session || active[key]?.mask != mask else { return true }
+            active[key] = (session, mask)
+        } else {
+            guard active[key]?.session == session else { return false }
+            active.removeValue(forKey: key)
+        }
+        for window in scene.windows where window.isKeyWindow {
+            var controller = window.rootViewController
+            while let presented = controller {
+                presented.setNeedsUpdateOfSupportedInterfaceOrientations()
+                controller = presented.presentedViewController
+            }
+        }
+        return true
+    }
+}
 
 private struct IOSAirPlayRoutePicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
@@ -134,10 +166,12 @@ struct IOSPlaybackSession: Identifiable {
     let seasonNumber: String?
     let queue: [StreamItem]
     let startSecondsOverride: Double?
+    let originProviderScopeKey: String
 }
 
 struct IOSPlayerView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appLanguage) private var lang
     @Environment(\.ozTheme) private var theme
 
@@ -151,9 +185,14 @@ struct IOSPlayerView: View {
     let urlProvider: (StreamItem) -> URL?
 
     private let youtubeRed = Color(red: 1.0, green: 0.04, blue: 0.04)
+    private let logger = Logger(subsystem: "com.sakromera.ozotv", category: "iOSPlayer")
 
     @State private var player = VLCMediaPlayer()
     @State private var currentItem: StreamItem
+    @State private var watchLayout = IOSWatchLayout.inline
+    @State private var detailsPull = IOSWatchLayout.DetailsPull()
+    @State private var playerScene: UIWindowScene?
+    @State private var initialOrientation: UIInterfaceOrientation?
     @State private var showHUD = true
     @State private var hudHideTask: Task<Void, Never>?
     @State private var pollTask: Task<Void, Never>?
@@ -176,6 +215,11 @@ struct IOSPlayerView: View {
 
     @State private var pipController: (any VLCPictureInPictureWindowControlling)?
     @State private var isPiPActive = false
+    @State private var pipStartTask: Task<Void, Never>?
+    @State private var suppressLatePiPStart = false
+    @State private var pipUnavailable = false
+    @State private var pipReturnLayout = IOSWatchLayout.inline
+    @State private var pipNextItem: StreamItem?
 
     @State private var aspectMode: String
     @State private var playbackSpeed: Double
@@ -189,8 +233,6 @@ struct IOSPlayerView: View {
     @State private var reconnectTask: Task<Void, Never>?
     @State private var reconnectFailed = false
     @State private var reconnectMessage: String?
-    @State private var verticalSwipeOffset: CGFloat = 0
-    @State private var verticalSwipeHint: (icon: String, text: String, ready: Bool)?
 
     @State private var audioTrackNames: [String] = []
     @State private var selectedAudioIndex: Int?
@@ -264,6 +306,7 @@ struct IOSPlayerView: View {
     private var isLive: Bool { session.section == .live }
     private var isUsingLowData: Bool { isLowDataActive && !forceFullQuality }
     private var primaryEntity: StreamItem { session.parentSeries ?? currentItem }
+    private var historyTitle: StreamItem { store.catalogItem(matching: primaryEntity, in: session.section) ?? primaryEntity }
     private var neighbors: (previous: StreamItem?, next: StreamItem?) {
         PlaybackQueue.neighbors(of: currentItem, in: session.queue)
     }
@@ -277,221 +320,51 @@ struct IOSPlayerView: View {
         guard hasChapters else { return nil }
         return ChapterNavigator.currentChapter(in: detectedChapters, at: currentSeconds)
     }
-    private var previousChapterTarget: MediaChapter? {
-        guard hasChapters else { return nil }
-        return ChapterNavigator.previousChapter(from: detectedChapters, at: currentSeconds)
-    }
-    private var nextChapterTarget: MediaChapter? {
-        guard hasChapters else { return nil }
-        return ChapterNavigator.nextChapter(from: detectedChapters, at: currentSeconds)
+    private var queueTitle: String {
+        t(isLive ? "Channels" : (session.section == .series ? "Episodes" : "Movies"))
     }
 
     var body: some View {
         GeometryReader { rootGeo in
             let isLandscape = rootGeo.size.width > rootGeo.size.height
+            let inlineHeight = min(rootGeo.size.width * 9 / 16, rootGeo.size.height * 0.55)
+            let fullscreen = watchLayout.isFullscreen && !isPiPActive
+            let videoHeight = fullscreen ? rootGeo.size.height : inlineHeight
+            ZStack(alignment: .top) {
+                videoStage(isLandscape: isLandscape, fullscreen: fullscreen)
+                    .frame(width: rootGeo.size.width, height: videoHeight)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(videoSwipe(height: videoHeight, isLandscape: isLandscape))
+                    .allowsHitTesting(!isPiPActive)
+                    .accessibilityHidden(isPiPActive)
 
-            ZStack {
-                Color.black.ignoresSafeArea()
-
-                IOSVLCPlayerSurface(
-                    player: player,
-                    onGeometryReady: { container in
-                        iosDrawableView = container
-                        if player.hasVideoOut {
-                            OzVLCPlayerConfig.syncVideoOutputGeometry(
-                                player: player,
-                                aspectRatio: aspectMode,
-                                drawableView: container
-                            )
-                        }
-                    }
-                ) { controller in
-                    pipController = controller
-                    controller?.stateChangeEventHandler = { started in
-                        DispatchQueue.main.async {
-                            isPiPActive = started
-                        }
-                    }
-                }
-                .offset(y: verticalSwipeOffset)
-                .ignoresSafeArea()
-
-                // YouTube touch zones: single-tap HUD toggle, double-tap seek, press-hold 2x, swipe up for PiP/drawer, swipe down to exit fullscreen / minimize
-                if isScreenLocked {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            revealUnlockButton()
-                        }
-                } else {
-                    HStack(spacing: 0) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) {
-                                guard !isLive else { return }
-                                seek(by: -Double(appSettings.skipStepSeconds))
-                            }
-                            .onTapGesture(count: 1) { toggleHUD() }
-                            .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
-                                handleHold2x(pressing: pressing)
-                            }, perform: {})
-
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) {
-                                guard !isLive else { return }
-                                seek(by: Double(appSettings.skipStepSeconds))
-                            }
-                            .onTapGesture(count: 1) { toggleHUD() }
-                            .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
-                                handleHold2x(pressing: pressing)
-                            }, perform: {})
-                    }
-                    .highPriorityGesture(
-                        DragGesture(minimumDistance: 24)
-                            .onChanged { value in
-                                guard !isScrubbing, !isHolding2x else { return }
-                                guard value.startLocation.y > 44 && value.startLocation.y < rootGeo.size.height - 44 else { return }
-                                guard abs(value.translation.height) > abs(value.translation.width) * 1.25 else { return }
-                                handleVerticalSwipeChanged(translationY: value.translation.height, isLandscape: isLandscape)
-                            }
-                            .onEnded { value in
-                                guard !isScrubbing, !isHolding2x else {
-                                    resetVerticalSwipeVisual()
-                                    return
-                                }
-                                guard value.startLocation.y > 44 && value.startLocation.y < rootGeo.size.height - 44 else {
-                                    resetVerticalSwipeVisual()
-                                    return
-                                }
-                                handleVerticalSwipeEnded(translationY: value.translation.height, isLandscape: isLandscape)
-                            }
-                    )
-                    .environment(\.layoutDirection, .leftToRight)
-                    .ignoresSafeArea()
-                }
-
-                // Floating YouTube-style swipe action pill (PiP / Episodes / Exit Fullscreen / Minimize)
-                if let hint = verticalSwipeHint, !isScreenLocked {
-                    HStack(spacing: 8) {
-                        Image(systemName: hint.icon)
-                            .font(.subheadline.weight(.bold))
-                        Text(hint.text)
-                            .font(.caption.weight(.bold))
-                    }
-                    .foregroundStyle(hint.ready ? .black : .white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(
-                        Capsule().fill(hint.ready ? theme.accent : Color.black.opacity(0.78))
-                    )
-                    .overlay(Capsule().strokeBorder(.white.opacity(hint.ready ? 0 : 0.2), lineWidth: 1))
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
-
-                // YouTube double-tap ripple arc indicator
-                if skipRippleSide != 0 && !isScreenLocked {
-                    youtubeSkipRipple(side: skipRippleSide, seconds: skipRippleSeconds)
-                        .environment(\.layoutDirection, .leftToRight)
-                        .allowsHitTesting(false)
-                        .transition(.opacity)
-                }
-
-                // YouTube press-and-hold 2x speed pill
-                if isHolding2x && !isScreenLocked {
-                    VStack {
-                        HStack(spacing: 6) {
-                            Text("2×")
-                                .font(.subheadline.weight(.heavy).monospacedDigit())
-                            Image(systemName: "forward.fill")
-                                .font(.caption.weight(.bold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(.black.opacity(0.72), in: Capsule())
-                        .padding(.top, isLandscape ? 16 : 56)
-                        Spacer()
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
-
-                if let reconnectMessage {
-                    VStack(spacing: 12) {
-                        if !reconnectFailed {
-                            ProgressView().tint(.white)
-                        }
-                        Text(reconnectMessage)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                        if reconnectFailed {
-                            Button {
-                                reconnectTask?.cancel()
-                                reconnectTask = nil
-                                reconnectAttempt = 0
-                                reconnectFailed = false
-                                self.reconnectMessage = nil
-                                loadAndPlay(currentItem, initialStartOverride: isLive ? nil : currentSeconds)
-                            } label: {
-                                Label(t("Retry"), systemImage: "arrow.clockwise")
-                                    .font(.subheadline.weight(.bold))
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(theme.accent)
-                            .foregroundStyle(.black)
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
-                    .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                } else if isLoadingStream && !isPlaying {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(1.3)
-                }
-
-                if isScreenLocked && showUnlockButton {
-                    VStack {
-                        Spacer()
-                        Button {
-                            unlockScreen()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "lock.fill")
-                                Text("\(t("Screen Locked")) · \(t("Tap to Unlock"))")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 11)
-                            .background(.black.opacity(0.78), in: Capsule())
-                            .overlay(Capsule().stroke(.white.opacity(0.24), lineWidth: 1))
-                        }
-                        .padding(.bottom, 34)
-                    }
-                    .transition(.opacity)
-                }
-
-                if showHUD && !isHolding2x && !isScreenLocked {
-                    hudOverlay(isLandscape: isLandscape)
-                        .transition(.opacity)
+                if !fullscreen {
+                    watchDetails
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.black)
+                        .padding(.top, isPiPActive ? 0 : inlineHeight)
                 }
             }
+            .onChange(of: isLandscape) { _, _ in applyWatchOrientation() }
         }
-        .statusBarHidden(!showHUD || isScreenLocked)
-        .persistentSystemOverlays((showHUD && !isScreenLocked) ? .automatic : .hidden)
+        .background(Color.black.ignoresSafeArea())
+        .statusBarHidden(watchLayout.isFullscreen && (!showHUD || isScreenLocked))
+        .persistentSystemOverlays(watchLayout.isFullscreen && (!showHUD || isScreenLocked) ? .hidden : .automatic)
         .onAppear {
             configureAudioSession()
             configureRemoteCommands()
             loadAndPlay(currentItem, initialStartOverride: session.startSecondsOverride)
-            loadInfoIfNeeded()
             startPolling()
-            scheduleHUDHide()
         }
         .onDisappear {
+            pipStartTask?.cancel()
+            pipController?.stateChangeEventHandler = nil
+            if isPiPActive || pipStartTask != nil { pipController?.stopPictureInPicture() }
+            if let initialOrientation, let scene = playerScene,
+               IOSWatchOrientationDelegate.set(nil, for: scene, session: session.id) {
+                requestOrientation(initialOrientation.isLandscape ? .landscape : .portrait, in: scene)
+            }
             hold2xTask?.cancel()
             unlockHideTask?.cancel()
             reconnectTask?.cancel()
@@ -508,11 +381,15 @@ struct IOSPlayerView: View {
             clearRemoteCommands()
             player.stop()
         }
-        .overlay(alignment: .topLeading) {
-            if showDiagnosticsHUD {
-                StreamDiagnosticsOverlay(player: player, hardwareDecoding: !forceSoftwareDecoder)
-                    .padding(.top, 56)
-                    .padding(.leading, 16)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { applyWatchOrientation() }
+        }
+        .onChange(of: isPlaying) { _, playing in
+            if playing {
+                scheduleHUDHide()
+            } else {
+                hudHideTask?.cancel()
+                if !isScreenLocked { showHUD = true }
             }
         }
         .sheet(isPresented: $showTracksSheet) { tracksSheet }
@@ -527,6 +404,7 @@ struct IOSPlayerView: View {
                 siblingVariants = resolved
             }
         }
+        .task(id: primaryEntity.id) { await loadInfo() }
         .onChange(of: showTracksSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showOptionsSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
         .onChange(of: showInfoSheet) { _, isOpen in if !isOpen { scheduleHUDHide() } else { hudHideTask?.cancel() } }
@@ -538,6 +416,168 @@ struct IOSPlayerView: View {
             if downloadManager.localMediaURL(section: session.section, itemID: currentItem.id) != nil {
                 // Seamlessly switch from online stream to the completed local download at exact current timestamp
                 loadAndPlay(currentItem, initialStartOverride: currentSeconds, silentReconnect: true)
+            }
+        }
+    }
+
+    // Keep the same drawable in the hierarchy for inline, fullscreen, and native PiP.
+    private func videoStage(isLandscape: Bool, fullscreen: Bool) -> some View {
+        ZStack {
+            IOSVLCPlayerSurface(
+                player: player,
+                onGeometryReady: { container in
+                    iosDrawableView = container
+                    if playerScene == nil, let scene = container.window?.windowScene {
+                        playerScene = scene
+                        initialOrientation = scene.effectiveGeometry.interfaceOrientation
+                        applyWatchOrientation()
+                    }
+                    if player.hasVideoOut {
+                        OzVLCPlayerConfig.syncVideoOutputGeometry(
+                            player: player,
+                            aspectRatio: aspectMode,
+                            drawableView: container
+                        )
+                    }
+                },
+                onPiPReady: installPiPController
+            )
+            .background(.black)
+
+            if isScreenLocked {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        revealUnlockButton()
+                    }
+            } else {
+                HStack(spacing: 0) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            guard !isLive else { return }
+                            seek(by: -Double(appSettings.skipStepSeconds))
+                        }
+                        .onTapGesture(count: 1) { toggleHUD() }
+                        .onLongPressGesture(
+                            minimumDuration: 0.35,
+                            pressing: { pressing in
+                                handleHold2x(pressing: pressing)
+                            }, perform: {})
+
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            guard !isLive else { return }
+                            seek(by: Double(appSettings.skipStepSeconds))
+                        }
+                        .onTapGesture(count: 1) { toggleHUD() }
+                        .onLongPressGesture(
+                            minimumDuration: 0.35,
+                            pressing: { pressing in
+                                handleHold2x(pressing: pressing)
+                            }, perform: {})
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .environment(\.layoutDirection, .leftToRight)
+            }
+
+            // YouTube double-tap ripple arc indicator
+            if skipRippleSide != 0 && !isScreenLocked {
+                youtubeSkipRipple(side: skipRippleSide, seconds: skipRippleSeconds)
+                    .environment(\.layoutDirection, .leftToRight)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
+            // YouTube press-and-hold 2x speed pill
+            if isHolding2x && !isScreenLocked {
+                VStack {
+                    HStack(spacing: 6) {
+                        Text("2×")
+                            .font(.subheadline.weight(.heavy).monospacedDigit())
+                        Image(systemName: "forward.fill")
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(.black.opacity(0.72), in: Capsule())
+                    .padding(.top, 12)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            if let reconnectMessage {
+                VStack(spacing: 12) {
+                    if !reconnectFailed {
+                        ProgressView().tint(.white)
+                    }
+                    Text(reconnectMessage)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    if reconnectFailed {
+                        Button {
+                            reconnectTask?.cancel()
+                            reconnectTask = nil
+                            reconnectAttempt = 0
+                            reconnectFailed = false
+                            self.reconnectMessage = nil
+                            loadAndPlay(currentItem, initialStartOverride: isLive ? nil : currentSeconds)
+                        } label: {
+                            Label(t("Retry"), systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.bold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                        .foregroundStyle(.black)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else if isLoadingStream && !isPlaying {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.3)
+            }
+
+            if isScreenLocked && showUnlockButton {
+                VStack {
+                    Spacer()
+                    Button {
+                        unlockScreen()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.fill")
+                            Text("\(t("Screen Locked")) · \(t("Tap to Unlock"))")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 11)
+                        .background(.black.opacity(0.78), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.24), lineWidth: 1))
+                    }
+                    .padding(.bottom, fullscreen ? 34 : 12)
+                }
+                .transition(.opacity)
+            }
+
+            if showHUD && !isHolding2x && !isScreenLocked {
+                hudOverlay(isLandscape: isLandscape, fullscreen: fullscreen)
+                    .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if showDiagnosticsHUD && fullscreen {
+                StreamDiagnosticsOverlay(player: player, hardwareDecoding: !forceSoftwareDecoder)
+                    .padding(.top, 52)
+                    .padding(.leading, 16)
+                    .allowsHitTesting(false)
             }
         }
     }
@@ -565,260 +605,97 @@ struct IOSPlayerView: View {
         .ignoresSafeArea()
     }
 
-    private func hudOverlay(isLandscape: Bool) -> some View {
+    private func videoSwipe(height: CGFloat, isLandscape: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 24).onEnded { value in
+            guard !isScreenLocked, !isPiPActive, !isScrubbing, !isHolding2x else { return }
+            let bottomControlsHeight: CGFloat = if isShelfExpanded {
+                isLandscape ? 235 : 253
+            } else {
+                watchLayout.isFullscreen ? 85 : 44
+            }
+            guard !showHUD || value.startLocation.y < height - bottomControlsHeight else { return }
+            switch watchLayout.videoSwipe(horizontal: value.translation.width, vertical: value.translation.height) {
+            case .enterLandscape: setWatchLayout(.landscapeFullscreen)
+            case .pictureInPicture: startPictureInPicture()
+            case nil: break
+            }
+        }
+    }
+
+    private func hudOverlay(isLandscape: Bool, fullscreen: Bool) -> some View {
         ZStack {
-            // Subtle YouTube dark scrim across top, center, and bottom
             VStack(spacing: 0) {
                 LinearGradient(
-                    colors: [.black.opacity(0.78), .black.opacity(0.28), .clear],
+                    colors: [.black.opacity(0.78), .clear],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 120)
-                Spacer()
+                .frame(height: fullscreen ? 104 : 56)
+                Spacer(minLength: 0)
                 LinearGradient(
                     colors: [.clear, .black.opacity(isShelfExpanded ? 0.68 : 0.45), .black.opacity(0.92)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: isShelfExpanded ? 320 : 220)
+                .frame(height: fullscreen ? (isShelfExpanded ? 230 : 160) : 82)
             }
-            .ignoresSafeArea()
             .allowsHitTesting(false)
 
             VStack(spacing: 0) {
-                // Top Bar: Down-chevron + Title/EPG on left; PiP, CC, Settings gear on right
-                HStack(spacing: 12) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.title3.weight(.semibold))
-                            .frame(width: 36, height: 36)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    if fullscreen {
+                        playerIcon("chevron.down", "Exit Fullscreen") { setWatchLayout(.inline) }
                         Text(currentItem.name)
                             .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
                             .lineLimit(1)
-                        if let parent = session.parentSeries, parent.name != currentItem.name {
-                            Text(parent.name)
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.75))
-                                .lineLimit(1)
-                        } else if isLive, let current = EPGNowNext.resolve(from: liveEPG).current {
-                            Text(current.title)
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.78))
-                                .lineLimit(1)
-                        }
                     }
 
-                    Spacer(minLength: 8)
-
-                    if isPlayingLocalFile {
-                        Label(t("Offline"), systemImage: "checkmark.circle.fill")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.green)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.green.opacity(0.20), in: Capsule())
-                    } else if isUsingLowData {
-                        if let quality = activeLowDataQualityLabel {
-                            Label(quality, systemImage: "leaf.fill")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.green)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(.green.opacity(0.20), in: Capsule())
-                        } else if LowDataVariantMatcher.isHighBandwidth(title: currentItem.name) {
-                            Label("4K", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.orange)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(.orange.opacity(0.20), in: Capsule())
-                        }
-                    }
-
-                    if let remaining = sleepTimerRemainingSeconds {
-                        Label("\(max(1, remaining / 60))m", systemImage: "moon.zzz.fill")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.white.opacity(0.16), in: Capsule())
-                    }
-
-                    IOSAirPlayRoutePicker()
-                        .frame(width: 32, height: 32)
-
-                    if isLandscape {
-                        if pipController != nil {
-                            Button {
-                                if isPiPActive {
-                                    pipController?.stopPictureInPicture()
-                                } else {
-                                    pipController?.startPictureInPicture()
-                                }
-                            } label: {
-                                Image(systemName: isPiPActive ? "pip.exit" : "pip.enter")
-                                    .font(.body.weight(.semibold))
-                                    .frame(width: 34, height: 34)
-                            }
-                        }
-
-                        if isLive, let prevLive = userStore.previousLiveChannel(in: store.items[.live] ?? []), prevLive.id != currentItem.id {
-                            Button {
-                                switchItem(prevLive)
-                            } label: {
-                                Image(systemName: "arrow.uturn.backward.circle")
-                                    .font(.body.weight(.semibold))
-                                    .frame(width: 34, height: 34)
-                            }
-                            .accessibilityLabel(t("Last Channel"))
-                        }
-
-                        Button {
-                            showSendToTVSheet = true
-                        } label: {
-                            Image(systemName: "appletv.fill")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 34, height: 34)
-                        }
-                        .accessibilityLabel(t("Send to Apple TV"))
-                    } else {
-                        Button {
-                            showSendToTVSheet = true
-                        } label: {
-                            Image(systemName: "appletv.fill")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 34, height: 34)
-                        }
-                        .accessibilityLabel(t("Send to Apple TV"))
-
-                        Menu {
-                            if pipController != nil {
-                                Button {
-                                    if isPiPActive {
-                                        pipController?.stopPictureInPicture()
-                                    } else {
-                                        pipController?.startPictureInPicture()
-                                    }
-                                } label: {
-                                    Label(isPiPActive ? t("Exit Picture in Picture") : t("Picture in Picture"), systemImage: isPiPActive ? "pip.exit" : "pip.enter")
-                                }
-                            }
-                            if isLive, let prevLive = userStore.previousLiveChannel(in: store.items[.live] ?? []), prevLive.id != currentItem.id {
-                                Button {
-                                    switchItem(prevLive)
-                                } label: {
-                                    Label(t("Last Channel"), systemImage: "arrow.uturn.backward.circle")
-                                }
-                            }
-                            Button {
-                                showDiagnosticsHUD.toggle()
-                            } label: {
-                                Label(t("Stream Diagnostics"), systemImage: "waveform.path.ecg")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 34, height: 34)
-                        }
-                    }
-
-                    Button {
+                    Spacer(minLength: 0)
+                    playerIcon("pip.enter", "Picture in Picture", action: startPictureInPicture)
+                        .disabled(pipStartTask != nil)
+                    playerIcon(selectedSubtitleIndex != nil ? "captions.bubble.fill" : "captions.bubble", "Audio & Subtitles") {
                         refreshTracks()
                         showTracksSheet = true
-                    } label: {
-                        Image(systemName: selectedSubtitleIndex != nil ? "captions.bubble.fill" : "captions.bubble")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 34, height: 34)
                     }
-
-                    Button {
+                    playerIcon("gearshape", "Player Options") {
                         showOptionsSheet = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 34, height: 34)
                     }
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                .padding(.horizontal, 8)
 
-                Spacer()
-
-                // Center YouTube Transport: Previous · [Prev Chapter] · Play/Pause · [Next Chapter] · Next
-                HStack(spacing: hasChapters ? 22 : 42) {
-                    Button {
-                        if let prev = neighbors.previous { switchItem(prev) }
-                    } label: {
-                        Image(systemName: "backward.end.fill")
-                            .font(.title2)
-                            .frame(width: 46, height: 46)
-                            .background(.black.opacity(0.42), in: Circle())
-                    }
-                    .opacity(neighbors.previous == nil ? 0.30 : 1.0)
-                    .disabled(neighbors.previous == nil)
-
-                    if hasChapters {
-                        Button {
-                            if let target = previousChapterTarget { jumpToChapter(target) }
-                        } label: {
-                            Image(systemName: "backward.frame.fill")
-                                .font(.headline)
-                                .frame(width: 44, height: 44)
+                Spacer(minLength: 0)
+                if !isShelfExpanded {
+                    let transportSize: CGFloat = fullscreen ? 66 : 52
+                    HStack(spacing: 18) {
+                        if let previous = neighbors.previous {
+                            playerIcon("backward.end.fill", "Previous") { switchItem(previous) }
                                 .background(.black.opacity(0.42), in: Circle())
+                        } else {
+                            Color.clear.frame(width: 44, height: 44).allowsHitTesting(false)
                         }
-                        .opacity(previousChapterTarget == nil ? 0.30 : 1.0)
-                        .disabled(previousChapterTarget == nil)
-                        .accessibilityLabel(t("Previous Chapter"))
-                    }
-
-                    Button {
-                        togglePlayPause()
-                    } label: {
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 32, weight: .bold))
-                            .frame(width: 66, height: 66)
-                            .background(.black.opacity(0.52), in: Circle())
-                    }
-
-                    if hasChapters {
-                        Button {
-                            if let target = nextChapterTarget { jumpToChapter(target) }
-                        } label: {
-                            Image(systemName: "forward.frame.fill")
-                                .font(.headline)
-                                .frame(width: 44, height: 44)
+                        Button(action: togglePlayPause) {
+                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: fullscreen ? 32 : 24, weight: .bold))
+                                .frame(width: transportSize, height: transportSize)
+                                .background(.black.opacity(0.52), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(t(isPlaying ? "Pause" : "Play"))
+                        if let next = neighbors.next {
+                            playerIcon("forward.end.fill", "Next") { switchItem(next) }
                                 .background(.black.opacity(0.42), in: Circle())
+                        } else {
+                            Color.clear.frame(width: 44, height: 44).allowsHitTesting(false)
                         }
-                        .opacity(nextChapterTarget == nil ? 0.30 : 1.0)
-                        .disabled(nextChapterTarget == nil)
-                        .accessibilityLabel(t("Next Chapter"))
                     }
-
-                    Button {
-                        if let next = neighbors.next { switchItem(next) }
-                    } label: {
-                        Image(systemName: "forward.end.fill")
-                            .font(.title2)
-                            .frame(width: 46, height: 46)
-                            .background(.black.opacity(0.42), in: Circle())
-                    }
-                    .opacity(neighbors.next == nil ? 0.30 : 1.0)
-                    .disabled(neighbors.next == nil)
+                    .environment(\.layoutDirection, .leftToRight)
+                    .foregroundStyle(.white)
                 }
-                .environment(\.layoutDirection, .leftToRight)
-                .foregroundStyle(.white)
 
-                Spacer()
+                Spacer(minLength: 0)
 
-                // Bottom Bar: Timecode / Live + Fullscreen Rotate -> Red Scrubber -> Quick Action Pills
-                VStack(spacing: 10) {
+                VStack(spacing: 0) {
                     HStack(alignment: .center) {
                         if isLive {
                             HStack(spacing: 8) {
@@ -894,17 +771,13 @@ struct IOSPlayerView: View {
                                 .background(.white.opacity(0.18), in: Capsule())
                         }
 
-                        if UIDevice.current.userInterfaceIdiom != .pad {
-                            Button {
-                                toggleOrientation(currentlyLandscape: isLandscape)
-                                scheduleHUDHide()
-                            } label: {
-                                Image(systemName: isLandscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 32, height: 32)
-                            }
+                        playerIcon(
+                            watchLayout == .landscapeFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                            watchLayout == .landscapeFullscreen ? "Exit Fullscreen" : "Landscape Fullscreen"
+                        ) {
+                            setWatchLayout(watchLayout == .landscapeFullscreen ? .inline : .landscapeFullscreen)
                         }
+                        .foregroundStyle(.white)
                     }
 
                     if !isLive {
@@ -916,149 +789,168 @@ struct IOSPlayerView: View {
                             .frame(height: 3)
                     }
 
-                    // Slim YouTube quick-action pill row
-                    ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        Button {
-                            showInfoSheet = true
-                            loadInfoIfNeeded()
-                        } label: {
-                            Label(t("Description"), systemImage: "text.alignleft")
-                                .foregroundStyle(.white)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(.white.opacity(0.14), in: Capsule())
-                        }
-
-                        Button {
-                            userStore.toggleFavourite(primaryEntity, in: session.section, playbackURLProvider: { item, sec in
-                                store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
-                            })
-                            scheduleHUDHide()
-                        } label: {
-                            Label(isFavourite ? t("Favourited") : t("Favourite"), systemImage: isFavourite ? "heart.fill" : "heart")
-                                .foregroundStyle(isFavourite ? .pink : .white)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(.white.opacity(0.14), in: Capsule())
-                        }
-
-                        if session.queue.count > 1 {
-                            Button {
-                                withAnimation(.easeOut(duration: 0.22)) {
-                                    isShelfExpanded.toggle()
-                                }
-                                if isShelfExpanded {
-                                    hudHideTask?.cancel()
-                                } else {
-                                    scheduleHUDHide()
-                                }
-                            } label: {
-                                Label(isLive ? t("Channels") : t("Episodes"), systemImage: isShelfExpanded ? "chevron.down" : "list.bullet")
-                                    .foregroundStyle(isShelfExpanded ? .black : .white)
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(isShelfExpanded ? Color.white : Color.white.opacity(0.14), in: Capsule())
-                            }
-                        }
-
-                        if hasChapters {
-                            Button {
-                                showChaptersSheet = true
-                            } label: {
-                                Label(t("Chapters"), systemImage: "bookmark.fill")
-                                    .foregroundStyle(.white)
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(.white.opacity(0.14), in: Capsule())
-                            }
-                        }
-
-                        if !isLive {
-                            let isDL = isPlayingLocalFile || downloadManager.isDownloaded(section: session.section, itemID: currentItem.id)
-                            let dlJob = downloadManager.activeJob(section: session.section, itemID: currentItem.id)
-                            Button {
-                                if let dlJob {
-                                    switch dlJob.state {
-                                    case .downloading, .queued:
-                                        downloadManager.pauseDownload(id: dlJob.id)
-                                    case .paused:
-                                        downloadManager.resumeDownload(id: dlJob.id)
-                                    case .failed:
-                                        downloadManager.retryDownload(id: dlJob.id)
-                                    }
-                                } else if !isDL {
-                                    let remote = store.playbackURL(
-                                        for: currentItem,
-                                        section: session.section,
-                                        server: credentials.server,
-                                        username: credentials.username,
-                                        password: credentials.password
-                                    )
-                                    downloadManager.enqueueDownload(
-                                        section: session.section,
-                                        item: currentItem,
-                                        parentSeries: session.parentSeries,
-                                        seasonNumber: session.seasonNumber,
-                                        url: remote
-                                    )
-                                }
-                                scheduleHUDHide()
-                            } label: {
-                                let labelText: String = if isDL {
-                                    t("Offline")
-                                } else if let dlJob {
-                                    dlJob.state == .paused ? "\(t("Paused")) \(Int(dlJob.progress * 100))%" : "\(Int(dlJob.progress * 100))%"
-                                } else {
-                                    t("Download")
-                                }
-                                let iconName: String = if isDL {
-                                    "checkmark.circle.fill"
-                                } else if let dlJob {
-                                    dlJob.state == .paused ? "play.circle.fill" : "pause.circle.fill"
-                                } else {
-                                    "arrow.down.circle"
-                                }
-                                Label(labelText, systemImage: iconName)
-                                    .foregroundStyle(isDL ? .green : (dlJob?.state == .paused ? .orange : (dlJob != nil ? theme.accent : .white)))
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(.white.opacity(0.14), in: Capsule())
-                            }
-                        }
-
-                        Button {
-                            lockScreen()
-                        } label: {
-                            Image(systemName: "lock.open")
-                                .foregroundStyle(.white)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 7)
-                                .background(.white.opacity(0.14), in: Capsule())
-                        }
-                        .accessibilityLabel(t("Lock Screen"))
-                    }
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    }
+                    if fullscreen && !isShelfExpanded { playerQuickActions(fullscreen: true) }
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, (session.queue.count > 1 && isShelfExpanded) ? 8 : (isLandscape ? 14 : 18))
+                .padding(.horizontal, 12)
+                .padding(.bottom, fullscreen && !isShelfExpanded ? 10 : 0)
 
-                // Episodes / Channels carousel slides in below controls only when toggled on
-                if session.queue.count > 1 && isShelfExpanded {
+                if fullscreen && isShelfExpanded {
                     iosBottomQueueShelf(isLandscape: isLandscape)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .animation(.easeOut(duration: 0.22), value: isShelfExpanded)
-            .ignoresSafeArea(edges: (session.queue.count > 1 && isShelfExpanded) ? .bottom : [])
+        }
+    }
+
+    private func playerIcon(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.body.weight(.semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(t(label))
+    }
+
+    private func playerQuickActions(fullscreen: Bool) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                if fullscreen {
+                    Button {
+                        showInfoSheet = true
+                    } label: {
+                        Label(t("Description"), systemImage: "text.alignleft")
+                            .foregroundStyle(.white)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.white.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                Button {
+                    userStore.toggleFavourite(
+                        primaryEntity, in: session.section,
+                        playbackURLProvider: { item, sec in
+                            store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                        })
+                    scheduleHUDHide()
+                } label: {
+                    Label(isFavourite ? t("Favourited") : t("Favourite"), systemImage: isFavourite ? "heart.fill" : "heart")
+                        .foregroundStyle(isFavourite ? .pink : .white)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.white.opacity(0.14), in: Capsule())
+                }
+
+                if fullscreen && session.queue.count > 1 {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            isShelfExpanded.toggle()
+                        }
+                        if isShelfExpanded {
+                            hudHideTask?.cancel()
+                        } else {
+                            scheduleHUDHide()
+                        }
+                    } label: {
+                        Label(queueTitle, systemImage: isShelfExpanded ? "chevron.down" : "list.bullet")
+                            .foregroundStyle(isShelfExpanded ? .black : .white)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(isShelfExpanded ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                if hasChapters {
+                    Button {
+                        showChaptersSheet = true
+                    } label: {
+                        Label(t("Chapters"), systemImage: "bookmark.fill")
+                            .foregroundStyle(.white)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.white.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                if !isLive {
+                    let isDL = isPlayingLocalFile || downloadManager.isDownloaded(section: session.section, itemID: currentItem.id)
+                    let dlJob = downloadManager.activeJob(section: session.section, itemID: currentItem.id)
+                    Button {
+                        if let dlJob {
+                            switch dlJob.state {
+                            case .downloading, .queued:
+                                downloadManager.pauseDownload(id: dlJob.id)
+                            case .paused:
+                                downloadManager.resumeDownload(id: dlJob.id)
+                            case .failed:
+                                downloadManager.retryDownload(id: dlJob.id)
+                            }
+                        } else if !isDL {
+                            let remote = store.playbackURL(
+                                for: currentItem,
+                                section: session.section,
+                                server: credentials.server,
+                                username: credentials.username,
+                                password: credentials.password
+                            )
+                            downloadManager.enqueueDownload(
+                                section: session.section,
+                                item: currentItem,
+                                parentSeries: session.parentSeries,
+                                seasonNumber: session.seasonNumber,
+                                url: remote
+                            )
+                        }
+                        scheduleHUDHide()
+                    } label: {
+                        let labelText: String =
+                            if isDL {
+                                t("Offline")
+                            } else if let dlJob {
+                                dlJob.state == .paused ? "\(t("Paused")) \(Int(dlJob.progress * 100))%" : "\(Int(dlJob.progress * 100))%"
+                            } else {
+                                t("Download")
+                            }
+                        let iconName: String =
+                            if isDL {
+                                "checkmark.circle.fill"
+                            } else if let dlJob {
+                                dlJob.state == .paused ? "play.circle.fill" : "pause.circle.fill"
+                            } else {
+                                "arrow.down.circle"
+                            }
+                        Label(labelText, systemImage: iconName)
+                            .foregroundStyle(isDL ? .green : (dlJob?.state == .paused ? .orange : (dlJob != nil ? theme.accent : .white)))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.white.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                if fullscreen || !isPiPActive {
+                    Button {
+                        lockScreen()
+                    } label: {
+                        Image(systemName: "lock.open")
+                            .foregroundStyle(.white)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(.white.opacity(0.14), in: Capsule())
+                    }
+                    .accessibilityLabel(t("Lock Screen"))
+                }
+            }
+            .lineLimit(1)
+            .buttonStyle(.plain)
         }
     }
 
@@ -1075,7 +967,7 @@ struct IOSPlayerView: View {
                 scheduleHUDHide()
             } label: {
                 HStack(spacing: 6) {
-                    Text(isLive ? t("Channels") : t("Episodes"))
+                    Text(queueTitle)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white.opacity(0.92))
                     Text("\(session.queue.count)")
@@ -1100,10 +992,7 @@ struct IOSPlayerView: View {
                             let label = session.section == .series ? item.episodeTitle(fallbackNumber: number) : item.name
 
                             Button {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    isShelfExpanded = false
-                                }
-                                switchItem(item)
+                                selectWatchItem(item)
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ZStack(alignment: .topLeading) {
@@ -1197,6 +1086,110 @@ struct IOSPlayerView: View {
         )
     }
 
+    private var watchDetails: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 4) {
+                    Text(primaryEntity.name)
+                        .font(.title3.bold())
+                        .accessibilityAddTraits(.isHeader)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    playerIcon("rectangle.portrait", "Portrait Fullscreen", action: expandPortrait)
+                    playerIcon("xmark", "Close") { dismiss() }
+                }
+                if primaryEntity.id != currentItem.id {
+                    Text(currentItem.episodeTitle(fallbackNumber: currentItem.episodeNumber ?? 1))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                if isPiPActive {
+                    Label(t("Playing in Picture in Picture"), systemImage: "pip")
+                        .foregroundStyle(.secondary)
+                    Button(t("Return to Video")) { restoreVideo(to: .inline) }
+                        .buttonStyle(.bordered)
+                } else if pipUnavailable {
+                    Label(t("Picture in Picture is unavailable. Video will stay here."), systemImage: "pip")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    if isPlayingLocalFile {
+                        Label(t("Offline"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    } else if isUsingLowData {
+                        if let quality = activeLowDataQualityLabel {
+                            Label(quality, systemImage: "leaf.fill").foregroundStyle(.green)
+                        } else if LowDataVariantMatcher.isHighBandwidth(title: currentItem.name) {
+                            Label("4K", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        }
+                    }
+                    if let remaining = sleepTimerRemainingSeconds {
+                        Label("\(max(1, remaining / 60))m", systemImage: "moon.zzz.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption.weight(.semibold))
+
+                playerQuickActions(fullscreen: false)
+
+                if showDiagnosticsHUD {
+                    StreamDiagnosticsOverlay(player: player, hardwareDecoding: !forceSoftwareDecoder)
+                }
+
+                if isLive {
+                    let schedule = EPGNowNext.resolve(from: liveEPG)
+                    playbackDetails(programs: [schedule.current, schedule.next].compactMap { $0 })
+                }
+                if session.section == .series || (isLive && session.queue.count > 1) {
+                    Text(queueTitle).font(.headline).accessibilityAddTraits(.isHeader)
+                    ForEach(session.queue.indices, id: \.self) { index in
+                        let item = session.queue[index]
+                        let title = isLive ? item.name : item.episodeTitle(fallbackNumber: item.episodeNumber ?? index + 1)
+                        let current = item.id == currentItem.id
+                        Button {
+                            selectWatchItem(item)
+                        } label: {
+                            HStack {
+                                Text(title)
+                                Spacer()
+                                if current {
+                                    Image(systemName: "play.fill").foregroundStyle(theme.accent)
+                                }
+                            }
+                            .padding(12)
+                            .frame(minHeight: 44)
+                            .background(.white.opacity(current ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(current ? .isSelected : [])
+                    }
+                }
+                if !isLive {
+                    Text(t("Description")).font(.headline).accessibilityAddTraits(.isHeader)
+                    playbackDetails(programs: [])
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
+        }
+        .scrollBounceBehavior(.always, axes: .vertical)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top <= IOSWatchLayout.DetailsPull.threshold
+        } action: { _, pastThreshold in
+            if pastThreshold { detailsPull.crossedTopOverscroll() }
+        }
+        .onScrollPhaseChange { old, phase, context in
+            let offset = context.geometry.contentOffset.y + context.geometry.contentInsets.top
+            if phase == .interacting {
+                detailsPull.begin(at: offset)
+            } else if old == .interacting, detailsPull.finish(at: offset), !isScreenLocked {
+                expandPortrait()
+            }
+        }
+        .disabled(isScreenLocked)
+    }
+
     private var youtubeScrubber: some View {
         let activeValue = isScrubbing ? scrubValue : currentSeconds
         let fraction = durationSeconds > 0 ? min(max(activeValue / durationSeconds, 0), 1) : 0
@@ -1271,13 +1264,27 @@ struct IOSPlayerView: View {
                         let target = ratio * durationSeconds
                         scrubValue = target
                         isScrubbing = false
+                        seekCommitTask?.cancel()
+                        pendingSeekTarget = nil
                         seekAbsolute(to: target)
                         scheduleHUDHide()
                     }
             )
         }
-        .frame(height: 36)
+        .frame(height: 44)
         .disabled(durationSeconds <= 0)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(t("Playback Position"))
+        .accessibilityValue("\(PlaybackClock.format(activeValue)) / \(PlaybackClock.format(durationSeconds))")
+        .accessibilityAdjustableAction { direction in
+            guard durationSeconds > 0 else { return }
+            switch direction {
+            case .increment: seek(by: Double(appSettings.skipStepSeconds))
+            case .decrement: seek(by: -Double(appSettings.skipStepSeconds))
+            @unknown default: break
+            }
+            scheduleHUDHide()
+        }
     }
 
     // MARK: - Sheets
@@ -1552,6 +1559,19 @@ struct IOSPlayerView: View {
                 }
 
                 Section {
+                    LabeledContent("AirPlay") {
+                        IOSAirPlayRoutePicker().frame(width: 44, height: 44)
+                    }
+
+                    if isLive, let previous = userStore.previousLiveChannel(in: store.items[.live] ?? []), previous.id != currentItem.id {
+                        Button {
+                            showOptionsSheet = false
+                            selectWatchItem(previous)
+                        } label: {
+                            Label(t("Last Channel"), systemImage: "arrow.uturn.backward.circle")
+                        }
+                    }
+
                     Button {
                         showOptionsSheet = false
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -1586,41 +1606,7 @@ struct IOSPlayerView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(primaryEntity.name)
                         .font(.title3.bold())
-                    if isLive {
-                        if liveEPG.isEmpty {
-                            Text(t("No program guide available."))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(liveEPG.prefix(8)) { prog in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(prog.title).font(.headline)
-                                    Text("\(prog.start.formatted(date: .omitted, time: .shortened)) – \(prog.end.formatted(date: .omitted, time: .shortened))")
-                                        .font(.caption)
-                                        .foregroundStyle(theme.accent)
-                                    if !prog.description.isEmpty {
-                                        Text(prog.description).font(.subheadline).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Divider()
-                            }
-                        }
-                    } else if isLoadingInfo {
-                        ProgressView()
-                    } else if let info = mediaInfo {
-                        HStack(spacing: 12) {
-                            if let year = info.releaseYear { Text(year) }
-                            if let rating = info.rating { Label(rating, systemImage: "star.fill").foregroundStyle(.yellow) }
-                            if let duration = info.duration { Text(duration) }
-                        }
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        if let plot = info.plot { Text(plot).font(.body) }
-                        if let cast = info.cast { Text("\(t("Cast")): \(cast)").font(.footnote).foregroundStyle(.secondary) }
-                        if let director = info.director { Text("\(t("Director")): \(director)").font(.footnote).foregroundStyle(.secondary) }
-                    } else {
-                        Text(t("No additional details available."))
-                            .foregroundStyle(.secondary)
-                    }
+                    playbackDetails(programs: Array(liveEPG.prefix(8)))
                 }
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1634,6 +1620,42 @@ struct IOSPlayerView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    @ViewBuilder
+    private func playbackDetails(programs: [EPGProgram]) -> some View {
+        if isLive {
+            if programs.isEmpty {
+                Text(t("No program guide available.")).foregroundStyle(.secondary)
+            } else {
+                ForEach(programs) { program in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(program.title).font(.headline)
+                        Text("\(program.start.formatted(date: .omitted, time: .shortened)) – \(program.end.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(theme.accent)
+                        if !program.description.isEmpty {
+                            Text(program.description).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } else if isLoadingInfo {
+            ProgressView()
+        } else if let info = mediaInfo {
+            HStack(spacing: 12) {
+                if let year = info.releaseYear { Text(year) }
+                if let rating = info.rating { Label(rating, systemImage: "star.fill").foregroundStyle(.yellow) }
+                if let duration = info.duration { Text(duration) }
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            if let plot = info.plot { Text(plot).font(.body) }
+            if let cast = info.cast { Text("\(t("Cast")): \(cast)").font(.footnote).foregroundStyle(.secondary) }
+            if let director = info.director { Text("\(t("Director")): \(director)").font(.footnote).foregroundStyle(.secondary) }
+        } else {
+            Text(t("No additional details available.")).foregroundStyle(.secondary)
+        }
     }
 
     private var chaptersSheet: some View {
@@ -1727,13 +1749,15 @@ struct IOSPlayerView: View {
         if !isLive && url.pathExtension.lowercased() == "mkv" {
             media.addOption(":demux=avformat")
         }
+        let currentTitle = historyTitle
         let resolvedStartSeconds: Double = {
             guard !isLive else { return 0 }
             if let initialStartOverride {
                 return initialStartOverride >= 10 ? initialStartOverride : 0
             }
-            if let saved = userStore.historyEntry(for: primaryEntity.id, in: session.section) {
-                let remembered = saved.resumeSeconds(forEpisodeID: item.id)
+            if let saved = userStore.historyEntry(for: currentTitle.id, in: session.section) {
+                let savedPlayableID = session.section == .series ? item.id : currentTitle.id
+                let remembered = saved.resumeSeconds(forEpisodeID: savedPlayableID)
                 if remembered >= 10 {
                     return remembered
                 }
@@ -1778,7 +1802,7 @@ struct IOSPlayerView: View {
 
         userStore.recordPlaybackStart(
             section: session.section,
-            item: primaryEntity,
+            item: currentTitle,
             episode: session.section == .series ? item : nil,
             seasonNumber: session.seasonNumber,
             playbackURL: url,
@@ -1788,8 +1812,10 @@ struct IOSPlayerView: View {
         )
 
         if isLive {
+            liveEPG = []
             Task {
-                liveEPG = await store.fetchFullEPG(for: item, credentials: credentials)
+                let programs = await store.fetchFullEPG(for: item, credentials: credentials)
+                if currentItem.id == item.id { liveEPG = programs }
             }
         }
         updateNowPlayingInfo()
@@ -1884,12 +1910,132 @@ struct IOSPlayerView: View {
         }
     }
 
-    private func toggleOrientation(currentlyLandscape: Bool) {
-        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+    private func setWatchLayout(_ layout: IOSWatchLayout) {
+        if pipStartTask != nil {
+            pipStartTask?.cancel()
+            pipStartTask = nil
+            suppressLatePiPStart = true
+        }
+        if watchLayout != layout {
+            watchLayout = layout
+            isShelfExpanded = false
+            showHUD = true
+            scheduleHUDHide()
+        }
+        applyWatchOrientation()
+    }
+
+    private func applyWatchOrientation() {
+        guard scenePhase == .active, let scene = playerScene else { return }
+        let layout = watchLayout
+        let orientation = scene.effectiveGeometry.interfaceOrientation
+        let landscape = layout == .landscapeFullscreen
+        let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
+        IOSWatchOrientationDelegate.set(mask, for: scene, session: session.id)
+        guard landscape ? !orientation.isLandscape : orientation != .portrait else { return }
+        requestOrientation(mask, in: scene) {
+            if layout == .landscapeFullscreen && watchLayout == layout && !scene.effectiveGeometry.interfaceOrientation.isLandscape {
+                setWatchLayout(.portraitFullscreen)
+            }
+        }
+    }
+
+    private func requestOrientation(_ orientation: UIInterfaceOrientationMask, in scene: UIWindowScene, onFailure: (() -> Void)? = nil) {
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation)) { error in
+            logger.notice("Player orientation request denied: \(error.localizedDescription, privacy: .public)")
+            DispatchQueue.main.async { onFailure?() }
+        }
+    }
+
+    private func expandPortrait() {
+        guard !isScreenLocked else { return }
+        restoreVideo(to: .portraitFullscreen)
+    }
+
+    private func selectWatchItem(_ item: StreamItem) {
+        guard item.id != currentItem.id else { return }
+        isShelfExpanded = false
+        if isPiPActive {
+            pipNextItem = item
+            restoreVideo(to: .inline)
+        } else {
+            switchItem(item)
+        }
+    }
+
+    private func installPiPController(_ controller: (any VLCPictureInPictureWindowControlling)?) {
+        guard pipController !== controller else { return }
+        pipController?.stateChangeEventHandler = nil
+        if isPiPActive {
+            pipController?.stopPictureInPicture()
+            pictureInPictureChanged(started: false)
+        }
+        pipController = controller
+        if let controller {
+            let id = ObjectIdentifier(controller)
+            controller.stateChangeEventHandler = { started in
+                DispatchQueue.main.async {
+                    guard let pipController, ObjectIdentifier(pipController) == id else { return }
+                    pictureInPictureChanged(started: started)
+                }
+            }
+        }
+    }
+
+    private func startPictureInPicture() {
+        guard !isPiPActive, pipStartTask == nil else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported(), let pipController else {
+            showPiPUnavailable()
             return
         }
-        let target: UIInterfaceOrientationMask = currentlyLandscape ? .portrait : .landscapeRight
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        pipUnavailable = false
+        suppressLatePiPStart = false
+        pipStartTask = Task {
+            // VLCKit reports successful starts and stops but does not expose a start-error callback.
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            showPiPUnavailable()
+        }
+        pipController.startPictureInPicture()
+    }
+
+    private func restoreVideo(to layout: IOSWatchLayout) {
+        if isPiPActive, let pipController {
+            pipReturnLayout = layout
+            pipController.stopPictureInPicture()
+        } else {
+            setWatchLayout(layout)
+        }
+    }
+
+    private func pictureInPictureChanged(started: Bool) {
+        if started {
+            if suppressLatePiPStart {
+                suppressLatePiPStart = false
+                pipController?.stopPictureInPicture()
+                return
+            }
+            pipStartTask?.cancel()
+            pipStartTask = nil
+            pipUnavailable = false
+            isPiPActive = true
+            setWatchLayout(.inline)
+        } else if isPiPActive {
+            isPiPActive = false
+            setWatchLayout(pipReturnLayout)
+            pipReturnLayout = .inline
+            if let next = pipNextItem {
+                pipNextItem = nil
+                switchItem(next)
+            }
+        } else if pipStartTask != nil {
+            showPiPUnavailable()
+        }
+    }
+
+    private func showPiPUnavailable() {
+        pipUnavailable = true
+        setWatchLayout(.inline)
     }
 
     private func seekAbsolute(to seconds: Double) {
@@ -1923,74 +2069,6 @@ struct IOSPlayerView: View {
 
     private func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
         UIImpactFeedbackGenerator(style: style).impactOccurred()
-    }
-
-    private func handleVerticalSwipeChanged(translationY: CGFloat, isLandscape: Bool) {
-        let upThreshold: CGFloat = 65
-        let downThreshold: CGFloat = 75
-        if translationY < -18 {
-            let ready = -translationY >= upThreshold
-            verticalSwipeOffset = max(-36, translationY * 0.22)
-            if pipController != nil && !isPiPActive {
-                verticalSwipeHint = ("pip.enter", t("Picture in Picture"), ready)
-            } else if session.queue.count > 1 && !isShelfExpanded {
-                verticalSwipeHint = ("list.bullet", isLive ? t("Channels") : t("Episodes"), ready)
-            } else {
-                verticalSwipeHint = ("chevron.down.circle", t("Minimize"), ready)
-            }
-        } else if translationY > 18 {
-            let ready = translationY >= downThreshold
-            verticalSwipeOffset = min(72, translationY * 0.35)
-            if isShelfExpanded {
-                verticalSwipeHint = ("chevron.down", t("Close"), ready)
-            } else if isLandscape {
-                verticalSwipeHint = ("arrow.down.right.and.arrow.up.left", t("Exit Fullscreen"), ready)
-            } else {
-                verticalSwipeHint = ("chevron.down.circle", t("Minimize"), ready)
-            }
-        } else {
-            resetVerticalSwipeVisual()
-        }
-    }
-
-    private func handleVerticalSwipeEnded(translationY: CGFloat, isLandscape: Bool) {
-        let upThreshold: CGFloat = 65
-        let downThreshold: CGFloat = 75
-        resetVerticalSwipeVisual()
-
-        if translationY <= -upThreshold {
-            triggerHaptic(.medium)
-            if let pipController, !isPiPActive {
-                pipController.startPictureInPicture()
-            } else if session.queue.count > 1 && !isShelfExpanded {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    showHUD = true
-                    isShelfExpanded = true
-                }
-            } else {
-                saveProgress(force: true)
-                dismiss()
-            }
-        } else if translationY >= downThreshold {
-            triggerHaptic(.light)
-            if isShelfExpanded {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    isShelfExpanded = false
-                }
-            } else if isLandscape {
-                toggleOrientation(currentlyLandscape: true)
-            } else {
-                saveProgress(force: true)
-                dismiss()
-            }
-        }
-    }
-
-    private func resetVerticalSwipeVisual() {
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-            verticalSwipeOffset = 0
-            verticalSwipeHint = nil
-        }
     }
 
     private func scheduleAutoReconnect() {
@@ -2097,10 +2175,12 @@ struct IOSPlayerView: View {
     private func scheduleHUDHide() {
         hudHideTask?.cancel()
         let timeout = appSettings.hudAutoHideSeconds
-        guard timeout > 0 else { return }
+        guard timeout > 0, showHUD, isPlaying, !isScreenLocked else { return }
         hudHideTask = Task {
             try? await Task.sleep(for: .seconds(timeout))
-            guard !Task.isCancelled, !isScrubbing, !isShelfExpanded, !showTracksSheet, !showOptionsSheet, !showInfoSheet, !showChaptersSheet else { return }
+            guard !Task.isCancelled, isPlaying, !isScreenLocked, !isScrubbing, !isShelfExpanded,
+                  !showTracksSheet, !showOptionsSheet, !showInfoSheet, !showChaptersSheet,
+                  !showExternalSubtitlesSheet, !showSendToTVSheet else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 showHUD = false
             }
@@ -2259,7 +2339,7 @@ struct IOSPlayerView: View {
         lastProgressSaveAt = Date()
         userStore.updatePlaybackProgress(
             section: session.section,
-            item: primaryEntity,
+            item: historyTitle,
             episode: session.section == .series ? currentItem : nil,
             positionSeconds: currentSeconds,
             durationSeconds: durationSeconds,
@@ -2267,6 +2347,7 @@ struct IOSPlayerView: View {
             nextSeasonNumber: session.seasonNumber,
             playbackURL: urlProvider(currentItem),
             shouldSyncTopShelf: force,
+            expectedProviderScopeKey: session.originProviderScopeKey,
             playbackURLProvider: { target, sec in
                 store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
             }
@@ -2359,20 +2440,21 @@ struct IOSPlayerView: View {
         }
     }
 
-    private func loadInfoIfNeeded() {
-        guard !isLive, mediaInfo == nil else { return }
+    private func loadInfo() async {
+        guard !isLive else { return }
+        mediaInfo = nil
         isLoadingInfo = true
-        Task {
-            mediaInfo = await store.fetchMediaInfo(
-                item: primaryEntity,
-                section: session.section,
-                seriesDetails: nil,
-                server: credentials.server,
-                username: credentials.username,
-                password: credentials.password
-            )
-            isLoadingInfo = false
-        }
+        let info = await store.fetchMediaInfo(
+            item: primaryEntity,
+            section: session.section,
+            seriesDetails: nil,
+            server: credentials.server,
+            username: credentials.username,
+            password: credentials.password
+        )
+        guard !Task.isCancelled else { return }
+        mediaInfo = info
+        isLoadingInfo = false
     }
 
     private func configureAudioSession() {
