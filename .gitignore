@@ -1,6 +1,10 @@
 # macOS
 .DS_Store
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Xcode & SwiftPM local caches
 .xcode-cache/
 .build/
