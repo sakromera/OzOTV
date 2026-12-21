@@ -8,9 +8,9 @@ description: End-to-end Android release workflow for publishing a new OzOTV Andr
 Run this workflow whenever cutting and publishing a new Android OzOTV version (`vX.Y.Z`, `versionCode = N`).
 
 ## Security & Hygiene Rules (Non-Negotiable)
-- **Never commit signing secrets:** `OzOTVAndroid/ozotv-release.keystore` and `OzOTVAndroid/signing.properties` must remain gitignored (verified in `OzOTVAndroid/.gitignore`) and never printed to logs.
+- **Never commit signing or Play API secrets:** `OzOTVAndroid/ozotv-release.keystore` and `OzOTVAndroid/signing.properties` must remain gitignored (verified in `OzOTVAndroid/.gitignore`). Store Google Play service account JSON strictly outside the repo at `~/.googleplay/play-service-account.json` (`chmod 600`) and never print key contents or access tokens.
 - **Never ship a debug-signed production release:** `OzOTVAndroid/app/build.gradle.kts` leaves `signingConfig = null` when `signing.properties` is missing unless `-PallowDebugReleaseSigning=true` is passed explicitly for local sideload testing. Always verify the production certificate DN (`CN=OzOTV`) via `apksigner` before publishing so upgrades replace previous installs cleanly.
-- **Never publish a public GitHub Release or upload to Google Play without explicit user confirmation:** Build, verify, stage checksums/notes, and confirm with the user first.
+- **Never publish a public GitHub Release or promote to Google Play Production without explicit user confirmation:** Build, verify, stage checksums/notes (or upload as `internal` / `draft`), and confirm with the user first.
 
 ---
 
@@ -20,12 +20,13 @@ Run this workflow whenever cutting and publishing a new Android OzOTV version (`
    - Increment `versionCode` (strictly greater than every previously distributed build).
    - Set `versionName = "X.Y.Z"` (`base.archivesName` automatically produces `OzOTV-Android-vX.Y.Z-release.apk` / `.aab`).
    - Update `USER_AGENT` in `OzOTVAndroid/app/src/main/java/com/ozotv/byd/data/XtreamClient.kt` if major version changed (`OzOTV/2.0 (Android)`).
-2. **Pre-release manifest & security checks:**
+2. **Pre-release manifest, SDK & 16 KB compliance checks:**
+   - Confirm `compileSdk = 36` and `targetSdk = 36` (Google Play mobile requirement; keep `platforms;android-36` and `build-tools;36.0.0` installed).
+   - Confirm `androidx.graphics:graphics-path:1.0.1` + AGP `8.10+` so all 64-bit `.so` segments inside the `.aab` satisfy Google Play's **16 KB ELF page alignment** (`PT_LOAD p_align >= 16384`).
    - Confirm `android:allowBackup="false"` in `OzOTVAndroid/app/src/main/AndroidManifest.xml` (protects stored credentials & Parental PIN).
    - Confirm `android:banner="@drawable/tv_banner"` (320×180 vector TV banner, not square `ic_launcher`) and `LEANBACK_LAUNCHER` intent filter remain present.
    - Confirm `XtreamClient.sharedHttpClient` allows HTTP→HTTPS upgrades (`followSslRedirects(true)`) while explicitly blocking HTTPS→HTTP downgrades via its network interceptor.
    - Confirm `OzOTVAndroid/signing.properties` and the referenced `.keystore` exist on disk before building release artifacts.
-   - **Google Play note:** `compileSdk = 34` / `targetSdk = 34` satisfies sideloading, BYD DiLink, and Android TV. For Google Play **mobile** submissions, upgrade `compileSdk` / `targetSdk` to Google Play's current mobile API requirement (API 36) with the matching Android SDK platform installed first.
 
 ---
 
@@ -83,14 +84,23 @@ Confirm:
 
 1. Present the verified APK/AAB sizes, `apksigner` certificate digest, `aapt2` badging version, and SHA-256 checksums to the user, and **wait for explicit confirmation** before publishing publicly.
 2. Commit Android release changes and push/tag (`v<X.Y.Z>`).
-3. Publish to **GitHub Releases** (matching the `v1.0.0` multi-platform format with SHA-256 checksum table):
+3. **Upload to Google Play Console (API v3):**
+   - *First-ever publish only:* Create the app in Play Console and upload the very first `.aab` manually once (initializes `com.ozotv.android` and enrolls Play App Signing).
+   - *All subsequent releases (automated via `OzOTVAndroid/scripts/upload_play.py`):*
+     ```bash
+     python3 OzOTVAndroid/scripts/upload_play.py \
+       --aab "OzOTVAndroid/app/build/outputs/bundle/release/OzOTV-Android-v<X.Y.Z>-release.aab" \
+       --track internal \
+       --status draft \
+       --notes "OzOTV v<X.Y.Z> release notes"
+     ```
+4. **Publish to GitHub Releases** (matching the multi-platform format with SHA-256 checksum table):
    ```bash
    gh release create "v<X.Y.Z>" \
      "OzOTVAndroid/app/build/outputs/apk/release/OzOTV-Android-v<X.Y.Z>-release.apk" \
      --title "OzOTV v<X.Y.Z>" \
      --notes-file /tmp/release-notes.md
    ```
-   *(Or upload the `.aab` to Google Play Console under Release → Production / Internal Testing.)*
 
 ---
 

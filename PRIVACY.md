@@ -3,7 +3,7 @@
 **Effective Date:** December 3, 2026  
 **Developer:** Sakr Omera
 
-OzOTV IPTV Player ("OzOTV") is a standalone media player for Apple TV, iPhone, and iPad. Your privacy is built in by design: **OzOTV does not collect, sell, share, or track personal data.**
+OzOTV IPTV Player ("OzOTV") is a standalone media player for Apple TV, iPhone, iPad, and Android (Phones, Tablets, Android TV, and Car Infotainment). Your privacy is built in by design: **OzOTV does not collect, sell, share, or track personal data.**
 
 ---
 
@@ -12,7 +12,7 @@ OzOTV IPTV Player ("OzOTV") is a standalone media player for Apple TV, iPhone, a
 
 ## 2. On-Device Storage
 To provide core media player features, OzOTV stores the following data **locally on your device**:
-- Provider server URLs and credentials you enter (stored in Apple Keychain).
+- Provider server URLs and credentials you enter (stored in Apple Keychain on Apple devices and private app storage with backup disabled on Android).
 - Cached channel/movie/series catalogs, playback progress, watch history, favourites, watch later list, hidden categories, taste profile, parental control PIN, and app preferences.
 - Offline video downloads you explicitly initiate.
 
