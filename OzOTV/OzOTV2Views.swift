@@ -824,19 +824,26 @@ struct TVFloatingGlassNavBar: View {
     let hasProviderSwitchResult: Bool
     let isKidsProfile: Bool
     let badgeCountMyStuff: Int
+    var showDiscover: Bool = false
+    var focusTrigger: Int = 0
+    var defaultFocusEnabled: Bool = true
     let onSelect: (TVSidebarDestination) -> Void
     var onMoveDown: (() -> Void)? = nil
 
     @FocusState private var focusedItem: TVSidebarDestination?
-    @State private var tabSwitchTask: Task<Void, Never>?
+    @State private var focusRetryTask: Task<Void, Never>?
     @Namespace private var navFocusScope
 
     private var mainTabs: [TVSidebarDestination] {
-        [.search, .home, .liveTV, .movies, .series, .myStuff]
+        showDiscover
+            ? [.search, .home, .liveTV, .movies, .series, .discover, .myStuff]
+            : [.search, .home, .liveTV, .movies, .series, .myStuff]
     }
 
-    private var autoSwitchTabs: Set<TVSidebarDestination> {
-        [.home, .liveTV, .movies, .series, .myStuff]
+    private var sectionTabs: Set<TVSidebarDestination> {
+        showDiscover
+            ? [.home, .liveTV, .movies, .series, .discover, .myStuff]
+            : [.home, .liveTV, .movies, .series, .myStuff]
     }
 
     var body: some View {
@@ -867,7 +874,6 @@ struct TVFloatingGlassNavBar: View {
                     let isSelected = activeDestination == item
                     let isFocused = focusedItem == item
                     Button {
-                        tabSwitchTask?.cancel()
                         let staysInBar = item != .search && item != .playSomething && item != .profiles && item != .settings
                         onSelect(item)
                         if staysInBar {
@@ -919,6 +925,7 @@ struct TVFloatingGlassNavBar: View {
                     .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
                     .focused($focusedItem, equals: item)
                     .prefersDefaultFocus(isSelected, in: navFocusScope)
+                    .accessibilityIdentifier("nav.tab.\(item.rawValue)")
                 }
             }
             .padding(.horizontal, 14)
@@ -962,6 +969,7 @@ struct TVFloatingGlassNavBar: View {
                 .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
                 .focused($focusedItem, equals: .settings)
                 .accessibilityLabel(L10n.t("Settings", language: lang))
+                .accessibilityIdentifier("nav.tab.settings")
             }
         }
         .opacity(barHasFocus ? 1.0 : 0.78)
@@ -972,8 +980,22 @@ struct TVFloatingGlassNavBar: View {
         .zIndex(30)
         .focusScope(navFocusScope)
         .focusSection()
+        .defaultFocus($focusedItem, defaultFocusEnabled ? activeDestination : nil, priority: .userInitiated)
+        .onAppear {
+            if defaultFocusEnabled {
+                claimFocus(target: activeDestination)
+            }
+        }
+        .onDisappear {
+            focusRetryTask?.cancel()
+        }
+        .onChange(of: focusTrigger) { _, _ in
+            claimFocus(target: activeDestination)
+        }
         .onChange(of: focusedItem) { oldValue, newValue in
-            tabSwitchTask?.cancel()
+            if oldValue != nil, newValue != nil, oldValue != newValue {
+                focusRetryTask?.cancel()
+            }
             // Whenever focus enters the top nav bar from page content below, land on the active page's tab without switching sections.
             if oldValue == nil, let newValue, newValue != activeDestination {
                 let isInBar = mainTabs.contains(activeDestination)
@@ -986,42 +1008,36 @@ struct TVFloatingGlassNavBar: View {
                             focusedItem = activeDestination
                         }
                     }
-                    return
                 }
             }
-            // Auto-switch primary tabs after a brief dwell so swiping across the top bar loads sections without requiring a click.
-            if oldValue != nil,
-               let target = newValue,
-               autoSwitchTabs.contains(target),
-               target != activeDestination {
-                tabSwitchTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(350))
-                    guard !Task.isCancelled, focusedItem == target, activeDestination != target else { return }
-                    onSelect(target)
-                    focusedItem = target
-                    DispatchQueue.main.async {
-                        if focusedItem == target {
-                            focusedItem = target
-                        }
-                    }
-                }
-            }
-        }
-        .onDisappear {
-            tabSwitchTask?.cancel()
         }
         .onMoveCommand { direction in
             if direction == .down {
-                tabSwitchTask?.cancel()
-                if let target = focusedItem, autoSwitchTabs.contains(target), target != activeDestination {
+                focusRetryTask?.cancel()
+                if let target = focusedItem, sectionTabs.contains(target), target != activeDestination {
                     onSelect(target)
                     focusedItem = nil
-                    DispatchQueue.main.async {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(60))
                         onMoveDown?()
                     }
                 } else {
                     focusedItem = nil
                     onMoveDown?()
+                }
+            }
+        }
+    }
+
+    private func claimFocus(target: TVSidebarDestination) {
+        focusRetryTask?.cancel()
+        focusedItem = target
+        focusRetryTask = Task { @MainActor in
+            for delayMs in [80, 180, 220, 260] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, defaultFocusEnabled else { return }
+                if focusedItem != target {
+                    focusedItem = target
                 }
             }
         }
@@ -1094,6 +1110,7 @@ struct TVFloatingGlassNavBar: View {
         .focused($focusedItem, equals: destination)
         .accessibilityLabel(L10n.format(destination == .providers ? "Provider: {1}" : "Profile: {1}", name, language: lang))
         .accessibilityHint(destination == .providers && hasProviderSwitchResult ? L10n.t("Review provider switch details", language: lang) : "")
+        .accessibilityIdentifier("nav.tab.\(destination.rawValue)")
     }
 }
 
@@ -1357,7 +1374,7 @@ struct TVLivingFocusStage: View {
                             }
                         }
 
-                        if let prog = focused.progress, prog > 0.02, prog < 0.96 {
+                        if let prog = focused.progress, prog > 0.02, prog < WatchHistoryEntry.completionThreshold {
                             ProgressView(value: prog)
                                 .tint(theme.accent)
                                 .frame(maxWidth: 440)
@@ -1385,6 +1402,7 @@ struct TVLivingFocusStage: View {
                 }
                 .padding(.horizontal, richDetailsMode ? 26 : 54)
                 .padding(.bottom, richDetailsMode ? 16 : 22)
+                .frame(maxWidth: .infinity, alignment: .bottomLeading)
             }
         }
         .frame(height: richDetailsMode ? 200 : (compact ? 280 : 365))
@@ -1396,7 +1414,7 @@ struct TVLivingFocusStage: View {
         .padding(.horizontal, richDetailsMode ? 54 : 0)
         .padding(.bottom, richDetailsMode ? 10 : 0)
         .animation(.easeInOut(duration: 0.22), value: compact)
-        .onChange(of: focused?.item.id) { _, _ in
+        .onChange(of: focused.map { "\($0.section.id)-\($0.item.id)" }) { _, _ in
             loadDetailsAndColor(for: focused)
         }
         .onAppear {
@@ -1804,6 +1822,7 @@ private struct TVPosterWallCategoryTile: View {
 private struct TVFocusRevealPosterCard: View {
     @Environment(\.isFocused) private var isFocused
     @Environment(\.ozTheme) private var theme
+    @Environment(\.appLanguage) private var lang
 
     let item: StreamItem
     let section: LibrarySection
@@ -1812,6 +1831,7 @@ private struct TVFocusRevealPosterCard: View {
     let is4K: Bool
     let isFavourite: Bool
     let progress: Double?
+    var isWatched: Bool = false
 
     private static let pageNavy = Color(red: 0.035, green: 0.045, blue: 0.075)
 
@@ -1878,7 +1898,7 @@ private struct TVFocusRevealPosterCard: View {
                 .transition(.opacity)
             }
 
-            if let progress, progress > 0.02, progress < 0.96 {
+            if let progress, progress > 0.02, progress < WatchHistoryEntry.completionThreshold {
                 GeometryReader { bar in
                     ZStack(alignment: .leading) {
                         Rectangle().fill(Color.white.opacity(0.18))
@@ -1895,7 +1915,16 @@ private struct TVFocusRevealPosterCard: View {
                 .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
         )
         .overlay(alignment: .topLeading) {
-            if is4K {
+            let showWatched = section != .live && (isWatched || (progress ?? 0) >= WatchHistoryEntry.completionThreshold)
+            if showWatched {
+                Label(L10n.t("Watched", language: lang), systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 15, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.green.opacity(0.92), in: Capsule())
+                    .padding(10)
+            } else if is4K {
                 Text("4K")
                     .font(.system(size: 15, weight: .heavy, design: .rounded))
                     .foregroundStyle(.white.opacity(0.95))
@@ -1937,6 +1966,7 @@ struct TVMediaStorefrontView: View {
     @Binding var lastFocusedItemID: String?
     var focusTrigger: Int = 0
     var autoFocusOnAppear: Bool = true
+    var onContentFocused: (() -> Void)? = nil
     let onUnlockHiddenCategories: () -> Void
     let onSelectItem: (LibrarySection, StreamItem, [StreamItem]) -> Void
     let onToggleFavourite: (StreamItem, LibrarySection) -> Void
@@ -1948,6 +1978,8 @@ struct TVMediaStorefrontView: View {
     @State private var stageDebounceTask: Task<Void, Never>?
     @State private var enteredFolderFromCategories = false
     @State private var returnedToCategoriesFromFolder = false
+    @State private var focusRestoreTask: Task<Void, Never>?
+    @State private var restoringFolderTargetID: String?
     @FocusState private var focusedCardKey: String?
     @FocusState private var focusedFolderID: String?
 
@@ -2051,6 +2083,7 @@ struct TVMediaStorefrontView: View {
         }
         .onChange(of: focusedCardKey) { _, newKey in
             guard let newKey else { return }
+            onContentFocused?()
             let rawID = newKey.split(separator: "-", maxSplits: 1).last.map(String.init) ?? newKey
             lastFocusedItemID = rawID
             stageDebounceTask?.cancel()
@@ -2064,6 +2097,16 @@ struct TVMediaStorefrontView: View {
         }
         .onChange(of: focusedFolderID) { _, newFolderID in
             guard let newFolderID else { return }
+            if let pending = restoringFolderTargetID {
+                if newFolderID == pending {
+                    restoringFolderTargetID = nil
+                    focusRestoreTask?.cancel()
+                } else {
+                    // Ignore transient UIKit row-0 focus while ScrollViewReader is still scrolling to `pending`.
+                    return
+                }
+            }
+            onContentFocused?()
             lastFocusedFolderID = newFolderID
             stageDebounceTask?.cancel()
             stageDebounceTask = Task { @MainActor in
@@ -2074,6 +2117,16 @@ struct TVMediaStorefrontView: View {
                     focusedStage = makeStageItem(for: lead, subtitle: catName)
                 }
             }
+        }
+        .onChange(of: selectedFolderID) { oldFolder, newFolder in
+            if oldFolder != nil && newFolder == nil {
+                returnedToCategoriesFromFolder = true
+            } else if oldFolder == nil && newFolder != nil {
+                enteredFolderFromCategories = true
+            }
+        }
+        .onDisappear {
+            focusRestoreTask?.cancel()
         }
     }
 
@@ -2139,48 +2192,82 @@ struct TVMediaStorefrontView: View {
                     }
                     .frame(maxWidth: .infinity)
                 } else {
+                    let cols = 7
+                    let rowCount = (folderItems.count + cols - 1) / cols
+                    let targetID = lastFocusedItemID.flatMap { saved in
+                        folderItems.contains(where: { $0.id == saved }) ? saved : nil
+                    } ?? folderItems.first?.id
+                    let targetRow = targetID.flatMap { id in folderItems.firstIndex(where: { $0.id == id }) }.map { $0 / cols } ?? 0
+                    let shouldFocus = enteredFolderFromCategories || autoFocusOnAppear
                     ScrollViewReader { proxy in
                         ScrollView(.vertical) {
-                            LazyVGrid(
-                                columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 7),
-                                spacing: 26
-                            ) {
-                                ForEach(folderItems) { item in
-                                    storefrontPosterButton(item: item, queue: folderItems, focusKey: "cat-\(item.id)")
-                                        .id("mitem-\(item.id)")
+                            LazyVStack(spacing: 26) {
+                                ForEach(0..<rowCount, id: \.self) { rowIdx in
+                                    let start = rowIdx * cols
+                                    let end = min(start + cols, folderItems.count)
+                                    HStack(spacing: 22) {
+                                        ForEach(start..<end, id: \.self) { idx in
+                                            let item = folderItems[idx]
+                                            storefrontPosterButton(item: item, queue: folderItems, focusKey: "cat-\(item.id)")
+                                                .frame(maxWidth: .infinity)
+                                        }
+                                        if end - start < cols {
+                                            ForEach(0..<(cols - (end - start)), id: \.self) { _ in
+                                                Color.clear.frame(maxWidth: .infinity)
+                                            }
+                                        }
+                                    }
+                                    .id(rowIdx)
                                 }
                             }
                             .padding(.horizontal, 54)
                             .padding(.vertical, 24)
                         }
+                        .defaultFocus($focusedCardKey, shouldFocus ? targetID.map { "cat-\($0)" } : nil, priority: .userInitiated)
                         .onAppear {
-                            let shouldFocus = enteredFolderFromCategories || autoFocusOnAppear
                             enteredFolderFromCategories = false
-                            let targetID = lastFocusedItemID.flatMap { saved in
-                                folderItems.contains(where: { $0.id == saved }) ? saved : nil
-                            } ?? folderItems.first?.id
-                            if let targetID {
-                                if shouldFocus {
-                                    focusedCardKey = "cat-\(targetID)"
+                            guard let targetID else { return }
+                            let targetKey = "cat-\(targetID)"
+                            focusRestoreTask?.cancel()
+                            focusRestoreTask = Task { @MainActor in
+                                if targetRow > 0 {
+                                    proxy.scrollTo(targetRow, anchor: .center)
+                                    try? await Task.sleep(for: .milliseconds(60))
+                                    guard !Task.isCancelled else { return }
+                                    proxy.scrollTo(targetRow, anchor: .center)
+                                    try? await Task.sleep(for: .milliseconds(60))
+                                    guard !Task.isCancelled else { return }
                                 }
-                                DispatchQueue.main.async {
-                                    if targetID != folderItems.first?.id {
-                                        proxy.scrollTo("mitem-\(targetID)", anchor: .center)
-                                    }
-                                    if shouldFocus {
-                                        focusedCardKey = "cat-\(targetID)"
+                                if shouldFocus {
+                                    focusedCardKey = targetKey
+                                    try? await Task.sleep(for: .milliseconds(120))
+                                    guard !Task.isCancelled else { return }
+                                    if focusedCardKey != targetKey {
+                                        if targetRow > 0 {
+                                            proxy.scrollTo(targetRow, anchor: .center)
+                                            try? await Task.sleep(for: .milliseconds(80))
+                                            guard !Task.isCancelled else { return }
+                                        }
+                                        focusedCardKey = targetKey
                                     }
                                 }
                             }
                         }
                         .onChange(of: focusTrigger) { _, _ in
-                            let targetID = lastFocusedItemID.flatMap { saved in
-                                folderItems.contains(where: { $0.id == saved }) ? saved : nil
-                            } ?? folderItems.first?.id
-                            if let targetID {
-                                DispatchQueue.main.async {
-                                    proxy.scrollTo("mitem-\(targetID)", anchor: .center)
-                                    focusedCardKey = "cat-\(targetID)"
+                            guard let targetID else { return }
+                            let targetKey = "cat-\(targetID)"
+                            focusRestoreTask?.cancel()
+                            focusRestoreTask = Task { @MainActor in
+                                if targetRow > 0 {
+                                    proxy.scrollTo(targetRow, anchor: .center)
+                                    try? await Task.sleep(for: .milliseconds(60))
+                                    guard !Task.isCancelled else { return }
+                                }
+                                focusedCardKey = targetKey
+                                try? await Task.sleep(for: .milliseconds(120))
+                                guard !Task.isCancelled else { return }
+                                if focusedCardKey != targetKey {
+                                    focusedCardKey = targetKey
                                 }
                             }
                         }
@@ -2189,137 +2276,182 @@ struct TVMediaStorefrontView: View {
                 }
             }
         } else {
-            let allCats = store.categories[section] ?? []
-            let hiddenCount = allCats.filter { userStore.isCategoryHidden($0.id, in: section) }.count
-            let categories = visibleCategories
-            let previews = store.categoryPreviews[section] ?? [:]
+            storefrontCategoriesGridView()
+        }
+    }
 
-            ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 14) {
-                            Text(t("Categories"))
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
+    private func storefrontCategoriesGridView() -> some View {
+        let allCats = store.categories[section] ?? []
+        let hiddenCount = allCats.filter { userStore.isCategoryHidden($0.id, in: section) }.count
+        let categories = visibleCategories
+        let previews = store.categoryPreviews[section] ?? [:]
+        let cols = 3
+        let rowCount = (categories.count + cols - 1) / cols
+        let target = lastFocusedFolderID.flatMap { saved in
+            categories.contains(where: { $0.id == saved }) ? saved : nil
+        } ?? categories.first?.id
+        let targetRow = target.flatMap { id in categories.firstIndex(where: { $0.id == id }) }.map { $0 / cols } ?? 0
+        let shouldFocus = returnedToCategoriesFromFolder || autoFocusOnAppear
+
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 14) {
+                        Text(t("Categories"))
+                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                        Text(tf("{1} categories", categories.count.formatted()))
+                            .font(.system(size: 21, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(theme.accent.opacity(0.15), in: Capsule())
+                        Spacer()
+                        if !userStore.activeProfile.isKids && (hiddenCount > 0 || showHiddenCategories) {
+                            Button {
+                                if showHiddenCategories {
+                                    showHiddenCategories = false
+                                } else if appSettings.hasParentalPIN {
+                                    onUnlockHiddenCategories()
+                                } else {
+                                    showHiddenCategories = true
+                                }
+                            } label: {
+                                Label(
+                                    showHiddenCategories ? t("Hide Hidden") : tf("Hidden ({1})", "\(hiddenCount)"),
+                                    systemImage: showHiddenCategories ? "eye.slash" : "eye"
+                                )
+                                .font(.system(size: 22, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white)
-                            Text(tf("{1} categories", categories.count.formatted()))
-                                .font(.system(size: 21, weight: .semibold))
-                                .foregroundStyle(theme.accent)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(theme.accent.opacity(0.15), in: Capsule())
-                            Spacer()
-                            if !userStore.activeProfile.isKids && (hiddenCount > 0 || showHiddenCategories) {
-                                Button {
-                                    if showHiddenCategories {
-                                        showHiddenCategories = false
-                                    } else if appSettings.hasParentalPIN {
-                                        onUnlockHiddenCategories()
-                                    } else {
-                                        showHiddenCategories = true
-                                    }
-                                } label: {
-                                    Label(
-                                        showHiddenCategories ? t("Hide Hidden") : tf("Hidden ({1})", "\(hiddenCount)"),
-                                        systemImage: showHiddenCategories ? "eye.slash" : "eye"
-                                    )
-                                    .font(.system(size: 22, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 8)
-                                    .background(Color.white.opacity(0.11), in: Capsule())
-                                }
-                                .buttonStyle(OzPillButtonStyle())
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.11), in: Capsule())
                             }
+                            .buttonStyle(OzPillButtonStyle())
                         }
-                        .padding(.horizontal, 54)
-                        .padding(.top, 10)
+                    }
+                    .padding(.horizontal, 54)
+                    .padding(.top, 10)
 
-                        LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 3),
-                            spacing: 20
-                        ) {
-                            ForEach(categories) { category in
-                                let preview = previews[category.id]
-                                let count = preview?.itemCount ?? 0
-                                let isPinned = userStore.isPinnedCategory(category.id, in: section)
-                                let isHidden = userStore.isCategoryHidden(category.id, in: section)
-                                Button {
-                                    lastFocusedFolderID = category.id
-                                    lastFocusedItemID = nil
-                                    enteredFolderFromCategories = true
-                                    selectedFolderID = category.id
-                                } label: {
-                                    TVPosterWallCategoryTile(
-                                        title: category.name,
-                                        countText: isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()),
-                                        artworkURLs: preview?.artworkURLs ?? [],
-                                        fallbackIcon: section.icon,
-                                        isPinned: isPinned,
-                                        isHidden: isHidden,
-                                        height: 172
-                                    )
-                                }
-                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.04, fillOnFocus: false, focusBorderColor: theme.accent))
-                                .focused($focusedFolderID, equals: category.id)
-                                .id("mfolder-\(category.id)")
-                                .contextMenu {
+                    LazyVStack(spacing: 20) {
+                        ForEach(0..<rowCount, id: \.self) { rowIdx in
+                            let start = rowIdx * cols
+                            let end = min(start + cols, categories.count)
+                            HStack(spacing: 22) {
+                                ForEach(start..<end, id: \.self) { idx in
+                                    let category = categories[idx]
+                                    let preview = previews[category.id]
+                                    let count = preview?.itemCount ?? 0
+                                    let isPinned = userStore.isPinnedCategory(category.id, in: section)
+                                    let isHidden = userStore.isCategoryHidden(category.id, in: section)
                                     Button {
-                                        userStore.togglePinnedCategory(category.id, in: section)
+                                        lastFocusedFolderID = category.id
+                                        enteredFolderFromCategories = true
+                                        selectedFolderID = category.id
                                     } label: {
-                                        Label(
-                                            isPinned ? t("Unpin Category") : t("Pin Category to Top"),
-                                            systemImage: isPinned ? "pin.slash" : "pin"
+                                        TVPosterWallCategoryTile(
+                                            title: category.name,
+                                            countText: isHidden ? tf("Hidden · {1} titles", count.formatted()) : tf("{1} titles", count.formatted()),
+                                            artworkURLs: preview?.artworkURLs ?? [],
+                                            fallbackIcon: section.icon,
+                                            isPinned: isPinned,
+                                            isHidden: isHidden,
+                                            height: 172
                                         )
                                     }
-                                    Button(role: isHidden ? nil : .destructive) {
-                                        userStore.toggleCategoryHidden(category.id, in: section)
-                                    } label: {
-                                        Label(
-                                            isHidden ? t("Unhide Category") : t("Hide Category"),
-                                            systemImage: isHidden ? "eye" : "eye.slash"
-                                        )
+                                    .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.04, fillOnFocus: false, focusBorderColor: theme.accent))
+                                    .focused($focusedFolderID, equals: category.id)
+                                    .frame(maxWidth: .infinity)
+                                    .accessibilityIdentifier("storefront.\(section.id.lowercased()).category.\(category.id)")
+                                    .contextMenu {
+                                        Button {
+                                            userStore.togglePinnedCategory(category.id, in: section)
+                                        } label: {
+                                            Label(
+                                                isPinned ? t("Unpin Category") : t("Pin Category to Top"),
+                                                systemImage: isPinned ? "pin.slash" : "pin"
+                                            )
+                                        }
+                                        Button(role: isHidden ? nil : .destructive) {
+                                            userStore.toggleCategoryHidden(category.id, in: section)
+                                        } label: {
+                                            Label(
+                                                isHidden ? t("Unhide Category") : t("Hide Category"),
+                                                systemImage: isHidden ? "eye" : "eye.slash"
+                                            )
+                                        }
+                                    }
+                                }
+                                if end - start < cols {
+                                    ForEach(0..<(cols - (end - start)), id: \.self) { _ in
+                                        Color.clear.frame(maxWidth: .infinity)
                                     }
                                 }
                             }
-                        }
-                        .padding(.horizontal, 54)
-                        .padding(.vertical, 12)
-                    }
-                }
-                .onAppear {
-                    let shouldFocus = returnedToCategoriesFromFolder || autoFocusOnAppear
-                    returnedToCategoriesFromFolder = false
-                    let target = lastFocusedFolderID.flatMap { saved in
-                        categories.contains(where: { $0.id == saved }) ? saved : nil
-                    } ?? categories.first?.id
-                    if let target {
-                        if shouldFocus {
-                            focusedFolderID = target
-                        }
-                        DispatchQueue.main.async {
-                            if target != categories.first?.id {
-                                proxy.scrollTo("mfolder-\(target)", anchor: .center)
-                            }
-                            if shouldFocus {
-                                focusedFolderID = target
-                            }
+                            .id(rowIdx)
                         }
                     }
+                    .padding(.horizontal, 54)
+                    .padding(.vertical, 12)
                 }
-                .onChange(of: focusTrigger) { _, _ in
-                    let target = lastFocusedFolderID.flatMap { saved in
-                        categories.contains(where: { $0.id == saved }) ? saved : nil
-                    } ?? categories.first?.id
-                    if let target {
-                        DispatchQueue.main.async {
-                            proxy.scrollTo("mfolder-\(target)", anchor: .center)
+            }
+            .defaultFocus($focusedFolderID, (shouldFocus && targetRow == 0) ? target : nil, priority: .userInitiated)
+            .onAppear {
+                returnedToCategoriesFromFolder = false
+                guard let target else { return }
+                focusRestoreTask?.cancel()
+                restoringFolderTargetID = shouldFocus ? target : nil
+                focusRestoreTask = Task { @MainActor in
+                    defer {
+                        if restoringFolderTargetID == target {
+                            restoringFolderTargetID = nil
+                        }
+                    }
+                    if targetRow > 0 {
+                        proxy.scrollTo(targetRow, anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(targetRow, anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled else { return }
+                    }
+                    if shouldFocus {
+                        focusedFolderID = nil
+                        try? await Task.sleep(for: .milliseconds(25))
+                        guard !Task.isCancelled else { return }
+                        focusedFolderID = target
+                        for delayMs in [120, 220] {
+                            try? await Task.sleep(for: .milliseconds(delayMs))
+                            guard !Task.isCancelled, restoringFolderTargetID == target, focusedFolderID != target else { return }
+                            if targetRow > 0 {
+                                proxy.scrollTo(targetRow, anchor: .center)
+                                try? await Task.sleep(for: .milliseconds(60))
+                                guard !Task.isCancelled, restoringFolderTargetID == target, focusedFolderID != target else { return }
+                            }
                             focusedFolderID = target
                         }
                     }
                 }
             }
-            .focusSection()
+            .onChange(of: focusTrigger) { _, _ in
+                guard let target else { return }
+                focusRestoreTask?.cancel()
+                focusRestoreTask = Task { @MainActor in
+                    if targetRow > 0 {
+                        proxy.scrollTo(targetRow, anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard !Task.isCancelled else { return }
+                    }
+                    focusedFolderID = target
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    if focusedFolderID != target {
+                        focusedFolderID = target
+                    }
+                }
+            }
         }
+        .focusSection()
     }
 
     @ViewBuilder
@@ -2332,7 +2464,11 @@ struct TVMediaStorefrontView: View {
         let yearText = item.releaseYear.map(String.init) ?? TopShelfEntry.inferReleaseYear(from: item.name).map(String.init)
         let metaLine = [yearText, ratingText].compactMap { $0 }.joined(separator: " · ")
         let is4K = TopShelfEntry.inferQualityTags(from: item.name).contains("4K")
-        let prog = userStore.historyEntry(for: item.id, in: section)?.progress
+        let historyEntry = userStore.historyEntry(for: item.id, in: section)
+        let prog = historyEntry?.progress
+        let watched = (historyEntry?.isCompleted == true)
+            || (historyEntry?.manuallyMarkedWatched == true)
+            || (section == .movies && userStore.tasteProfile.watchedItemIDs.contains("\(section.id)-\(item.id)"))
 
         Button {
             lastFocusedItemID = item.id
@@ -2345,11 +2481,13 @@ struct TVMediaStorefrontView: View {
                 metaLine: metaLine,
                 is4K: is4K,
                 isFavourite: fav,
-                progress: prog
+                progress: prog,
+                isWatched: watched
             )
         }
         .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.07, fillOnFocus: false))
         .focused($focusedCardKey, equals: focusKey)
+        .accessibilityIdentifier("storefront.\(section.id.lowercased()).item.\(item.id)")
         .contextMenu {
             Button {
                 onToggleFavourite(item, section)
@@ -2375,21 +2513,25 @@ struct TVMediaStorefrontView: View {
 }
 
 private struct DeskLiveVideoSurface: UIViewRepresentable {
-    let player: VLCMediaPlayer
+    let playerBox: OzVLCPlayerBox
 
     func makeUIView(context: Context) -> OzVLCAutoLayoutView {
         let view = OzVLCAutoLayoutView()
-        view.onVideoSubviewAttachedOrResized = { [weak player, weak view] in
-            guard let player else { return }
-            OzVLCPlayerConfig.syncVideoOutputGeometry(player: player, aspectRatio: "default", drawableView: view)
+        view.onVideoSubviewAttachedOrResized = { [weak playerBox, weak view] in
+            guard let playerBox else { return }
+            OzVLCPlayerConfig.syncVideoOutputGeometry(player: playerBox.player, aspectRatio: "default", drawableView: view)
         }
-        player.drawable = view
+        playerBox.player.drawable = view
         return view
     }
 
     func updateUIView(_ uiView: OzVLCAutoLayoutView, context: Context) {
-        if player.drawable as? UIView !== uiView {
-            player.drawable = uiView
+        uiView.onVideoSubviewAttachedOrResized = { [weak playerBox, weak uiView] in
+            guard let playerBox else { return }
+            OzVLCPlayerConfig.syncVideoOutputGeometry(player: playerBox.player, aspectRatio: "default", drawableView: uiView)
+        }
+        if playerBox.player.drawable as? UIView !== uiView {
+            playerBox.player.drawable = uiView
         }
     }
 }
@@ -2411,15 +2553,17 @@ struct TVLiveBroadcastDeskView: View {
     @Binding var lastFocusedChannelID: String?
     var focusTrigger: Int = 0
     var autoFocusOnAppear: Bool = true
+    var onContentFocused: (() -> Void)? = nil
     let resolvePlaybackURL: (StreamItem) -> URL?
     let onPlayFullscreen: (StreamItem, [StreamItem]) -> Void
-    let onOpenMultiView: ([StreamItem]) -> Void
     let onOpenTVGuide: (() -> Void)?
     let onOpenCustomLists: () -> Void
     let onUnlockHiddenCategories: () -> Void
     let onToggleFavourite: (StreamItem) -> Void
     @State private var enteredFolderFromCategories = false
     @State private var returnedToCategoriesFromFolder = false
+    @State private var folderFocusRestoreTask: Task<Void, Never>?
+    @State private var restoringFolderTargetID: String?
     @FocusState private var focusedFolderID: String?
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
@@ -2556,6 +2700,7 @@ struct TVLiveBroadcastDeskView: View {
                             .background(Capsule().fill(isSelected ? theme.accent : Color.white.opacity(0.09)))
                         }
                         .buttonStyle(OzPillButtonStyle())
+                        .accessibilityIdentifier("live.pill.\(pill.id)")
                     }
                 }
                 .padding(.horizontal, 54)
@@ -2567,6 +2712,16 @@ struct TVLiveBroadcastDeskView: View {
 
             lowerBrowsePane(pill: currentPill, channels: channels)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onChange(of: selectedFolderID) { oldFolder, newFolder in
+            if oldFolder != nil && newFolder == nil {
+                returnedToCategoriesFromFolder = true
+            } else if oldFolder == nil && newFolder != nil {
+                enteredFolderFromCategories = true
+            }
+        }
+        .onDisappear {
+            folderFocusRestoreTask?.cancel()
         }
     }
 
@@ -2638,6 +2793,13 @@ struct TVLiveBroadcastDeskView: View {
         let hiddenCount = allLiveCategories.filter { userStore.isCategoryHidden($0.id, in: .live) }.count
         let categories = visibleLiveCategories
         let previews = store.categoryPreviews[.live] ?? [:]
+        let cols = 3
+        let rowCount = (categories.count + cols - 1) / cols
+        let target = lastFocusedFolderID.flatMap { saved in
+            categories.contains(where: { $0.id == saved }) ? saved : nil
+        } ?? categories.first?.id
+        let targetRow = target.flatMap { id in categories.firstIndex(where: { $0.id == id }) }.map { $0 / cols } ?? 0
+        let shouldFocus = returnedToCategoriesFromFolder || autoFocusOnAppear
 
         return ScrollViewReader { proxy in
             ScrollView(.vertical) {
@@ -2669,88 +2831,133 @@ struct TVLiveBroadcastDeskView: View {
                         .padding(.horizontal, 54)
                     }
 
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 3),
-                        spacing: 20
-                    ) {
-                        ForEach(categories) { category in
-                            let preview = previews[category.id]
-                            let count = preview?.itemCount ?? 0
-                            let isPinned = userStore.isPinnedCategory(category.id, in: .live)
-                            let isHidden = userStore.isCategoryHidden(category.id, in: .live)
-                            Button {
-                                lastFocusedFolderID = category.id
-                                enteredFolderFromCategories = true
-                                selectedFolderID = category.id
-                            } label: {
-                                TVPosterWallCategoryTile(
-                                    title: category.name,
-                                    countText: isHidden ? tf("Hidden · {1} channels", count.formatted()) : tf("{1} channels", count.formatted()),
-                                    artworkURLs: preview?.artworkURLs ?? [],
-                                    fallbackIcon: "tv.fill",
-                                    isPinned: isPinned,
-                                    isHidden: isHidden,
-                                    isLiveLogos: true,
-                                    height: 148
-                                )
-                            }
-                            .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.04, fillOnFocus: false, focusBorderColor: theme.accent))
-                            .focused($focusedFolderID, equals: category.id)
-                            .id("folder-\(category.id)")
-                            .contextMenu {
-                                Button {
-                                    userStore.togglePinnedCategory(category.id, in: .live)
-                                } label: {
-                                    Label(
-                                            isPinned ? t("Unpin Category") : t("Pin Category to Top"),
-                                            systemImage: isPinned ? "pin.slash" : "pin"
-                                    )
+                    LazyVStack(spacing: 20) {
+                        ForEach(0..<rowCount, id: \.self) { rowIdx in
+                            let start = rowIdx * cols
+                            let end = min(start + cols, categories.count)
+                            HStack(spacing: 22) {
+                                ForEach(start..<end, id: \.self) { idx in
+                                    let category = categories[idx]
+                                    let preview = previews[category.id]
+                                    let count = preview?.itemCount ?? 0
+                                    let isPinned = userStore.isPinnedCategory(category.id, in: .live)
+                                    let isHidden = userStore.isCategoryHidden(category.id, in: .live)
+                                    Button {
+                                        lastFocusedFolderID = category.id
+                                        enteredFolderFromCategories = true
+                                        selectedFolderID = category.id
+                                    } label: {
+                                        TVPosterWallCategoryTile(
+                                            title: category.name,
+                                            countText: isHidden ? tf("Hidden · {1} channels", count.formatted()) : tf("{1} channels", count.formatted()),
+                                            artworkURLs: preview?.artworkURLs ?? [],
+                                            fallbackIcon: "tv.fill",
+                                            isPinned: isPinned,
+                                            isHidden: isHidden,
+                                            isLiveLogos: true,
+                                            height: 148
+                                        )
+                                    }
+                                    .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.04, fillOnFocus: false, focusBorderColor: theme.accent))
+                                    .focused($focusedFolderID, equals: category.id)
+                                    .frame(maxWidth: .infinity)
+                                    .accessibilityIdentifier("live.category.\(category.id)")
+                                    .contextMenu {
+                                        Button {
+                                            userStore.togglePinnedCategory(category.id, in: .live)
+                                        } label: {
+                                            Label(
+                                                    isPinned ? t("Unpin Category") : t("Pin Category to Top"),
+                                                    systemImage: isPinned ? "pin.slash" : "pin"
+                                            )
+                                        }
+                                        Button(role: isHidden ? nil : .destructive) {
+                                            userStore.toggleCategoryHidden(category.id, in: .live)
+                                        } label: {
+                                            Label(
+                                                    isHidden ? t("Unhide Category") : t("Hide Category"),
+                                                    systemImage: isHidden ? "eye" : "eye.slash"
+                                            )
+                                        }
+                                    }
                                 }
-                                Button(role: isHidden ? nil : .destructive) {
-                                    userStore.toggleCategoryHidden(category.id, in: .live)
-                                } label: {
-                                    Label(
-                                            isHidden ? t("Unhide Category") : t("Hide Category"),
-                                            systemImage: isHidden ? "eye" : "eye.slash"
-                                    )
+                                if end - start < cols {
+                                    ForEach(0..<(cols - (end - start)), id: \.self) { _ in
+                                        Color.clear.frame(maxWidth: .infinity)
+                                    }
                                 }
                             }
+                            .id(rowIdx)
                         }
                     }
                     .padding(.horizontal, 54)
                     .padding(.vertical, 14)
                 }
             }
+            .defaultFocus($focusedFolderID, (shouldFocus && targetRow == 0) ? target : nil, priority: .userInitiated)
             .onChange(of: focusedFolderID) { _, newValue in
-                if let newValue { lastFocusedFolderID = newValue }
+                guard let newValue else { return }
+                if let pending = restoringFolderTargetID {
+                    if newValue == pending {
+                        restoringFolderTargetID = nil
+                        folderFocusRestoreTask?.cancel()
+                    } else {
+                        return
+                    }
+                }
+                onContentFocused?()
+                lastFocusedFolderID = newValue
             }
             .onAppear {
-                let shouldFocus = returnedToCategoriesFromFolder || autoFocusOnAppear
                 returnedToCategoriesFromFolder = false
-                let target = lastFocusedFolderID.flatMap { saved in
-                    categories.contains(where: { $0.id == saved }) ? saved : nil
-                } ?? categories.first?.id
-                if let target {
-                    if shouldFocus { focusedFolderID = target }
-                    DispatchQueue.main.async {
-                        if target != categories.first?.id {
-                            proxy.scrollTo("folder-\(target)", anchor: .center)
+                guard let target else { return }
+                folderFocusRestoreTask?.cancel()
+                restoringFolderTargetID = shouldFocus ? target : nil
+                folderFocusRestoreTask = Task { @MainActor in
+                    defer {
+                        if restoringFolderTargetID == target {
+                            restoringFolderTargetID = nil
                         }
-                        if shouldFocus {
+                    }
+                    if targetRow > 0 {
+                        proxy.scrollTo(targetRow, anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(targetRow, anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled else { return }
+                    }
+                    if shouldFocus {
+                        focusedFolderID = nil
+                        try? await Task.sleep(for: .milliseconds(25))
+                        guard !Task.isCancelled else { return }
+                        focusedFolderID = target
+                        for delayMs in [120, 220] {
+                            try? await Task.sleep(for: .milliseconds(delayMs))
+                            guard !Task.isCancelled, restoringFolderTargetID == target, focusedFolderID != target else { return }
+                            if targetRow > 0 {
+                                proxy.scrollTo(targetRow, anchor: .center)
+                                try? await Task.sleep(for: .milliseconds(60))
+                                guard !Task.isCancelled, restoringFolderTargetID == target, focusedFolderID != target else { return }
+                            }
                             focusedFolderID = target
                         }
                     }
                 }
             }
             .onChange(of: focusTrigger) { _, _ in
-                let target = lastFocusedFolderID.flatMap { saved in
-                    categories.contains(where: { $0.id == saved }) ? saved : nil
-                } ?? categories.first?.id
-                if let target {
-                    DispatchQueue.main.async {
-                        if target != categories.first?.id {
-                            proxy.scrollTo("folder-\(target)", anchor: .center)
-                        }
+                guard let target else { return }
+                folderFocusRestoreTask?.cancel()
+                folderFocusRestoreTask = Task { @MainActor in
+                    if targetRow > 0 {
+                        proxy.scrollTo(targetRow, anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard !Task.isCancelled else { return }
+                    }
+                    focusedFolderID = target
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    if focusedFolderID != target {
                         focusedFolderID = target
                     }
                 }
@@ -2775,9 +2982,9 @@ struct TVLiveBroadcastDeskView: View {
                 lastFocusedChannelID: $lastFocusedChannelID,
                 focusTrigger: focusTrigger,
                 autoFocusOnAppear: enteredFolderFromCategories || autoFocusOnAppear,
+                onContentFocused: onContentFocused,
                 resolvePlaybackURL: resolvePlaybackURL,
                 onPlay: onPlayFullscreen,
-                onOpenMultiView: onOpenMultiView,
                 onToggleFavourite: onToggleFavourite
             )
             .id("\(pill.id)-\(selectedFolderID ?? "root")")
@@ -2801,9 +3008,9 @@ private struct TVLiveChannelBrowser: View {
     @Binding var lastFocusedChannelID: String?
     let focusTrigger: Int
     let autoFocusOnAppear: Bool
+    var onContentFocused: (() -> Void)? = nil
     let resolvePlaybackURL: (StreamItem) -> URL?
     let onPlay: (StreamItem, [StreamItem]) -> Void
-    let onOpenMultiView: ([StreamItem]) -> Void
     let onToggleFavourite: (StreamItem) -> Void
 
     private static let pageSize = 120
@@ -2811,10 +3018,16 @@ private struct TVLiveChannelBrowser: View {
     @FocusState private var focusedChannelID: String?
     @State private var inspectedChannelID: String?
     @State private var visibleCount: Int = pageSize
-    @State private var previewPlayer: VLCMediaPlayer?
+    @State private var channelFocusRestoreTask: Task<Void, Never>?
+    @StateObject private var previewBox = OzVLCPlayerBox()
+    @State private var previewSurfaceID = UUID()
     @State private var isPreviewPlaying = false
     @AppStorage("ozotv.livePreviewMuted.v1") private var isPreviewMuted = false
     @State private var activePreviewChannelID: String?
+    @State private var isNavigatingAway = false
+    @State private var previewRetryCount = 0
+    @State private var previewRetryToken = 0
+    @State private var previewRetryTask: Task<Void, Never>?
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
@@ -2882,31 +3095,63 @@ private struct TVLiveChannelBrowser: View {
                     .padding(10)
                 }
                 .onAppear {
-                    ensureVisible(channelID: lastFocusedChannelID)
-                    guard let target = inspected?.id else { return }
-                    DispatchQueue.main.async {
-                        if target != visible.first?.id {
+                    let target = lastFocusedChannelID.flatMap { saved in
+                        channels.contains(where: { $0.id == saved }) ? saved : nil
+                    } ?? inspected?.id ?? channels.first?.id
+                    guard let target else { return }
+                    let expanded = (channels.firstIndex(where: { $0.id == target }) ?? 0) >= visibleCount
+                    ensureVisible(channelID: target)
+                    let needsScroll = target != channels.first?.id
+                    let shouldFocus = autoFocusOnAppear
+                    channelFocusRestoreTask?.cancel()
+                    channelFocusRestoreTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(expanded ? 80 : 60))
+                        guard !Task.isCancelled else { return }
+                        if needsScroll {
                             proxy.scrollTo(target, anchor: .center)
+                            try? await Task.sleep(for: .milliseconds(60))
+                            guard !Task.isCancelled else { return }
                         }
-                        if autoFocusOnAppear {
+                        if shouldFocus {
                             focusedChannelID = target
+                            try? await Task.sleep(for: .milliseconds(120))
+                            guard !Task.isCancelled else { return }
+                            if focusedChannelID != target {
+                                if needsScroll { proxy.scrollTo(target, anchor: .center) }
+                                focusedChannelID = target
+                            }
                         }
                     }
                 }
                 .onChange(of: focusTrigger) { _, _ in
-                    let target = inspectedChannel(in: visible)?.id
-                    ensureVisible(channelID: target)
+                    let target = lastFocusedChannelID.flatMap { saved in
+                        channels.contains(where: { $0.id == saved }) ? saved : nil
+                    } ?? inspectedChannel(in: visible)?.id ?? channels.first?.id
                     guard let target else { return }
-                    DispatchQueue.main.async {
-                        if target != visible.first?.id {
-                            proxy.scrollTo(target, anchor: .center)
+                    let expanded = (channels.firstIndex(where: { $0.id == target }) ?? 0) >= visibleCount
+                    ensureVisible(channelID: target)
+                    channelFocusRestoreTask?.cancel()
+                    channelFocusRestoreTask = Task { @MainActor in
+                        if expanded {
+                            try? await Task.sleep(for: .milliseconds(35))
+                            guard !Task.isCancelled else { return }
                         }
+                        proxy.scrollTo(target, anchor: .center)
+                        try? await Task.sleep(for: .milliseconds(50))
+                        guard !Task.isCancelled else { return }
                         focusedChannelID = target
+                        try? await Task.sleep(for: .milliseconds(120))
+                        guard !Task.isCancelled else { return }
+                        if focusedChannelID == nil {
+                            focusedChannelID = target
+                        }
                     }
                 }
                 .onChange(of: focusedChannelID) { _, id in
                     if let id {
+                        onContentFocused?()
                         inspectedChannelID = id
+                        lastFocusedChannelID = id
                         expandVisibleIfNeeded(for: id, visible: visible)
                     }
                 }
@@ -2921,65 +3166,120 @@ private struct TVLiveChannelBrowser: View {
         }
         .padding(.horizontal, 54)
         .padding(.bottom, 28)
-        .task(id: "\(inspected?.id ?? "")|\(isPreviewPaused)|\(isLowDataActive)") {
-            guard !isPreviewPaused, !isLowDataActive, let target = inspected else {
-                stopPreview()
+        .task(id: "\(inspected?.id ?? "")|\(isPreviewPaused)|\(isLowDataActive)|\(previewRetryToken)") {
+            guard !isPreviewPaused, !isLowDataActive, !isNavigatingAway, let target = inspected else {
+                if isPreviewPaused || isLowDataActive {
+                    retirePreviewPlayer()
+                } else {
+                    stopPreview()
+                }
                 return
             }
-            if activePreviewChannelID != target.id {
-                stopPreview()
-                // Wait ~1.1s on the focused channel so rapid surfing doesn't open streams unnecessarily
-                try? await Task.sleep(for: .milliseconds(1100))
-                guard !Task.isCancelled else { return }
+            if activePreviewChannelID == target.id {
+                return
             }
-            guard !isPreviewPaused, !isLowDataActive,
+            let isRetrySameChannel = previewRetryCount > 0 && inspectedChannelID == target.id
+            stopPreview(resetRetryBudget: !isRetrySameChannel)
+            // Wait ~1.1s on the focused channel so rapid surfing doesn't open streams unnecessarily
+            try? await Task.sleep(for: .milliseconds(isRetrySameChannel ? 300 : 1100))
+            guard !Task.isCancelled, !isPreviewPaused, !isLowDataActive, !isNavigatingAway else { return }
+            await OzVLCPlayerConfig.awaitPendingRetirements()
+            guard !Task.isCancelled, !isPreviewPaused, !isLowDataActive, !isNavigatingAway,
                   let url = resolvePlaybackURL(target),
                   let media = VLCMedia(url: url) else { return }
-            let player = previewPlayer ?? {
-                let created = VLCMediaPlayer()
-                previewPlayer = created
-                return created
-            }()
-            activePreviewChannelID = target.id
-            media.addOption(":network-caching=\(liveCachingMs)")
-            media.addOption(":live-caching=\(liveCachingMs)")
-            media.addOption(":spdif=0")
-            player.media = media
-            applyPreviewAudio()
-            player.play()
 
-            for _ in 0..<80 {
-                try? await Task.sleep(for: .milliseconds(100))
-                guard !Task.isCancelled else { return }
-                if player.isPlaying {
+            let sessionGen = previewBox.beginNewSession()
+            let targetID = target.id
+            let box = previewBox
+            activePreviewChannelID = targetID
+            box.delegateProxy.onStateChanged = { [weak box] newState, eventGen in
+                guard let box, eventGen == sessionGen, eventGen == box.generation else { return }
+                if activePreviewChannelID == nil {
+                    // Guard against an async-queued play() arriving after stopPreview() ran.
+                    if newState == .opening || newState == .playing {
+                        box.player.stop()
+                    }
+                    return
+                }
+                guard activePreviewChannelID == targetID else { return }
+                switch newState {
+                case .playing:
+                    previewRetryCount = 0
                     applyPreviewAudio()
                     isPreviewPlaying = true
+                case .stopped, .error:
+                    isPreviewPlaying = false
+                    activePreviewChannelID = nil
+                    if previewRetryCount < 2, !isPreviewPaused, !isLowDataActive, !isNavigatingAway {
+                        previewRetryCount += 1
+                        previewRetryTask?.cancel()
+                        previewRetryTask = Task {
+                            try? await Task.sleep(for: .seconds(2.5))
+                            guard !Task.isCancelled, !isPreviewPaused, !isLowDataActive, !isNavigatingAway else { return }
+                            previewRetryToken &+= 1
+                        }
+                    }
+                default:
                     break
                 }
             }
+
+            let caching = LiveCachingPolicy.effectiveCachingMs(configuredMs: liveCachingMs, isLowData: isLowDataActive)
+            media.addOption(":network-caching=\(caching)")
+            media.addOption(":live-caching=\(caching)")
+            media.addOption(":spdif=0")
+            let player = previewBox.player
+            player.media = media
+            applyPreviewAudio()
+            previewBox.markPlaybackStarted()
+            player.play()
         }
         .onAppear {
-            if previewPlayer == nil {
-                previewPlayer = VLCMediaPlayer()
-            }
+            isNavigatingAway = false
+        }
+        .onChange(of: isPreviewPaused) { _, paused in
+            if !paused { isNavigatingAway = false }
         }
         .onChange(of: isPreviewMuted) { _, _ in
             applyPreviewAudio()
         }
         .onDisappear {
-            stopPreview()
+            channelFocusRestoreTask?.cancel()
+            retirePreviewPlayer()
         }
     }
 
-    private func stopPreview() {
+    private func stopPreview(resetRetryBudget: Bool = true) {
+        previewRetryTask?.cancel()
+        previewRetryTask = nil
+        if resetRetryBudget {
+            previewRetryCount = 0
+        }
         isPreviewPlaying = false
         activePreviewChannelID = nil
-        previewPlayer?.stop()
-        previewPlayer?.media = nil
+        let box = previewBox
+        let stopGen = box.beginNewSession()
+        box.delegateProxy.onStateChanged = { [weak box] newState, eventGen in
+            guard let box, eventGen == stopGen, eventGen == box.generation else { return }
+            if newState == .opening || newState == .playing {
+                box.player.stop()
+            }
+        }
+        box.player.stop()
+    }
+
+    private func retirePreviewPlayer() {
+        previewRetryTask?.cancel()
+        previewRetryTask = nil
+        previewRetryCount = 0
+        isPreviewPlaying = false
+        activePreviewChannelID = nil
+        previewBox.retireAndReset()
+        previewSurfaceID = UUID()
     }
 
     private func applyPreviewAudio() {
-        guard let player = previewPlayer else { return }
+        let player = previewBox.player
         player.audio?.passthrough = false
         if isPreviewMuted {
             player.equalizer = nil
@@ -2998,7 +3298,8 @@ private struct TVLiveChannelBrowser: View {
     }
 
     private func play(_ channel: StreamItem) {
-        stopPreview()
+        isNavigatingAway = true
+        retirePreviewPlayer()
         lastFocusedChannelID = channel.id
         onPlay(channel, channels)
     }
@@ -3026,17 +3327,12 @@ private struct TVLiveChannelBrowser: View {
         .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.02, fillOnFocus: true))
         .focused($focusedChannelID, equals: channel.id)
         .id(channel.id)
+        .accessibilityIdentifier("live.channel.\(channel.id)")
         .contextMenu {
             Button {
                 onToggleFavourite(channel)
             } label: {
                 Label(isFavourite ? t("Remove from Favourites") : t("Add to Favourites"), systemImage: isFavourite ? "heart.slash" : "heart")
-            }
-            Button {
-                stopPreview()
-                onOpenMultiView([channel])
-            } label: {
-                Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
             }
             if showsRecentActions {
                 Button(t("Remove"), role: .destructive) {
@@ -3052,15 +3348,16 @@ private struct TVLiveChannelBrowser: View {
                 play(channel)
             } label: {
                 ZStack(alignment: .topLeading) {
-                    if !isLowDataActive && !isPreviewPaused, let previewPlayer {
-                        DeskLiveVideoSurface(player: previewPlayer)
+                    if !isLowDataActive {
+                        DeskLiveVideoSurface(playerBox: previewBox)
+                            .id(previewSurfaceID)
                     } else {
                         Color.black
                     }
 
                     if !isPreviewPlaying || isLowDataActive || isPreviewPaused {
                         ZStack {
-                            Color.black.opacity(0.80)
+                            (isLowDataActive || isPreviewPaused ? Color.black : Color.black.opacity(0.80))
                             VStack(spacing: 12) {
                                 logo(channel, size: 132)
                                 Text(isLowDataActive ? t("Click to Watch Live") : t("Tuning live preview…"))
@@ -3112,13 +3409,6 @@ private struct TVLiveChannelBrowser: View {
                     Label(t("Watch Fullscreen"), systemImage: "play.fill")
                 }
                 .buttonStyle(OzButtonStyle(variant: .primary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
-                Button {
-                    stopPreview()
-                    onOpenMultiView([channel])
-                } label: {
-                    Label(t("Multi-View"), systemImage: "rectangle.split.2x2")
-                }
-                .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 12))
                 if !isLowDataActive {
                     Button {
                         isPreviewMuted.toggle()

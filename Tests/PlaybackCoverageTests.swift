@@ -9,6 +9,8 @@ enum PlaybackCoverageTests {
         testMatchdaySchedule()
         testIOSWatchGestures()
         try await testReconnectTimer()
+        testLiveCachingAndPreviewHandoffPolicies()
+        testLiveStreamStallWatchdog()
         try testProviderHTTPStatus()
         try await testEpisodeRequestCooldown()
         try await testSharedEpisodeRequest()
@@ -72,9 +74,6 @@ enum PlaybackCoverageTests {
         ], now: now)
         precondition(matchday.live.count == 2 && matchday.live.first?.feeds.count == 2 && matchday.upcoming.count == 2,
                      "Group named matches with alternate feeds, not generic football listings or news")
-        precondition(matchday.wallChannels(providerLimit: 2).map(\.id) == [feeds[0].id, feeds[2].id]
-                     && matchday.wallChannels(providerLimit: 1).isEmpty,
-                     "A suggested wall shows different matches within the provider's limit")
         precondition(matchday.replays.count == 1 && matchday.replays.first?.channel.id == feeds[0].id,
                      "Only offer replay where that channel supports Catch-Up")
     }
@@ -389,28 +388,111 @@ enum PlaybackCoverageTests {
                      "A cancelled retry must not run or clear its replacement; a fired retry must free the slot for the next drop")
     }
 
-    private static func testIOSWatchGestures() {
-        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 8, vertical: -100) == .enterLandscape)
-        precondition(IOSWatchLayout.portraitFullscreen.videoSwipe(horizontal: 8, vertical: -100) == .enterLandscape)
-        precondition(IOSWatchLayout.landscapeFullscreen.videoSwipe(horizontal: 8, vertical: -100) == nil)
-        for layout in [IOSWatchLayout.inline, .portraitFullscreen, .landscapeFullscreen] {
-            precondition(layout.videoSwipe(horizontal: 8, vertical: 100) == .pictureInPicture)
-        }
-        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 110, vertical: 100) == nil)
-        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 8, vertical: 40) == nil)
+    private static func testLiveCachingAndPreviewHandoffPolicies() {
+        precondition(LiveCachingPolicy.effectiveCachingMs(configuredMs: 1500, isLowData: false) == 1500)
+        precondition(LiveCachingPolicy.effectiveCachingMs(configuredMs: 3000, isLowData: false) == 3000)
+        precondition(LiveCachingPolicy.effectiveCachingMs(configuredMs: 5000, isLowData: false) == 5000)
+        precondition(LiveCachingPolicy.effectiveCachingMs(configuredMs: 0, isLowData: false) == 1500, "Invalid zero cache falls back to balanced default")
+        precondition(LiveCachingPolicy.effectiveCachingMs(configuredMs: 200, isLowData: false) == 600, "Minimum live cache clamps to 600ms")
+        precondition(LiveCachingPolicy.effectiveCachingMs(configuredMs: 3000, isLowData: true) == 1000, "Low Data caps live cache at 1000ms")
+        precondition(LiveCachingPolicy.effectiveCachingMs(configuredMs: 600, isLowData: true) == 600)
 
-        var pull = IOSWatchLayout.DetailsPull()
-        pull.begin(at: 120)
-        pull.crossedTopOverscroll()
-        precondition(!pull.finish(at: -50), "Scrolling back to the top in one gesture must not enter fullscreen")
-        pull.begin(at: 0)
-        precondition(!pull.finish(at: -12), "A small bounce must not enter fullscreen")
-        pull.begin(at: 0)
-        pull.crossedTopOverscroll()
-        precondition(pull.finish(at: -32), "A deliberate pull must work even if the scroll view is already bouncing back at release")
-        pull.begin(at: 0)
-        pull.crossedTopOverscroll()
-        precondition(!pull.finish(at: 45), "Reversing a pull into episode scrolling must leave the watch page inline")
+        precondition(PreviewHandoffPolicy.shouldAwaitRetirementBeforePlay(reportedMaxConnections: nil))
+        precondition(PreviewHandoffPolicy.shouldAwaitRetirementBeforePlay(reportedMaxConnections: 1))
+        precondition(!PreviewHandoffPolicy.shouldAwaitRetirementBeforePlay(reportedMaxConnections: 2))
+    }
+
+    private static func testLiveStreamStallWatchdog() {
+        typealias Stats = LiveStreamStallWatchdog.StatsSample
+
+        // 1. First sample baselines only; uninitialized high spike rebaselines cleanly; brief bursts do NOT reset retry history.
+        var watchdog = LiveStreamStallWatchdog(startupTimeoutSeconds: 15, stallTimeoutSeconds: 10, recoveryConfirmationSeconds: 8)
+        let first = watchdog.recordSample(uptimeSeconds: 100, isUserPaused: false, isBuffering: false,
+                                          stats: Stats(displayedPictures: 9_999_999, playedAudioBuffers: 9_999_999, demuxReadBytes: 0))
+        precondition(first == .starting && !watchdog.hasRenderedOutput && !watchdog.hasConfirmedRecovery,
+                     "First sample must only establish a baseline")
+        let rebased = watchdog.recordSample(uptimeSeconds: 101, isUserPaused: false, isBuffering: false,
+                                            stats: Stats(displayedPictures: 10, playedAudioBuffers: 5, demuxReadBytes: 1000))
+        precondition(rebased == .buffering(elapsedSeconds: 1) && !watchdog.hasConfirmedRecovery,
+                     "Drop from a garbage spike must rebaseline rather than wedge counters")
+        // Brief 3s burst must be healthy but NOT confirm sustained recovery (8s required).
+        for step in 1...3 {
+            let s = watchdog.recordSample(uptimeSeconds: Double(101 + step), isUserPaused: false, isBuffering: false,
+                                          stats: Stats(displayedPictures: UInt64(10 + step * 25), playedAudioBuffers: UInt64(5 + step * 15), demuxReadBytes: UInt64(1000 + step * 4000)))
+            precondition(s == .healthy && !watchdog.hasConfirmedRecovery, "Brief playback bursts must not reset retry budget")
+        }
+        // Sustained healthy streak reaching 8s confirms recovery.
+        for step in 4...8 {
+            let s = watchdog.recordSample(uptimeSeconds: Double(101 + step), isUserPaused: false, isBuffering: false,
+                                          stats: Stats(displayedPictures: UInt64(10 + step * 25), playedAudioBuffers: UInt64(5 + step * 15), demuxReadBytes: UInt64(1000 + step * 4000)))
+            precondition(s == .healthy)
+        }
+        precondition(watchdog.hasConfirmedRecovery, "Sustained healthy playback across recoveryConfirmationSeconds confirms recovery")
+
+        // 2. Frozen video picture with growing demux bytes must still stall after 10s (and dt hitch is clamped to 2s).
+        let hitch = watchdog.recordSample(uptimeSeconds: 140, isUserPaused: false, isBuffering: false,
+                                          stats: Stats(displayedPictures: 210, playedAudioBuffers: 125, demuxReadBytes: 50_000))
+        precondition(hitch == .buffering(elapsedSeconds: 2), "A large clock jump must clamp dt to 2s instead of instantly stalling")
+        var t: Double = 140
+        var lastStatus = hitch
+        for i in 1...8 {
+            t += 1
+            lastStatus = watchdog.recordSample(uptimeSeconds: t, isUserPaused: false, isBuffering: false,
+                                               stats: Stats(displayedPictures: 210, playedAudioBuffers: UInt64(125 + i * 10), demuxReadBytes: UInt64(50_000 + i * 4000)))
+        }
+        precondition(lastStatus == .stalled, "Frozen displayedPictures must trigger .stalled even while audio and demuxReadBytes grow")
+
+        // 3. Frozen first frame (displayedPictures == 1 on first sample) must NOT hide behind continuing audio.
+        var firstFrameFrozen = LiveStreamStallWatchdog(startupTimeoutSeconds: 6, stallTimeoutSeconds: 4, recoveryConfirmationSeconds: 4)
+        var frozenStatus: LiveStreamStallWatchdog.Status = .starting
+        for sec in 0...6 {
+            frozenStatus = firstFrameFrozen.recordSample(uptimeSeconds: Double(sec), isUserPaused: false, isBuffering: false,
+                                                         stats: Stats(displayedPictures: 1, playedAudioBuffers: UInt64(10 + sec * 10), demuxReadBytes: UInt64(1000 + sec * 2000)))
+        }
+        precondition(frozenStatus == .stalled, "A frozen first video frame must still stall even if audio continues advancing")
+
+        // 4. User pause returns .paused (never .healthy), clears stall timer, and rebaselines after resume.
+        let paused = watchdog.recordSample(uptimeSeconds: t + 1, isUserPaused: true, isBuffering: true, stats: nil)
+        precondition(paused == .paused && watchdog.stalledSeconds == 0 && !watchdog.hasConfirmedRecovery)
+        let resumed = watchdog.recordSample(uptimeSeconds: t + 20, isUserPaused: false, isBuffering: false,
+                                            stats: Stats(displayedPictures: 210, playedAudioBuffers: 205, demuxReadBytes: 82_000))
+        precondition(resumed == .healthy && watchdog.stalledSeconds == 0, "Resume must rebaseline without carrying pause duration into stall time")
+
+        // 5. Audio-only stream progresses via playedAudioBuffers and stalls if audio freezes.
+        var audioWatchdog = LiveStreamStallWatchdog(startupTimeoutSeconds: 15, stallTimeoutSeconds: 10, recoveryConfirmationSeconds: 4)
+        _ = audioWatchdog.recordSample(uptimeSeconds: 10, isUserPaused: false, isBuffering: false,
+                                       stats: Stats(displayedPictures: 0, playedAudioBuffers: 10, demuxReadBytes: 500))
+        let audioTick = audioWatchdog.recordSample(uptimeSeconds: 11, isUserPaused: false, isBuffering: false,
+                                                   stats: Stats(displayedPictures: 0, playedAudioBuffers: 25, demuxReadBytes: 1200))
+        precondition(audioTick == .healthy && audioWatchdog.hasRenderedAudio && !audioWatchdog.hasRenderedVideo)
+
+        // 6. Startup timeout fires even if demux bytes arrive or buffering stays true without rendered output.
+        var startupWatchdog = LiveStreamStallWatchdog(startupTimeoutSeconds: 6, stallTimeoutSeconds: 4)
+        var startupStatus: LiveStreamStallWatchdog.Status = .starting
+        for sec in 0...6 {
+            startupStatus = startupWatchdog.recordSample(uptimeSeconds: Double(sec), isUserPaused: false, isBuffering: true,
+                                                         stats: Stats(displayedPictures: 0, playedAudioBuffers: 0, demuxReadBytes: UInt64(sec * 1024)))
+        }
+        precondition(startupStatus == .stalled, "Unrendered startup stream must time out even when demux bytes grow and buffering is true")
+    }
+
+    private static func testIOSWatchGestures() {
+        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 8, vertical: -100) == .enterFullscreen)
+        precondition(IOSWatchLayout.portraitFullscreen.videoSwipe(horizontal: 8, vertical: -100) == nil)
+        precondition(IOSWatchLayout.landscapeFullscreen.videoSwipe(horizontal: 8, vertical: -100) == nil)
+        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 8, vertical: 100) == .dismissPlayer)
+        precondition(IOSWatchLayout.portraitFullscreen.videoSwipe(horizontal: 8, vertical: 100) == .exitFullscreen)
+        precondition(IOSWatchLayout.landscapeFullscreen.videoSwipe(horizontal: 8, vertical: 100) == .exitFullscreen)
+        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 110, vertical: 100) == nil, "Diagonal swipes must not trigger vertical transitions")
+        precondition(IOSWatchLayout.inline.videoSwipe(horizontal: 8, vertical: 40) == nil, "Short vertical drags must snap back without triggering")
+
+        precondition(IOSWatchLayout.shouldCollapseShelf(horizontal: 8, vertical: 34))
+        precondition(!IOSWatchLayout.shouldCollapseShelf(horizontal: 60, vertical: 34), "Horizontal carousel scrolling with slight drift must not collapse the shelf")
+        precondition(!IOSWatchLayout.shouldCollapseShelf(horizontal: 4, vertical: 18), "Short drags must not collapse the shelf")
+
+        precondition(IOSWatchLayout.inline.layoutForDeviceRotation(isLandscape: true, portraitFullscreenActive: false) == .landscapeFullscreen)
+        precondition(IOSWatchLayout.landscapeFullscreen.layoutForDeviceRotation(isLandscape: false, portraitFullscreenActive: false) == .inline)
+        precondition(IOSWatchLayout.landscapeFullscreen.layoutForDeviceRotation(isLandscape: false, portraitFullscreenActive: true) == .portraitFullscreen)
     }
 
     private static func testCompressedGuide() {
@@ -508,14 +590,6 @@ enum PlaybackCoverageTests {
     }
 
     private static func testChannelAndTrackNavigation() {
-        precondition(MultiViewLayout.forChannelCount(1).slotCount == 2 && MultiViewLayout.forChannelCount(3).slotCount == 3)
-        precondition(MultiViewLayout.forChannelCount(5).slotCount == 4, "A seeded Multi-View launch must stay within four decoders")
-        precondition(MultiViewLayout.quad.limited(to: 2) == .sideBySide
-                     && MultiViewLayout.quad.limited(to: 3) == .mainPlusTwo
-                     && MultiViewLayout.sideBySide.playableSlotCount(providerLimit: 1) == 1
-                     && MultiViewLayout.quad.limited(to: nil) == .quad,
-                     "Use only layouts and active slots that fit the known provider limit")
-
         let audioChoices = [nil, 0, 1].map { TrackLanguageMatcher.nextTrackIndex(after: $0, count: 2, includesOff: false) }
         let subtitleChoices = [nil, 0, 1].map { TrackLanguageMatcher.nextTrackIndex(after: $0, count: 2, includesOff: true) }
         precondition(audioChoices == [0, 1, 0], "Audio cycling should select the first track when unset and wrap at the end")
@@ -563,6 +637,39 @@ enum PlaybackCoverageTests {
         precondition(TopShelfEntry.headBoardSafeImageURL(cdnImage)?.absoluteString == "https://image.tmdb.org/t/p/w500/title.jpg")
         precondition(TopShelfEntry.headBoardSafeImageURL(URL(string: "http://provider.example/title.jpg")) == nil,
                      "Do not give HeadBoard cleartext artwork from an unknown provider host")
+
+        // TopShelfSnapshot.isDisplayReady gates dynamic cards behind library readiness + verified HTTPS artwork
+        let httpOnlyEntry = TopShelfEntry(
+            id: "movies-1",
+            title: "Unverified",
+            contextTitle: "MY LIST",
+            summary: nil,
+            artworkURL: URL(string: "http://provider.example/poster.jpg"),
+            backdropURL: nil,
+            previewVideoURL: nil,
+            playURL: URL(string: "ozotv://play?id=1")!,
+            displayURL: nil,
+            group: "favourites"
+        )
+        let verifiedEntry = TopShelfEntry(
+            id: "movies-2",
+            title: "Verified",
+            contextTitle: "MY LIST",
+            summary: nil,
+            artworkURL: URL(string: "https://image.tmdb.org/t/p/w500/verified.jpg"),
+            backdropURL: nil,
+            previewVideoURL: nil,
+            playURL: URL(string: "ozotv://play?id=2")!,
+            displayURL: nil,
+            group: "favourites"
+        )
+        precondition(!TopShelfSnapshot(items: [verifiedEntry], updatedAt: .now, style: "poster", isLibraryReady: nil).isDisplayReady,
+                     "Legacy/loading snapshots without isLibraryReady == true must show the static OzOTV logo")
+        precondition(!TopShelfSnapshot(items: [verifiedEntry], updatedAt: .now, style: "poster", isLibraryReady: false).isDisplayReady)
+        precondition(!TopShelfSnapshot(items: [], updatedAt: .now, style: "poster", isLibraryReady: true).isDisplayReady)
+        precondition(!TopShelfSnapshot(items: [httpOnlyEntry], updatedAt: .now, style: "poster", isLibraryReady: true).isDisplayReady,
+                     "Snapshots with zero HeadBoard-safe HTTPS artwork must fall back to the static OzOTV logo")
+        precondition(TopShelfSnapshot(items: [verifiedEntry], updatedAt: .now, style: "poster", isLibraryReady: true).isDisplayReady)
 
         // StreamItem.parseArtworkURL: bare TMDB hashes, raw spaces, http->https CDN upgrade, and placeholder rejection
         precondition(

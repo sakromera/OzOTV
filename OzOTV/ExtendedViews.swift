@@ -1,5 +1,7 @@
 import AVFoundation
+import Combine
 import ImageIO
+import os
 import SwiftUI
 import UIKit
 import VLCKit
@@ -396,17 +398,16 @@ enum OzVLCPlayerConfig {
         drawableView: UIView? = nil
     ) {
         if let view = drawableView, view.bounds.width > 1 && view.bounds.height > 1 {
-            view.setNeedsLayout()
-            view.layoutIfNeeded()
             for sub in view.subviews {
                 sub.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 if sub.frame != view.bounds {
                     sub.frame = view.bounds
                     sub.setNeedsLayout()
-                    sub.layoutIfNeeded()
                 }
             }
         }
+        let hasMountedSubview = drawableView.map { !$0.subviews.isEmpty } ?? true
+        guard hasMountedSubview, player.hasVideoOut else { return }
         // scaleFactor == 0 + videoFitMode == .smaller/.larger instructs VLCKit 4.0 vout to fit the full drawable viewport
         player.scaleFactor = 0
         player.setCropRatioWithNumerator(0, denominator: 0)
@@ -419,9 +420,110 @@ enum OzVLCPlayerConfig {
         }
     }
 
+    /// Reads `media.statistics` only while `player.state == .playing` so VLCKit 4.0's unchecked C stats copy
+    /// does not surface uninitialized memory before the input module publishes real counters.
+    @MainActor
+    static func liveStatsSample(from player: VLCMediaPlayer) -> LiveStreamStallWatchdog.StatsSample? {
+        guard player.state == .playing, let media = player.media else { return nil }
+        let stats = media.statistics
+        return LiveStreamStallWatchdog.StatsSample(
+            displayedPictures: UInt64(max(0, stats.displayedPictures)),
+            playedAudioBuffers: UInt64(max(0, stats.playedAudioBuffers)),
+            demuxReadBytes: UInt64(max(0, stats.demuxReadBytes))
+        )
+    }
+
+    private nonisolated final class UncheckedBox<Value>: @unchecked Sendable {
+        var value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
+    #if DEBUG
+    private final class OffMainDeinitSentinel: NSObject {
+        nonisolated deinit {
+            assert(!Thread.isMainThread, "Retired VLCMediaPlayer was deallocated on the main thread")
+        }
+    }
+    private nonisolated(unsafe) static var offMainDeinitSentinelKey: UInt8 = 0
+    #endif
+
+    private nonisolated static let retirementQueue = DispatchQueue(label: "com.ozotv.vlc.retire", qos: .utility)
+    private nonisolated static let retirementGroup = DispatchGroup()
+    private nonisolated static let pendingRetirementsLock = OSAllocatedUnfairLock(initialState: 0)
+
+    private nonisolated static func adjustPendingRetirements(_ delta: Int) {
+        pendingRetirementsLock.withLock { count in
+            count = max(0, count + delta)
+        }
+    }
+
+    nonisolated static var hasPendingRetirements: Bool {
+        pendingRetirementsLock.withLock { $0 > 0 }
+    }
+
+    /// Stops and releases a `VLCMediaPlayer` on a serialized background queue so `libvlc_media_player_destroy()`
+    /// never blocks `@MainActor` while VLCKit's `VLCVideoUIView` waits on `dispatch_sync(main)`.
+    @MainActor
+    static func retirePlayer(_ player: VLCMediaPlayer) {
+        player.delegate = nil
+        #if DEBUG
+        objc_setAssociatedObject(player, &offMainDeinitSentinelKey, OffMainDeinitSentinel(), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        #endif
+        let drawableBox = UncheckedBox<AnyObject?>(player.drawable as AnyObject?)
+        let playerBox = UncheckedBox<VLCMediaPlayer?>(player)
+        adjustPendingRetirements(1)
+        retirementGroup.enter()
+        retirementQueue.async {
+            defer {
+                adjustPendingRetirements(-1)
+                retirementGroup.leave()
+                DispatchQueue.main.async {
+                    drawableBox.value = nil
+                }
+            }
+            if let owned = playerBox.value {
+                // `drawable = nil` uses dispatch_sync on VLCKit's internal queue, draining any
+                // queued async `play()` before calling `stop()`. Avoid touching `media = nil`
+                // off-main since libvlc_media_player_destroy releases `_media` safely.
+                owned.drawable = nil
+                owned.stop()
+            }
+            playerBox.value = nil
+        }
+    }
+
+    /// Fallback used by `OzVLCPlayerBox.deinit` if SwiftUI drops the box without running `onDisappear`.
+    nonisolated static func retirePlayerFromDeinit(_ player: VLCMediaPlayer) {
+        let playerBox = UncheckedBox<VLCMediaPlayer?>(player)
+        adjustPendingRetirements(1)
+        retirementGroup.enter()
+        retirementQueue.async {
+            defer {
+                adjustPendingRetirements(-1)
+                retirementGroup.leave()
+            }
+            if let owned = playerBox.value {
+                owned.delegate = nil
+                owned.drawable = nil
+                owned.stop()
+            }
+            playerBox.value = nil
+        }
+    }
+
+    /// Waits (bounded) for any in-flight off-main player teardowns to finish closing sockets before opening
+    /// a new live stream.
+    @MainActor
+    static func awaitPendingRetirements(timeoutSeconds: Double = PreviewHandoffPolicy.maxRetirementWaitSeconds) async {
+        guard hasPendingRetirements, timeoutSeconds > 0 else { return }
+        await Task.detached(priority: .userInitiated) {
+            _ = retirementGroup.wait(timeout: .now() + timeoutSeconds)
+        }.value
+    }
+
     @MainActor
     static func sampleDiagnostics(from player: VLCMediaPlayer, hardwareDecoding: Bool) -> StreamDiagnosticsSnapshot {
-        guard let media = player.media else { return .empty }
+        guard player.state == .playing, let media = player.media else { return .empty }
         let stats = media.statistics
         let size = player.videoSize
 
@@ -459,6 +561,122 @@ enum OzVLCPlayerConfig {
     }
 }
 
+// MARK: - VLCKit 4.0 Event Bridge & Single-Allocation Player Owner
+
+@MainActor
+final class OzVLCPlayerDelegateProxy: NSObject, VLCMediaPlayerDelegate {
+    nonisolated let generation: UInt64
+    private(set) var lastState: VLCMediaPlayerState = .nothingSpecial
+    private(set) var isBuffering: Bool = false
+
+    var onStateChanged: (@MainActor (VLCMediaPlayerState, UInt64) -> Void)?
+    var onBufferingChanged: (@MainActor (Float, UInt64) -> Void)?
+
+    init(generation: UInt64 = 1) {
+        self.generation = generation
+        super.init()
+    }
+
+    nonisolated func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
+        let gen = generation
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.lastState = newState
+            if newState == .stopped || newState == .error || newState == .paused {
+                self.isBuffering = false
+            }
+            self.onStateChanged?(newState, gen)
+        }
+    }
+
+    nonisolated func mediaPlayerBufferingChanged(_ progress: Float) {
+        let gen = generation
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isBuffering = progress < 0.999
+            self.onBufferingChanged?(progress, gen)
+        }
+    }
+}
+
+@MainActor
+final class OzVLCPlayerBox: ObservableObject {
+    private(set) var player: VLCMediaPlayer
+    private(set) var delegateProxy: OzVLCPlayerDelegateProxy
+    private(set) var generation: UInt64 = 1
+    private nonisolated(unsafe) var playedPlayerForDeinit: VLCMediaPlayer?
+
+    var isBuffering: Bool { delegateProxy.isBuffering }
+    var lastState: VLCMediaPlayerState { delegateProxy.lastState }
+
+    init() {
+        let created = VLCMediaPlayer()
+        let proxy = OzVLCPlayerDelegateProxy(generation: 1)
+        created.delegate = proxy
+        self.player = created
+        self.delegateProxy = proxy
+    }
+
+    @discardableResult
+    func beginNewSession() -> UInt64 {
+        generation &+= 1
+        let previousStateHandler = delegateProxy.onStateChanged
+        let previousBufferingHandler = delegateProxy.onBufferingChanged
+        delegateProxy.onStateChanged = nil
+        delegateProxy.onBufferingChanged = nil
+        let freshProxy = OzVLCPlayerDelegateProxy(generation: generation)
+        freshProxy.onStateChanged = previousStateHandler
+        freshProxy.onBufferingChanged = previousBufferingHandler
+        player.delegate = freshProxy
+        delegateProxy = freshProxy
+        return generation
+    }
+
+    func markPlaybackStarted() {
+        playedPlayerForDeinit = player
+    }
+
+    /// Detaches any played `VLCMediaPlayer` and swaps in a fresh idle player, returning the detached
+    /// player so callers (such as iOS PiP teardown) can retire that exact instance asynchronously without
+    /// risking retiring a replacement session.
+    func detachForRetirement() -> VLCMediaPlayer? {
+        generation &+= 1
+        delegateProxy.onStateChanged = nil
+        delegateProxy.onBufferingChanged = nil
+
+        if playedPlayerForDeinit != nil || player.media != nil {
+            let outgoing = player
+            playedPlayerForDeinit = nil
+            let freshPlayer = VLCMediaPlayer()
+            let freshProxy = OzVLCPlayerDelegateProxy(generation: generation)
+            freshPlayer.delegate = freshProxy
+            self.player = freshPlayer
+            self.delegateProxy = freshProxy
+            return outgoing
+        } else {
+            let freshProxy = OzVLCPlayerDelegateProxy(generation: generation)
+            player.delegate = freshProxy
+            delegateProxy = freshProxy
+            return nil
+        }
+    }
+
+    /// Transfers any played `VLCMediaPlayer` to the serialized off-main retirement queue and swaps in
+    /// a fresh, never-played player so re-appearing views work cleanly and SwiftUI never deallocates
+    /// an active player on `@MainActor`.
+    func retireAndReset() {
+        if let outgoing = detachForRetirement() {
+            OzVLCPlayerConfig.retirePlayer(outgoing)
+        }
+    }
+
+    nonisolated deinit {
+        if let leaked = playedPlayerForDeinit {
+            OzVLCPlayerConfig.retirePlayerFromDeinit(leaked)
+        }
+    }
+}
+
 // MARK: - Auto-Resizing VLCKit Drawable Container (eliminates initial 0x0 / partial-frame race)
 
 final class OzVLCAutoLayoutView: UIView {
@@ -482,7 +700,6 @@ final class OzVLCAutoLayoutView: UIView {
         if bounds.width > 1 && bounds.height > 1 {
             subview.frame = bounds
             subview.setNeedsLayout()
-            subview.layoutIfNeeded()
         }
         let callback = onVideoSubviewAttachedOrResized
         DispatchQueue.main.async {
@@ -498,12 +715,14 @@ final class OzVLCAutoLayoutView: UIView {
             if sub.frame != bounds {
                 sub.frame = bounds
                 sub.setNeedsLayout()
-                sub.layoutIfNeeded()
             }
         }
         if bounds.size != lastReportedBoundsSize {
             lastReportedBoundsSize = bounds.size
-            onVideoSubviewAttachedOrResized?()
+            let callback = onVideoSubviewAttachedOrResized
+            DispatchQueue.main.async {
+                callback?()
+            }
         }
     }
 }
@@ -511,7 +730,7 @@ final class OzVLCAutoLayoutView: UIView {
 // MARK: - Stream Diagnostics HUD ("Stats for Nerds")
 
 struct StreamDiagnosticsOverlay: View {
-    let player: VLCMediaPlayer
+    let playerBox: OzVLCPlayerBox
     let hardwareDecoding: Bool
     var playbackDoctor: PlaybackDoctorTiming? = nil
     @Environment(\.appLanguage) private var lang
@@ -523,7 +742,7 @@ struct StreamDiagnosticsOverlay: View {
             HStack(spacing: 6) {
                 Image(systemName: "waveform.path.ecg")
                     .foregroundStyle(.cyan)
-                Text(L10n.t(playbackDoctor == nil ? "Stream Diagnostics" : "Playback Doctor", language: lang))
+                Text(L10n.t("Stream Diagnostics", language: lang))
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
                 Spacer(minLength: 8)
@@ -548,14 +767,24 @@ struct StreamDiagnosticsOverlay: View {
                 if snapshot.lostAudioBuffers > 0 {
                     Text(L10n.t("Audio dropped. Try another audio track or output.", language: lang))
                         .foregroundStyle(.yellow)
+                        #if os(tvOS)
                         .font(.system(size: 20))
+                        #else
+                        .font(.caption2)
+                        #endif
                 }
             }
             statRow("Dropped / Late", "\(snapshot.droppedFrames) / \(snapshot.lateFrames)")
         }
+        #if os(tvOS)
         .font(playbackDoctor == nil ? .system(.caption2, design: .monospaced) : .system(size: 22, design: .monospaced))
         .padding(12)
         .frame(width: playbackDoctor == nil ? 260 : 510, alignment: .leading)
+        #else
+        .font(.system(.caption2, design: .monospaced))
+        .padding(10)
+        .frame(maxWidth: 280, alignment: .leading)
+        #endif
         .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -564,7 +793,7 @@ struct StreamDiagnosticsOverlay: View {
         .allowsHitTesting(false)
         .task {
             while !Task.isCancelled {
-                snapshot = OzVLCPlayerConfig.sampleDiagnostics(from: player, hardwareDecoding: hardwareDecoding)
+                snapshot = OzVLCPlayerConfig.sampleDiagnostics(from: playerBox.player, hardwareDecoding: hardwareDecoding)
                 if playbackDoctor != nil {
                     let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map { output in
                         switch output.portType {
@@ -924,7 +1153,6 @@ struct TVGuideView: View {
     let onPlayChannel: (StreamItem, URL?) -> Void
     let onPlayCatchUp: (StreamItem, EPGProgram, URL) -> Void
     #if os(tvOS)
-    var onOpenMatchWall: (([StreamItem]) -> Void)? = nil
     var onPlayMatchReplay: ((StreamItem, EPGProgram, URL) -> Void)? = nil
     #endif
 
@@ -943,7 +1171,6 @@ struct TVGuideView: View {
     @State private var selectedFilter = "all"
     @State private var matchday = MatchdaySchedule()
     @State private var matchdayReady = false
-    @State private var matchdayWallCapacity = 0
     @State private var matchRevision = 0
     @State private var selectedChannelID: String?
     @State private var showCatchUpTab = false
@@ -981,21 +1208,10 @@ struct TVGuideView: View {
     #endif
 
     private var cleanAllLive: [StreamItem] {
-        #if os(tvOS)
         store.liveAllowedChannels(
             hiddenCategoryKeys: userLibrary.hiddenCategoryKeys,
             kidsMode: userLibrary.activeProfile.isKids
         )
-        #else
-        (store.items[.live] ?? []).filter { item in
-            guard !LiveChannelCleaner.isSeparatorOrPlaceholder(item.name) else { return false }
-            if let cid = item.categoryID,
-               HiddenCategories.contains(userLibrary.hiddenCategoryKeys, section: .live, categoryID: cid) {
-                return false
-            }
-            return true
-        }
-        #endif
     }
 
     private var filteredChannels: [StreamItem] {
@@ -1268,24 +1484,12 @@ struct TVGuideView: View {
     }
 
     private func matchdayPane(channels: [StreamItem]) -> some View {
-        let wall = matchday.wallChannels(providerLimit: matchdayWallCapacity)
         let scheduleKey = "\(store.epgLastSyncedAt?.timeIntervalSince1970 ?? 0)|\(store.xmltvPrograms.count)|\(matchRevision)"
         return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 22) {
-                HStack {
-                    Text(L10n.t("Matchday", language: lang))
-                        .font(.system(size: 38, weight: .bold, design: .rounded))
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    if !wall.isEmpty, let onOpenMatchWall {
-                        Button {
-                            onOpenMatchWall(wall)
-                        } label: {
-                            Label(L10n.t("Watch Matches Together", language: lang), systemImage: "rectangle.split.2x2")
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .primary))
-                    }
-                }
+                Text(L10n.t("Matchday", language: lang))
+                    .font(.system(size: 38, weight: .bold, design: .rounded))
+                    .accessibilityAddTraits(.isHeader)
                 if !matchdayReady || (matchday.isEmpty && store.isLoadingXMLTV) {
                     ProgressView()
                 } else if matchday.isEmpty {
@@ -1296,16 +1500,6 @@ struct TVGuideView: View {
                 matchdayReplays
             }
             .padding(.vertical, 16)
-        }
-        .task {
-            if store.isDemoMode || credentials.isM3U {
-                matchdayWallCapacity = 4
-            } else if let account = await store.verifyMultiViewAccount(for: credentials, refresh: true),
-                      let maximum = account.reportedMaxConnections {
-                matchdayWallCapacity = max(0, maximum - max(0, account.activeConnections))
-            } else {
-                matchdayWallCapacity = 0
-            }
         }
         .task(id: scheduleKey) {
             matchdayReady = false
@@ -2891,929 +3085,6 @@ struct EPGRegionalPacksSheet: View {
     }
 }
 
-// MARK: - Multi-View / Split Screen (2-4 Live Channels Simultaneously)
-
-private struct MultiViewVideoCanvas: UIViewRepresentable {
-    let player: VLCMediaPlayer
-
-    func makeUIView(context: Context) -> OzVLCAutoLayoutView {
-        let view = OzVLCAutoLayoutView()
-        view.onVideoSubviewAttachedOrResized = { [weak player, weak view] in
-            guard let player else { return }
-            OzVLCPlayerConfig.syncVideoOutputGeometry(player: player, aspectRatio: "default", drawableView: view)
-        }
-        player.drawable = view
-        return view
-    }
-
-    func updateUIView(_ uiView: OzVLCAutoLayoutView, context: Context) {
-        if player.drawable as? UIView !== uiView {
-            player.drawable = uiView
-        }
-    }
-}
-
-struct MultiViewScreen: View {
-    let store: IPTVStore
-    let userLibrary: UserLibraryStore
-    let credentials: ProviderCredentials
-    let initialChannels: [StreamItem]
-    let onExpandChannel: (StreamItem, URL) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.ozTheme) private var theme
-    @Environment(\.appLanguage) private var lang
-
-    @State private var layout: MultiViewLayout = .sideBySide
-    @State private var slots: [StreamItem?] = [nil, nil, nil, nil]
-    @State private var runningSlotURLs: [URL?] = [nil, nil, nil, nil]
-    @State private var players: [VLCMediaPlayer] = [VLCMediaPlayer(), VLCMediaPlayer(), VLCMediaPlayer(), VLCMediaPlayer()]
-    @State private var activeAudioSlot: Int = 0
-    @State private var pickingSlotIndex: Int?
-    @State private var channelSearchText: String = ""
-    @State private var pickerFilterID: String = "all"
-    @State private var showChrome: Bool = true
-    @State private var chromeHideTask: Task<Void, Never>?
-    @State private var seededSlots = false
-    #if os(tvOS)
-    private enum TileStatus: Equatable { case connecting, playing, failed }
-    @State private var tileStatus: [Int: TileStatus] = [:]
-    @State private var tileMonitorTasks: [Int: Task<Void, Never>] = [:]
-    @FocusState private var focusedPickerSearchField: Bool
-    #endif
-
-    private var providerLimit: Int? {
-        #if os(tvOS)
-        if credentials.isComplete, !credentials.isM3U, !store.isDemoMode, store.accountInfo == nil { return 1 }
-        return store.accountInfo?.reportedMaxConnections
-        #else
-        nil
-        #endif
-    }
-
-    private var activeSlotCount: Int {
-        layout.playableSlotCount(providerLimit: providerLimit)
-    }
-
-    private var allLive: [StreamItem] {
-        #if os(tvOS)
-        store.liveAllowedChannels(
-            hiddenCategoryKeys: userLibrary.hiddenCategoryKeys,
-            kidsMode: userLibrary.activeProfile.isKids
-        )
-        #else
-        (store.items[.live] ?? []).filter { item in
-            guard !LiveChannelCleaner.isSeparatorOrPlaceholder(item.name) else { return false }
-            if let cid = item.categoryID,
-               HiddenCategories.contains(userLibrary.hiddenCategoryKeys, section: .live, categoryID: cid) {
-                return false
-            }
-            return true
-        }
-        #endif
-    }
-
-    private var hasAnyEmptyVisibleSlot: Bool {
-        #if os(tvOS)
-        (0..<activeSlotCount).contains { slots[$0] == nil || tileStatus[$0] != .playing }
-        #else
-        (0..<activeSlotCount).contains { slots[$0] == nil }
-        #endif
-    }
-
-    var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
-            GeometryReader { geo in
-                let isPortrait = geo.size.height > geo.size.width
-                gridBody(isPortrait: isPortrait)
-                    .padding(6)
-                    .frame(width: geo.size.width, height: geo.size.height)
-            }
-
-            #if os(tvOS)
-            if !showChrome && !hasAnyEmptyVisibleSlot {
-                // Keep a focusable target when chrome hides so Siri Remote swipe/click/PlayPause immediately reveals controls
-                Button {
-                    revealChrome()
-                } label: {
-                    Color.clear.frame(width: 1, height: 1)
-                }
-                .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
-                .onPlayPauseCommand {
-                    revealChrome()
-                }
-            }
-            #endif
-
-            if showChrome {
-                VStack(spacing: 8) {
-                    topBar
-                    #if !os(tvOS)
-                    if let maxConn = store.accountInfo?.maxConnections, maxConn <= 1 {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
-                            Text("Your provider reports 1 max connection — playing multiple feeds at once may buffer or disconnect.")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.9))
-                            Spacer()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.yellow.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
-                        .padding(.horizontal, 24)
-                    }
-                    #endif
-                }
-                .padding(.bottom, 12)
-                .background(
-                    LinearGradient(
-                        colors: [.black.opacity(0.86), .black.opacity(0.48), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .transition(.opacity)
-                #if os(tvOS)
-                .focusSection()
-                #endif
-            }
-        }
-        .animation(.easeInOut(duration: 0.22), value: showChrome)
-        .onAppear {
-            if !seededSlots {
-                seededSlots = true
-                #if os(tvOS)
-                let available = allLive
-                let allowedIDs = Set(available.map(\.id))
-                let favourites = userLibrary.favouriteLiveChannels.map(\.item).filter { allowedIDs.contains($0.id) }
-                let requested = initialChannels.isEmpty ? (favourites.isEmpty ? available : favourites) : initialChannels
-                let capacity = min(4, providerLimit ?? 4)
-                var seen: Set<String> = []
-                var index = 0
-                for channel in requested where allowedIDs.contains(channel.id) && seen.insert(channel.id).inserted {
-                    slots[index] = channel
-                    index += 1
-                    if index == capacity { break }
-                }
-                #else
-                let favourites = userLibrary.favouriteLiveChannels.map(\.item)
-                let requested = initialChannels.isEmpty ? (favourites.isEmpty ? allLive : favourites) : initialChannels
-                for (index, channel) in requested.prefix(4).enumerated() {
-                    slots[index] = channel
-                }
-                #endif
-                layout = .forChannelCount(slots.compactMap { $0 }.count)
-            }
-            startActivePlayers()
-            scheduleChromeHide()
-        }
-        .onDisappear {
-            chromeHideTask?.cancel()
-            stopAllPlayers()
-        }
-        #if os(tvOS)
-        .task {
-            await store.verifyMultiViewAccount(for: credentials)
-        }
-        .onMoveCommand { _ in
-            revealChrome()
-        }
-        .onExitCommand {
-            if !showChrome {
-                revealChrome()
-            } else {
-                chromeHideTask?.cancel()
-                stopAllPlayers()
-                dismiss()
-            }
-        }
-        .fullScreenCover(isPresented: Binding(
-            get: { pickingSlotIndex != nil },
-            set: { if !$0 { pickingSlotIndex = nil } }
-        )) {
-            tvChannelPickerModal
-        }
-        #else
-        .sheet(isPresented: Binding(
-            get: { pickingSlotIndex != nil },
-            set: { if !$0 { pickingSlotIndex = nil } }
-        )) {
-            iOSChannelPickerSheet
-        }
-        #endif
-        .onChange(of: layout) { _, _ in
-            startActivePlayers()
-            revealChrome()
-        }
-        #if os(tvOS)
-        .onChange(of: providerLimit) { _, limit in
-            layout = layout.limited(to: limit)
-            if let index = pickingSlotIndex, index >= activeSlotCount { pickingSlotIndex = nil }
-            startActivePlayers()
-            revealChrome()
-        }
-        #endif
-        .onChange(of: activeAudioSlot) { _, _ in
-            updateAudioFocus()
-            revealChrome()
-        }
-        .onChange(of: pickingSlotIndex) { _, idx in
-            if idx != nil {
-                channelSearchText = ""
-                pickerFilterID = "all"
-                chromeHideTask?.cancel()
-                showChrome = true
-            } else {
-                scheduleChromeHide()
-            }
-        }
-    }
-
-    private func revealChrome() {
-        showChrome = true
-        scheduleChromeHide()
-    }
-
-    private func scheduleChromeHide() {
-        chromeHideTask?.cancel()
-        chromeHideTask = Task {
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, pickingSlotIndex == nil, !hasAnyEmptyVisibleSlot else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
-                showChrome = false
-            }
-        }
-    }
-
-    private var topBar: some View {
-        HStack(spacing: 14) {
-            Button {
-                stopAllPlayers()
-                dismiss()
-            } label: {
-                Label("Close", systemImage: "xmark")
-                    #if os(tvOS)
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.14), in: Capsule())
-                    #else
-                    .font(.subheadline.weight(.semibold))
-                    #endif
-            }
-            #if os(tvOS)
-            .buttonStyle(OzPillButtonStyle())
-            #else
-            .buttonStyle(.bordered)
-            #endif
-
-            Text("Multi-View")
-                #if os(tvOS)
-                .font(.system(size: 34, weight: .bold, design: .rounded))
-                #else
-                .font(.headline.weight(.bold))
-                #endif
-                .foregroundStyle(.white)
-
-            #if os(tvOS)
-            if let reportedLimit = store.accountInfo?.reportedMaxConnections, reportedLimit < 4 {
-                Label(L10n.format("Provider stream limit: {1}", "\(reportedLimit)", language: lang), systemImage: "info.circle")
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Color.white.opacity(0.10), in: Capsule())
-            } else if providerLimit == 1 {
-                Text(L10n.t("Provider limit not verified. Only one stream is available.", language: lang))
-                    .font(.system(size: 20, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.86))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Color.white.opacity(0.10), in: Capsule())
-            }
-            #endif
-
-            Spacer()
-
-            ForEach(MultiViewLayout.allCases) { option in
-                let selected = layout == option
-                #if os(tvOS)
-                let supported = option.limited(to: providerLimit) == option
-                #endif
-                Button {
-                    layout = option
-                } label: {
-                    Text(option.rawValue)
-                        #if os(tvOS)
-                        .font(.system(size: 23, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(selected ? theme.accent : Color.white.opacity(0.14), in: Capsule())
-                        .foregroundStyle(selected ? .black : .white)
-                        .opacity(supported ? 1.0 : 0.35)
-                        #else
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(selected ? Color.cyan : Color.white.opacity(0.14), in: Capsule())
-                        .foregroundStyle(selected ? .black : .white)
-                        #endif
-                }
-                #if os(tvOS)
-                .buttonStyle(OzPillButtonStyle())
-                .disabled(!supported)
-                #else
-                .buttonStyle(.plain)
-                #endif
-            }
-
-            if let activeItem = slots[activeAudioSlot],
-               let url = resolveURL(for: activeItem) {
-                Button {
-                    stopAllPlayers()
-                    dismiss()
-                    onExpandChannel(activeItem, url)
-                } label: {
-                    Label("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right")
-                        #if os(tvOS)
-                        .font(.system(size: 23, weight: .bold, design: .rounded))
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(theme.accent, in: Capsule())
-                        #else
-                        .font(.caption.weight(.semibold))
-                        #endif
-                }
-                #if os(tvOS)
-                .buttonStyle(OzPillButtonStyle())
-                #else
-                .buttonStyle(.borderedProminent)
-                #endif
-            }
-        }
-        #if os(tvOS)
-        .padding(.horizontal, 36)
-        .padding(.top, 20)
-        #else
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        #endif
-    }
-
-    @ViewBuilder
-    private func gridBody(isPortrait: Bool) -> some View {
-        switch layout {
-        case .sideBySide:
-            if isPortrait {
-                VStack(spacing: 8) {
-                    tileView(index: 0)
-                    tileView(index: 1)
-                }
-            } else {
-                HStack(spacing: 8) {
-                    tileView(index: 0)
-                    tileView(index: 1)
-                }
-            }
-        case .mainPlusTwo:
-            if isPortrait {
-                VStack(spacing: 8) {
-                    tileView(index: 0)
-                        .frame(maxHeight: .infinity)
-                    HStack(spacing: 8) {
-                        tileView(index: 1)
-                        tileView(index: 2)
-                    }
-                    .frame(maxHeight: .infinity)
-                }
-            } else {
-                HStack(spacing: 8) {
-                    tileView(index: 0)
-                        .frame(maxWidth: .infinity)
-                    VStack(spacing: 8) {
-                        tileView(index: 1)
-                        tileView(index: 2)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-        case .quad:
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    tileView(index: 0)
-                    tileView(index: 1)
-                }
-                HStack(spacing: 8) {
-                    tileView(index: 2)
-                    tileView(index: 3)
-                }
-            }
-        }
-    }
-
-    private func tileView(index: Int) -> some View {
-        let isFocused = activeAudioSlot == index
-        let playable = index < activeSlotCount
-        let channel = playable ? slots[index] : nil
-        return ZStack(alignment: .bottomLeading) {
-            MultiViewVideoCanvas(player: players[index])
-                .clipShape(RoundedRectangle(cornerRadius: showChrome ? 14 : 4, style: .continuous))
-                #if os(iOS)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if channel == nil {
-                        pickingSlotIndex = index
-                    } else if activeAudioSlot == index {
-                        showChrome.toggle()
-                        if showChrome { scheduleChromeHide() }
-                    } else {
-                        activeAudioSlot = index
-                        revealChrome()
-                    }
-                }
-                #endif
-
-            if !playable {
-                Text(L10n.t("Provider connection limit reached", language: lang))
-                    .font(.system(size: 24, weight: .semibold))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if channel == nil {
-                // Directly focusable/tappable empty-slot prompt so picking the 2nd/3rd/4th stream is effortless
-                ZStack {
-                    RoundedRectangle(cornerRadius: showChrome ? 14 : 4, style: .continuous)
-                        .fill(Color(red: 0.05, green: 0.07, blue: 0.12))
-                    Button {
-                        pickingSlotIndex = index
-                    } label: {
-                        VStack(spacing: 12) {
-                            Image(systemName: "plus.circle.fill")
-                                #if os(tvOS)
-                                .font(.system(size: 46, weight: .bold))
-                                #else
-                                .font(.system(size: 32, weight: .bold))
-                                #endif
-                                .foregroundStyle(theme.accent)
-                            Text("Select Channel · Slot \(index + 1)")
-                                #if os(tvOS)
-                                .font(.system(size: 28, weight: .bold, design: .rounded))
-                                #else
-                                .font(.subheadline.weight(.bold))
-                                #endif
-                                .foregroundStyle(.white)
-                            Text("Search or browse live channels")
-                                #if os(tvOS)
-                                .font(.system(size: 22, weight: .medium))
-                                #else
-                                .font(.caption)
-                                #endif
-                                .foregroundStyle(.white.opacity(0.62))
-                        }
-                        .padding(.horizontal, 32)
-                        .padding(.vertical, 24)
-                        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                    }
-                    #if os(tvOS)
-                    .buttonStyle(OzCardButtonStyle(cornerRadius: 20, focusScale: 1.04, fillOnFocus: true))
-                    #else
-                    .buttonStyle(.plain)
-                    #endif
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if showChrome, let channel {
-                HStack(spacing: 10) {
-                    Button {
-                        activeAudioSlot = index
-                        revealChrome()
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: isFocused ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                                .foregroundStyle(isFocused ? theme.accent : .white.opacity(0.68))
-                            Text(channel.name)
-                                #if os(tvOS)
-                                .font(.system(size: 23, weight: .bold, design: .rounded))
-                                #else
-                                .font(.caption.weight(.semibold))
-                                #endif
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.black.opacity(0.76), in: Capsule())
-                    }
-                    #if os(tvOS)
-                    .buttonStyle(OzPillButtonStyle())
-                    #else
-                    .buttonStyle(.plain)
-                    #endif
-
-                    Spacer()
-
-                    Button {
-                        pickingSlotIndex = index
-                    } label: {
-                        Label("Change", systemImage: "arrow.triangle.2.circlepath")
-                            #if os(tvOS)
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.black.opacity(0.76), in: Capsule())
-                            #else
-                            .labelStyle(.iconOnly)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(7)
-                            .background(.black.opacity(0.72), in: Circle())
-                            #endif
-                    }
-                    #if os(tvOS)
-                    .buttonStyle(OzPillButtonStyle())
-                    #else
-                    .buttonStyle(.plain)
-                    #endif
-                }
-                .padding(14)
-                .transition(.opacity)
-            }
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: showChrome ? 14 : 4, style: .continuous)
-                .strokeBorder(
-                    isFocused ? theme.accent.opacity(showChrome ? 1.0 : 0.45) : Color.white.opacity(showChrome ? 0.2 : 0.08),
-                    lineWidth: isFocused ? (showChrome ? 2.5 : 1.5) : 1
-                )
-        )
-        #if os(tvOS)
-        .overlay {
-            if playable, let channel, tileStatus[index] == .failed {
-                VStack(spacing: 10) {
-                    Text(channel.name).font(.system(size: 23, weight: .semibold)).lineLimit(1)
-                    Text(L10n.t("Stream interrupted", language: lang)).font(.system(size: 20))
-                    Button {
-                        startPlayer(at: index)
-                        revealChrome()
-                    } label: {
-                        Label(L10n.t("Retry", language: lang), systemImage: "arrow.clockwise")
-                            .font(.system(size: 22, weight: .bold))
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 8)
-                            .background(.white.opacity(0.16), in: Capsule())
-                    }
-                    .buttonStyle(OzPillButtonStyle())
-                }
-                .padding(16)
-                .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 16))
-            } else if playable, tileStatus[index] == .connecting {
-                ProgressView()
-                    .tint(theme.accent)
-                    .allowsHitTesting(false)
-            }
-        }
-        #endif
-    }
-
-    private var pickerFilteredChannels: [StreamItem] {
-        let q = channelSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var pool: [StreamItem]
-        if pickerFilterID == "favourites" {
-            let favIDs = Set(userLibrary.favourites.filter { $0.section == .live }.map { $0.item.id })
-            pool = allLive.filter { favIDs.contains($0.id) }
-        } else if pickerFilterID == "all" {
-            pool = allLive
-        } else {
-            pool = allLive.filter { $0.categoryID == pickerFilterID }
-        }
-        if !q.isEmpty {
-            pool = allLive.filter { $0.name.localizedStandardContains(q) }
-        }
-        return Array(pool.prefix(150))
-    }
-
-    #if os(tvOS)
-    private var tvChannelPickerModal: some View {
-        let baseDark = Color(red: 0.035, green: 0.045, blue: 0.075)
-        let slotNumber = (pickingSlotIndex ?? 0) + 1
-        let results = pickerFilteredChannels
-        let liveCats = (store.categories[.live] ?? []).filter {
-            !HiddenCategories.contains(userLibrary.hiddenCategoryKeys, section: .live, categoryID: $0.id)
-        }
-
-        return ZStack {
-            // 100% opaque full-screen picker so split-screen video & keyboard never clash
-            baseDark.ignoresSafeArea()
-
-            VStack(alignment: .leading, spacing: 20) {
-                // Top Bar with Inline Search Box (avoids tvOS .searchable sheet clipping bug)
-                HStack(spacing: 18) {
-                    Button {
-                        pickingSlotIndex = nil
-                    } label: {
-                        Label(L10n.t("Cancel", language: lang), systemImage: "xmark")
-                            .font(.system(size: 25, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 12)
-                            .background(Color.white.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(OzPillButtonStyle())
-
-                    Text("Slot \(slotNumber) · Choose Channel")
-                        .font(.system(size: 38, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 16)
-
-                    HStack(spacing: 12) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 26, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
-                        TextField("Search Live Channels…", text: $channelSearchText)
-                            .font(.system(size: 28, weight: .medium))
-                            .textFieldStyle(.plain)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .focused($focusedPickerSearchField)
-                        if !channelSearchText.isEmpty {
-                            Button {
-                                channelSearchText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 26))
-                                    .foregroundStyle(.white.opacity(0.75))
-                            }
-                            .buttonStyle(OzPillButtonStyle(drawsFocusRing: false))
-                        }
-                    }
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 12)
-                    .frame(width: 560)
-                    .background(Color.white.opacity(0.10), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(focusedPickerSearchField ? theme.accent : Color.white.opacity(0.18), lineWidth: 2)
-                    )
-                }
-                .padding(.horizontal, 54)
-                .padding(.top, 32)
-                .focusSection()
-
-                // Category Quick Filter Strip
-                if channelSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
-                            pickerPill(id: "all", title: "All Channels", icon: "tv")
-                            if userLibrary.favourites.contains(where: { $0.section == .live }) {
-                                pickerPill(id: "favourites", title: "Favourites", icon: "heart.fill")
-                            }
-                            ForEach(liveCats.prefix(20)) { cat in
-                                pickerPill(id: cat.id, title: cat.name, icon: nil)
-                            }
-                        }
-                        .padding(.horizontal, 54)
-                        .padding(.vertical, 6)
-                    }
-                    .scrollClipDisabled()
-                    .focusSection()
-                }
-
-                if results.isEmpty {
-                    ContentUnavailableView(
-                        L10n.t("No matching titles", language: lang),
-                        systemImage: "magnifyingglass",
-                        description: Text("Try a different channel name or category filter.")
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView(.vertical) {
-                        LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: 22), count: 3),
-                            spacing: 20
-                        ) {
-                            ForEach(results) { item in
-                                let isAlreadyActive = slots.contains(where: { $0?.id == item.id })
-                                Button {
-                                    if let idx = pickingSlotIndex {
-                                        slots[idx] = item
-                                        startPlayer(at: idx)
-                                    }
-                                    pickingSlotIndex = nil
-                                } label: {
-                                    HStack(spacing: 16) {
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(Color.white.opacity(0.09))
-                                            OzResilientImage(urls: [item.artwork], contentMode: .fit) {
-                                                Image(systemName: "dot.radiowaves.left.and.right")
-                                                    .font(.system(size: 28))
-                                                    .foregroundStyle(theme.accent)
-                                            }
-                                            .padding(7)
-                                        }
-                                        .frame(width: 78, height: 54)
-
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(item.name)
-                                                .font(.system(size: 25, weight: .bold, design: .rounded))
-                                                .foregroundStyle(.white)
-                                                .lineLimit(1)
-                                            if isAlreadyActive {
-                                                Text("Playing in Split Screen")
-                                                    .font(.system(size: 18, weight: .bold))
-                                                    .foregroundStyle(theme.accent)
-                                            } else if let cat = store.categoryName(for: item, in: .live) {
-                                                Text(cat)
-                                                    .font(.system(size: 19, weight: .medium))
-                                                    .foregroundStyle(.white.opacity(0.55))
-                                                    .lineLimit(1)
-                                            }
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 14)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                            .fill(isAlreadyActive ? theme.accent.opacity(0.16) : Color.white.opacity(0.07))
-                                    )
-                                }
-                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.03, fillOnFocus: true))
-                            }
-                        }
-                        .padding(.horizontal, 54)
-                        .padding(.vertical, 18)
-                    }
-                    .focusSection()
-                }
-            }
-        }
-        .onExitCommand {
-            pickingSlotIndex = nil
-        }
-    }
-
-    private func pickerPill(id: String, title: String, icon: String?) -> some View {
-        let active = pickerFilterID == id
-        return Button {
-            pickerFilterID = id
-        } label: {
-            HStack(spacing: 7) {
-                if let icon { Image(systemName: icon) }
-                Text(title).lineLimit(1)
-            }
-            .font(.system(size: 23, weight: .bold, design: .rounded))
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
-            .background(active ? theme.accent : Color.white.opacity(0.10), in: Capsule())
-            .foregroundStyle(active ? .black : .white)
-        }
-        .buttonStyle(OzPillButtonStyle())
-    }
-    #else
-    private var iOSChannelPickerSheet: some View {
-        let results = pickerFilteredChannels
-        return NavigationStack {
-            List(results) { item in
-                Button {
-                    if let idx = pickingSlotIndex {
-                        slots[idx] = item
-                        startPlayer(at: idx)
-                    }
-                    pickingSlotIndex = nil
-                } label: {
-                    HStack(spacing: 12) {
-                        OzResilientImage(urls: [item.artwork], contentMode: .fit) {
-                            Image(systemName: "tv").foregroundStyle(.secondary)
-                        }
-                        .frame(width: 40, height: 28)
-                        Text(item.name)
-                            .foregroundStyle(.primary)
-                    }
-                }
-            }
-            .searchable(text: $channelSearchText, prompt: "Search Live Channels")
-            .navigationTitle("Slot \((pickingSlotIndex ?? 0) + 1) · Choose Channel")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { pickingSlotIndex = nil }
-                }
-            }
-        }
-    }
-    #endif
-
-    private func resolveURL(for item: StreamItem) -> URL? {
-        store.playbackURL(
-            for: item,
-            section: .live,
-            server: credentials.server,
-            username: credentials.username,
-            password: credentials.password
-        )
-    }
-
-    private func startActivePlayers() {
-        for idx in activeSlotCount..<players.count {
-            stopPlayer(at: idx)
-        }
-        for idx in 0..<activeSlotCount {
-            startPlayer(at: idx, forceRestart: false)
-        }
-        if activeAudioSlot >= activeSlotCount {
-            activeAudioSlot = 0
-        }
-        updateAudioFocus()
-    }
-
-    private func startPlayer(at index: Int, forceRestart: Bool = true) {
-        let player = players[index]
-        guard index < activeSlotCount, let item = slots[index] else {
-            stopPlayer(at: index)
-            return
-        }
-        #if os(tvOS)
-        if !forceRestart, tileStatus[index] == .failed { return }
-        #endif
-        guard let url = resolveURL(for: item) else {
-            stopPlayer(at: index)
-            #if os(tvOS)
-            tileStatus[index] = .failed
-            #endif
-            return
-        }
-        if !forceRestart && runningSlotURLs[index] == url && player.media != nil {
-            updateAudioFocus()
-            return
-        }
-        stopPlayer(at: index)
-        guard let media = VLCMedia(url: url) else {
-            #if os(tvOS)
-            tileStatus[index] = .failed
-            #endif
-            return
-        }
-        media.addOption(":network-caching=1500")
-        media.addOption(":live-caching=1500")
-        player.media = media
-        runningSlotURLs[index] = url
-        player.play()
-        #if os(tvOS)
-        tileStatus[index] = .connecting
-        monitorTile(at: index)
-        #endif
-        updateAudioFocus()
-    }
-
-    #if os(tvOS)
-    private func monitorTile(at index: Int) {
-        let player = players[index]
-        tileMonitorTasks[index] = Task {
-            var lastPlaying = ContinuousClock.now
-            while !Task.isCancelled {
-                if player.isPlaying {
-                    lastPlaying = .now
-                    if tileStatus[index] != .playing { tileStatus[index] = .playing }
-                } else if player.state == .error || lastPlaying.duration(to: .now) >= .seconds(15) {
-                    stopPlayer(at: index)
-                    tileStatus[index] = .failed
-                    revealChrome()
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(500))
-            }
-        }
-    }
-    #endif
-
-    private func stopPlayer(at index: Int) {
-        #if os(tvOS)
-        tileMonitorTasks.removeValue(forKey: index)?.cancel()
-        tileStatus[index] = nil
-        #endif
-        players[index].stop()
-        players[index].media = nil
-        runningSlotURLs[index] = nil
-    }
-
-    private func updateAudioFocus() {
-        for idx in 0..<4 {
-            players[idx].audio?.isMuted = (idx != activeAudioSlot)
-        }
-    }
-
-    private func stopAllPlayers() {
-        for idx in 0..<players.count {
-            stopPlayer(at: idx)
-        }
-    }
-}
-
 // MARK: - Custom Channel Lists Manager View
 
 struct CustomChannelListsView: View {
@@ -4601,17 +3872,30 @@ struct UserProfilesSheet: View {
 
 struct SendToAppleTVSheet: View {
     let payload: HandoffPlaybackPayload
+    var sharedSync: NearbyProviderSync? = nil
     let onSent: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var sync = NearbyProviderSync()
     @State private var sendingPeerName: String?
+    @State private var handoffStatus: String?
+
+    private var availablePeers: [NearbyProviderSync.Peer] {
+        var seen: Set<String> = []
+        var merged: [NearbyProviderSync.Peer] = []
+        for peer in (sharedSync?.companionTVPeers ?? []) + sync.discoveredPeers {
+            if seen.insert(peer.name).inserted {
+                merged.append(peer)
+            }
+        }
+        return merged.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 Section("Nearby Apple TVs on Wi-Fi") {
-                    if sync.discoveredPeers.isEmpty {
+                    if availablePeers.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("Searching for Apple TV running OzOTV on your Wi-Fi…")
@@ -4620,14 +3904,18 @@ struct SendToAppleTVSheet: View {
                         }
                         .padding(.vertical, 6)
                     } else {
-                        ForEach(sync.discoveredPeers) { peer in
+                        ForEach(availablePeers) { peer in
                             Button {
                                 sendingPeerName = peer.name
-                                sync.sendHandoff(payload, to: peer) { ok in
+                                handoffStatus = "Sending to \(peer.name)…"
+                                let sender = sharedSync ?? sync
+                                sender.sendHandoff(payload, to: peer) { ok in
                                     sendingPeerName = nil
                                     if ok {
                                         onSent()
                                         dismiss()
+                                    } else {
+                                        handoffStatus = "Could not send to \(peer.name)."
                                     }
                                 }
                             } label: {
@@ -4645,7 +3933,7 @@ struct SendToAppleTVSheet: View {
                     }
                 }
 
-                if let status = sync.statusMessage {
+                if let status = handoffStatus {
                     Section {
                         Text(status).font(.footnote).foregroundStyle(.secondary)
                     }

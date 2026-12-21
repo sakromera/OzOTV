@@ -30,10 +30,12 @@ struct ContentView: View {
     @State private var storefrontLastFolderBySection: [LibrarySection: String] = [:]
     @State private var storefrontLastItemBySection: [LibrarySection: String] = [:]
     @State private var contentFocusTrigger: Int = 0
-    @State private var keepFocusInNavBar = false
+    @State private var navFocusTrigger: Int = 0
+    @State private var keepFocusInNavBar = true
+    @State private var isSettlingLaunchNavFocus = false
+    @State private var launchNavFocusTask: Task<Void, Never>?
     @State private var showingDiscover = false
-    @State private var multiViewSeedChannels: [StreamItem] = []
-    @State private var openMatchWallAfterGuide = false
+    @State private var discoverHasLoadedOnce = false
     @State private var isConciergePlayback = false
     @State private var activeConciergeVibe: ConciergeVibe = .surprise
     @State private var conciergeReason = ""
@@ -55,7 +57,6 @@ struct ContentView: View {
     @State private var showingTasteOnboarding = false
     @State private var showingSearchOverlay = false
     @State private var showingTVGuide = false
-    @State private var showingMultiView = false
     @State private var showingCustomLists = false
     @State private var showingProfiles = false
     @State private var didShowProfilePickerOnLaunch = false
@@ -64,6 +65,7 @@ struct ContentView: View {
     @State private var companionQueueNotice: String?
     @State private var companionQueueNoticeTask: Task<Void, Never>?
     @State private var pinPromptMode: PINPromptMode?
+    @State private var pendingPINAuthorizedAction: (() -> Void)?
     @State private var didApplyStartupScreen = false
     @State private var isResolvingLaunchProvider = true
     @State private var isPreparingLaunchExperience = true
@@ -114,14 +116,18 @@ struct ContentView: View {
     @State private var missingSavedEpisodes: Set<String> = []
     @State private var showHiddenCategories = false
     @State private var lastFocusedHomeTarget: HomeFocusTarget?
+    @State private var lastFocusedDiscoverTarget: HomeFocusTarget?
+    @State private var lastFocusedMyStuffID: String?
     @State private var lastFocusedFavouriteID: String?
     @State private var lastFocusedEpisodeBySeries: [String: String] = [:]
+    @State private var homeFocusRestoreTask: Task<Void, Never>?
+    @State private var myStuffFocusRestoreTask: Task<Void, Never>?
     @FocusState private var focusedSearchResultID: String?
     @FocusState private var focusedSearchField: Bool
     @FocusState private var focusedHomeTarget: HomeFocusTarget?
     @FocusState private var focusedHomeQuickStart: Bool
     @FocusState private var focusedFavouriteID: String?
-    @FocusState private var focusedMyStuffPrimary: Bool
+    @FocusState private var focusedMyStuffID: String?
     @FocusState private var focusedPostWatchAction: PostWatchAction?
 
     init(pendingDeepLink: Binding<TopShelfPlayPayload?> = .constant(nil)) {
@@ -136,6 +142,8 @@ struct ContentView: View {
         case unlockMovie(StreamItem, Bool)
         case unlockSeriesEpisode(StreamItem, String?, [StreamItem], StreamItem, Bool)
         case unlockHistory(WatchHistoryEntry, Bool)
+        /// Gates a protected Settings change (rating limit, unhide all) behind the current parental PIN.
+        case authorizeSettingsChange(String, () -> Void)
 
         var id: String {
             switch self {
@@ -144,6 +152,7 @@ struct ContentView: View {
             case .unlockMovie(let movie, let restart): return "unlockMovie-\(movie.id)-\(restart)"
             case .unlockSeriesEpisode(let ep, _, _, _, let restart): return "unlockEpisode-\(ep.id)-\(restart)"
             case .unlockHistory(let entry, let restart): return "unlockHistory-\(entry.id)-\(restart)"
+            case .authorizeSettingsChange(let key, _): return "authorizeSettings-\(key)"
             }
         }
     }
@@ -214,6 +223,9 @@ struct ContentView: View {
         if let hub = selectedSmartHub {
             return "hub-\(hub.id)"
         }
+        if showingAppSettings {
+            return "settings"
+        }
         if showingMyStuff {
             return "my-stuff"
         }
@@ -228,9 +240,6 @@ struct ContentView: View {
         }
         if showingWatchHistory {
             return "watch-history"
-        }
-        if showingAppSettings {
-            return "settings"
         }
         if isSearching {
             return "search-\(selectedSection?.id ?? "all")"
@@ -324,8 +333,6 @@ struct ContentView: View {
         storefrontFolderBySection = [:]
         storefrontLastFolderBySection = [:]
         storefrontLastItemBySection = [:]
-        multiViewSeedChannels = []
-        openMatchWallAfterGuide = false
         activeKickoffReminder = nil
     }
 
@@ -617,16 +624,17 @@ struct ContentView: View {
 
     private var activeSidebarDestination: TVSidebarDestination {
         if showingSearchOverlay { return .search }
-        if showingDiscover { return .home }
+        if showingAppSettings { return .settings }
+        if showingDiscover { return .discover }
         if selectedSection == .live { return .liveTV }
         if selectedSection == .movies { return .movies }
         if selectedSection == .series { return .series }
         if showingMyStuff || showingFavourites || showingDownloads || showingWatchHistory { return .myStuff }
-        if showingAppSettings { return .settings }
         return .home
     }
 
     private var homeProviderName: String {
+        if UITestLaunchConfig.isEnabled { return UITestCatalog.providerName }
         if store.isDemoMode { return t("Demo Streams") }
         guard credentials.isComplete else { return t("Add Provider") }
         return activeSavedProviderName ?? SavedProviderProfile.defaultName(for: credentials)
@@ -664,6 +672,7 @@ struct ContentView: View {
             showingSearchOverlay = false
             searchText = ""
         case .discover:
+            let wasShowingDiscover = showingDiscover
             keepFocusInNavBar = true
             showingSearchOverlay = false
             selectedSection = nil
@@ -671,6 +680,10 @@ struct ContentView: View {
             showingFavourites = false
             showingDownloads = false
             showingWatchHistory = false
+            if !wasShowingDiscover {
+                focusedStageItem = nil
+                discoverHasLoadedOnce = false
+            }
             showingDiscover = true
             if userStore.recommendations.pickedForYou.isEmpty {
                 userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings), force: true)
@@ -728,9 +741,20 @@ struct ContentView: View {
     }
 
     private func handleIncomingHandoff(_ payload: HandoffPlaybackPayload) {
+        let catalogLoaded = store.items.values.contains { !$0.isEmpty }
         var playable = payload.item
-        if playable.directSource == nil, let url = payload.playbackURL, !url.isFileURL {
+        if payload.section != .series, catalogLoaded {
+            guard let matched = store.catalogItem(matching: payload.item, in: payload.section) else { return }
+            playable = matched
+        } else if playable.directSource == nil, let url = payload.playbackURL, !url.isFileURL {
             playable.directSource = url
+        }
+        if payload.section == .movies && userStore.effectiveMaxMovieRating(settings: appSettings) != "all" {
+            selectedItem = nil
+            selectedSeries = nil
+            selectedMovie = playable
+            selectedMovieQueue = [playable]
+            return
         }
         selectedPlaybackSection = payload.section
         activeSeriesDetails = nil
@@ -817,6 +841,7 @@ struct ContentView: View {
         didShowProfilePickerOnLaunch = true
         showingSearchOverlay = false
         searchText = ""
+        showingAppSettings = false
         showingSettings = false
         showingFavourites = false
         showingDownloads = false
@@ -906,6 +931,11 @@ struct ContentView: View {
                 selectedMovie = nil
                 activePlaybackSeries = freshItem
                 selectedSeries = freshItem
+            } else if payload.section == .movies && userStore.effectiveMaxMovieRating(settings: appSettings) != "all" {
+                selectedItem = nil
+                selectedSeries = nil
+                selectedMovie = freshItem
+                selectedMovieQueue = [freshItem]
             } else {
                 activePlaybackSeries = nil
                 activeSeriesDetails = nil
@@ -992,41 +1022,60 @@ struct ContentView: View {
             } else if playerControlsVisible && selectedPlaybackSection != .live {
                 playerControlsVisible = false
             } else {
+                keepFocusInNavBar = false
                 selectedItem = nil
             }
         } else if selectedSeries != nil {
+            keepFocusInNavBar = false
             selectedSeries = nil
             activePlaybackSeries = nil
             activeSeriesDetails = nil
         } else if selectedMovie != nil {
+            keepFocusInNavBar = false
             selectedMovie = nil
             selectedMovieQueue = []
         } else if selectedSmartHub != nil {
+            keepFocusInNavBar = false
             selectedSmartHub = nil
+        } else if showingAppSettings {
+            keepFocusInNavBar = true
+            showingAppSettings = false
+            navFocusTrigger &+= 1
         } else if showingDiscover {
+            keepFocusInNavBar = true
             showingDiscover = false
+            navFocusTrigger &+= 1
         } else if showingMyStuff {
+            keepFocusInNavBar = true
             showingMyStuff = false
+            navFocusTrigger &+= 1
         } else if showingFavourites {
+            keepFocusInNavBar = false
             showingFavourites = false
             showingMyStuff = true
         } else if showingWatchHistory {
+            keepFocusInNavBar = false
             showingWatchHistory = false
             showingMyStuff = true
         } else if showingDownloads {
+            keepFocusInNavBar = false
             showingDownloads = false
             showingMyStuff = true
-        } else if showingAppSettings {
-            showingAppSettings = false
         } else if showingSearchOverlay {
+            keepFocusInNavBar = true
             showingSearchOverlay = false
             searchText = ""
+            navFocusTrigger &+= 1
         } else if selectedSection == .live, liveDeskCategoryID != nil {
+            keepFocusInNavBar = false
             liveDeskCategoryID = nil
         } else if let sec = selectedSection, storefrontFolderBySection[sec] != nil {
+            keepFocusInNavBar = false
             storefrontFolderBySection[sec] = nil
         } else if selectedSection != nil {
+            keepFocusInNavBar = true
             selectedSection = nil
+            navFocusTrigger &+= 1
         }
     }
 
@@ -1034,8 +1083,19 @@ struct ContentView: View {
         isPreparingLaunchExperience
             && selectedItem == nil
             && !showingSettings
-            && !store.isDemoMode
-            && (isResolvingLaunchProvider || credentials.isComplete)
+            && (UITestLaunchConfig.simulateLaunchSplash || (!store.isDemoMode && (isResolvingLaunchProvider || credentials.isComplete)))
+    }
+
+    private func settleLaunchNavFocus() {
+        launchNavFocusTask?.cancel()
+        keepFocusInNavBar = true
+        isSettlingLaunchNavFocus = true
+        navFocusTrigger &+= 1
+        launchNavFocusTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            isSettlingLaunchNavFocus = false
+        }
     }
 
     private var launchLoadingOverlay: some View {
@@ -1172,30 +1232,34 @@ struct ContentView: View {
                     TVFloatingGlassNavBar(
                         activeDestination: activeSidebarDestination,
                         activeProfileName: userStore.activeProfile.name,
-                        activeProviderName: activeSidebarDestination == .home ? homeProviderName : nil,
+                        activeProviderName: homeProviderName,
                         hasProviderSwitchResult: providerSwitchResult != nil,
                         isKidsProfile: userStore.activeProfile.isKids,
                         badgeCountMyStuff: userStore.favourites.count + downloadManager.downloads.count,
+                        showDiscover: appSettings.showSmartRecommendations,
+                        focusTrigger: navFocusTrigger,
+                        defaultFocusEnabled: keepFocusInNavBar,
                         onSelect: handleSidebarSelection,
                         onMoveDown: {
+                            launchNavFocusTask?.cancel()
+                            isSettlingLaunchNavFocus = false
                             keepFocusInNavBar = false
                             if selectedSection != nil {
                                 contentFocusTrigger &+= 1
                             } else if showingMyStuff {
-                                focusedMyStuffPrimary = true
+                                contentFocusTrigger &+= 1
                             } else if !showingFavourites && !showingDownloads && !showingWatchHistory && !showingDiscover {
-                                if let target = lastFocusedHomeTarget {
-                                    focusedHomeTarget = target
-                                } else {
-                                    focusedHomeQuickStart = true
-                                }
+                                contentFocusTrigger &+= 1
                             } else if showingDiscover {
-                                if let picked = userStore.recommendations.pickedForYou.first {
+                                if let saved = lastFocusedDiscoverTarget {
+                                    focusedHomeTarget = saved
+                                } else if let picked = userStore.recommendations.pickedForYou.first {
                                     focusedHomeTarget = .recommendation("picked-\(picked.id)")
                                 }
                             }
                         }
                     )
+                    .id(showsLaunchSplash ? "nav-splash" : "nav-ready")
                 }
 
                 ZStack {
@@ -1208,15 +1272,28 @@ struct ContentView: View {
                         AnyView(searchResults)
                     }
                 }
+                .animation(.easeInOut(duration: 0.16), value: pageIdentity)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .focusSection()
             }
+            .animation(.easeInOut(duration: 0.16), value: showsCollapsibleSidebar)
             .opacity(showsLaunchSplash ? 0 : 1)
             .disabled(isShowingPostWatchPrompt || showsLaunchSplash)
             .accessibilityHidden(isShowingPostWatchPrompt || showsLaunchSplash)
+            .onChange(of: showsLaunchSplash) { wasShowing, isShowing in
+                if wasShowing && !isShowing && keepFocusInNavBar {
+                    settleLaunchNavFocus()
+                }
+            }
+            .onChange(of: showingProfiles) { wasShowing, isShowing in
+                if wasShowing && !isShowing && keepFocusInNavBar {
+                    settleLaunchNavFocus()
+                }
+            }
 
             if showsLaunchSplash {
                 launchLoadingOverlay
+                    .allowsHitTesting(false)
                     .transition(.opacity)
                     .zIndex(90)
             }
@@ -1387,7 +1464,6 @@ struct ContentView: View {
                 )
             }
         }
-        .animation(.easeInOut(duration: 0.24), value: pageIdentity)
         .preferredColorScheme(.dark)
         .environment(\.appLanguage, activeLanguage)
         .environment(\.ozTheme, activeTheme)
@@ -1414,7 +1490,9 @@ struct ContentView: View {
             Text(t(notice))
         }
         .onChange(of: appSettings) { previous, updated in
-            AppSettingsStore.save(updated)
+            if !UITestLaunchConfig.isEnabled {
+                AppSettingsStore.save(updated)
+            }
             if previous.showSmartRecommendations != updated.showSmartRecommendations {
                 if updated.showSmartRecommendations {
                     userStore.refreshRecommendations(
@@ -1525,7 +1603,12 @@ struct ContentView: View {
             .environment(\.locale, Locale(identifier: activeLanguage.localeIdentifier))
             .environment(\.layoutDirection, activeLanguage.isRTL ? .rightToLeft : .leftToRight)
         }
-        .fullScreenCover(item: $pinPromptMode) { mode in
+        .fullScreenCover(item: $pinPromptMode, onDismiss: {
+            // Run PIN-authorized Settings actions only after the cover is gone so Settings can move focus.
+            guard let action = pendingPINAuthorizedAction else { return }
+            pendingPINAuthorizedAction = nil
+            action()
+        }) { mode in
             PINPromptSheet(
                 existingPIN: appSettings.parentalPIN,
                 isConfiguring: {
@@ -1555,6 +1638,8 @@ struct ContentView: View {
                         selectedItem = episode
                     case .unlockHistory(let entry, let startFromBeginning):
                         resumeHistoryEntry(entry, startFromBeginning: startFromBeginning, unlocked: true)
+                    case .authorizeSettingsChange(_, let action):
+                        pendingPINAuthorizedAction = action
                     }
                 },
                 onRemovePIN: {
@@ -1569,10 +1654,6 @@ struct ContentView: View {
         }
         .fullScreenCover(isPresented: $showingTVGuide, onDismiss: {
             store.cancelGuideEPGLoad()
-            if openMatchWallAfterGuide {
-                openMatchWallAfterGuide = false
-                showingMultiView = true
-            }
         }) {
             TVGuideView(
                 store: store,
@@ -1585,11 +1666,6 @@ struct ContentView: View {
                 onPlayCatchUp: { channel, program, catchUpURL in
                     playGuideReplay(channel, program: program, url: catchUpURL, title: "\(channel.name) · \(program.title)")
                 },
-                onOpenMatchWall: { channels in
-                    multiViewSeedChannels = channels
-                    openMatchWallAfterGuide = true
-                    showingTVGuide = false
-                },
                 onPlayMatchReplay: { channel, program, url in
                     showingTVGuide = false
                     playGuideReplay(channel, program: program, url: url, title: t("Match Replay"))
@@ -1597,21 +1673,6 @@ struct ContentView: View {
             )
             .environment(\.appLanguage, activeLanguage)
             .environment(\.ozTheme, activeTheme)
-        }
-        .fullScreenCover(isPresented: $showingMultiView) {
-            MultiViewScreen(
-                store: store,
-                userLibrary: userStore,
-                credentials: credentials,
-                initialChannels: multiViewSeedChannels,
-                onExpandChannel: { channel, _ in
-                    if selectedSection == .live { liveLastFocusedChannelID = channel.id }
-                    select(channel, in: .live, queue: allowedLiveChannels(including: channel))
-                }
-            )
-            .onDisappear {
-                multiViewSeedChannels = []
-            }
         }
         .fullScreenCover(item: $selectedInSightPerson) { person in
             let excludedID = selectedItem?.id ?? selectedMovie?.id ?? selectedSeries?.id
@@ -1844,6 +1905,24 @@ struct ContentView: View {
                     handleDeepLink(payload)
                 }
             }
+            if UITestLaunchConfig.isEnabled {
+                didApplyStartupScreen = true
+                didShowProfilePickerOnLaunch = true
+                credentials = .empty
+                activeSavedProviderName = UITestCatalog.providerName
+                var testSettings = AppSettings.default
+                testSettings.showSmartRecommendations = UITestLaunchConfig.enableDiscover
+                testSettings.showProfilePickerOnLaunch = false
+                appSettings = testSettings
+                store.loadUITestCatalog()
+                userStore.seedForUITest(skipHistory: UITestLaunchConfig.skipContinueWatching)
+                if UITestLaunchConfig.simulateLaunchSplash {
+                    launchProgress = 0.65
+                    try? await Task.sleep(for: .milliseconds(350))
+                    launchProgress = 1.0
+                }
+                return
+            }
             syncWithICloud = ProviderCredentialsStore.isICloudSyncEnabled()
             credentials = ProviderCredentialsStore.load()
             if credentials.isComplete && SavedProvidersStore.isRemoved(credentials, includeICloud: syncWithICloud) {
@@ -1930,6 +2009,9 @@ struct ContentView: View {
                         }
                     default:
                         break
+                    }
+                    if keepFocusInNavBar && activeSidebarDestination != .home {
+                        navFocusTrigger &+= 1
                     }
                 }
             }
@@ -2240,12 +2322,10 @@ struct ContentView: View {
                     onPickConciergeVibe: { vibe in
                         triggerPlaySomething(vibe: vibe)
                     },
-                    onOpenSplitScreen: selectedPlaybackSection == .live ? {
-                        let currentChannel = item
-                        selectedItem = nil
-                        multiViewSeedChannels = [currentChannel]
-                        showingMultiView = true
-                    } : nil,
+                    onUpdatePreferredTrackLanguages: { audio, subtitle in
+                        if let audio { appSettings.preferredAudioLanguage = audio }
+                        if let subtitle { appSettings.preferredSubtitleLanguage = subtitle }
+                    },
                     onPrevious: neighbors.previous.map { previous in
                         {
                             playbackStartOverrideSeconds = nil
@@ -2261,6 +2341,7 @@ struct ContentView: View {
                         }
                     }
                 )
+                .accessibilityIdentifier("tv.player.root")
                 .id(pageIdentity)
                 .transition(.opacity)
             } else {
@@ -2429,22 +2510,6 @@ struct ContentView: View {
             }
             .id(pageIdentity)
             .transition(pageTransition)
-        } else if showingMyStuff {
-            AnyView(myStuffScreen)
-                .id(pageIdentity)
-                .transition(pageTransition)
-        } else if showingFavourites {
-            favouritesScreen
-                .id(pageIdentity)
-                .transition(pageTransition)
-        } else if showingDownloads {
-            downloadsScreen
-                .id(pageIdentity)
-                .transition(pageTransition)
-        } else if showingWatchHistory {
-            AnyView(watchHistoryScreen)
-                .id(pageIdentity)
-                .transition(pageTransition)
         } else if showingAppSettings {
             SettingsView(
                 settings: $appSettings,
@@ -2459,7 +2524,11 @@ struct ContentView: View {
                 hasTasteProfile: userStore.tasteProfile.hasCompletedOnboarding || userStore.tasteProfile.hasAnyPreferences,
                 tasteSummary: userStore.tasteProfile.summaryText(language: activeLanguage),
                 dismissedRecsCount: userStore.tasteProfile.dismissedItemIDs.count,
-                onBack: { showingAppSettings = false },
+                onBack: {
+                    keepFocusInNavBar = true
+                    showingAppSettings = false
+                    navFocusTrigger &+= 1
+                },
                 onEditProvider: { showingSettings = true },
                 onToggleTVGuide: {
                     store.setTVGuideEnabled(!store.isTVGuideEnabled(for: credentials), credentials: credentials)
@@ -2481,9 +2550,23 @@ struct ContentView: View {
                     userStore.syncTopShelf(store: store, credentials: credentials, settings: appSettings, playbackURLProvider: resolvePlaybackURL)
                 },
                 onConfigurePIN: { pinPromptMode = .configure },
+                onRequireParentalPIN: { key, action in
+                    if appSettings.hasParentalPIN {
+                        pinPromptMode = .authorizeSettingsChange(key, action)
+                    } else {
+                        action()
+                    }
+                },
                 onSignOutProvider: {
                     providerSwitchTask?.cancel()
                     clearTransientNavigationState()
+                    showingDiscover = false
+                    showingMyStuff = false
+                    showingFavourites = false
+                    showingDownloads = false
+                    showingWatchHistory = false
+                    showingSearchOverlay = false
+                    searchText = ""
                     ProviderCredentialsStore.clear()
                     store.clearLibrary(clearDiskCache: false)
                     credentials = .empty
@@ -2536,8 +2619,26 @@ struct ContentView: View {
                     }
                 }
             )
+            .accessibilityIdentifier("tv.settings.root")
             .id(pageIdentity)
             .transition(pageTransition)
+        } else if showingMyStuff {
+            AnyView(myStuffScreen)
+                .accessibilityIdentifier("tv.mystuff.root")
+                .id(pageIdentity)
+                .transition(pageTransition)
+        } else if showingFavourites {
+            favouritesScreen
+                .id(pageIdentity)
+                .transition(pageTransition)
+        } else if showingDownloads {
+            downloadsScreen
+                .id(pageIdentity)
+                .transition(pageTransition)
+        } else if showingWatchHistory {
+            AnyView(watchHistoryScreen)
+                .id(pageIdentity)
+                .transition(pageTransition)
         } else if showingDiscover {
             AnyView(discoverScreen)
                 .id(pageIdentity)
@@ -2550,7 +2651,7 @@ struct ContentView: View {
                     hasParentalPIN: appSettings.hasParentalPIN,
                     liveCachingMs: appSettings.liveCachingMs,
                     isLowDataActive: isLowDataActive,
-                    isPreviewPaused: selectedItem != nil || showingMultiView || showingTVGuide || showingCustomLists || showingProfiles || showingAppSettings || showingSettings || showingSearchOverlay || pinPromptMode != nil,
+                    isPreviewPaused: selectedItem != nil || showingTVGuide || showingCustomLists || showingProfiles || showingAppSettings || showingSettings || showingSearchOverlay || pinPromptMode != nil,
                     selectedFolderID: $liveDeskCategoryID,
                     showHiddenCategories: $showHiddenCategories,
                     selectedPillID: $liveDeskPillID,
@@ -2558,12 +2659,9 @@ struct ContentView: View {
                     lastFocusedChannelID: $liveLastFocusedChannelID,
                     focusTrigger: contentFocusTrigger,
                     autoFocusOnAppear: !keepFocusInNavBar,
+                    onContentFocused: { keepFocusInNavBar = false },
                     resolvePlaybackURL: { ch in resolvePlaybackURL(for: ch, section: .live) },
                     onPlayFullscreen: { ch, queue in select(ch, in: .live, queue: queue) },
-                    onOpenMultiView: { seeds in
-                        multiViewSeedChannels = seeds
-                        showingMultiView = true
-                    },
                     onOpenTVGuide: store.isTVGuideEnabled(for: credentials) ? { showingTVGuide = true } : nil,
                     onOpenCustomLists: { showingCustomLists = true },
                     onUnlockHiddenCategories: { pinPromptMode = .unlockHiddenCategories },
@@ -2598,6 +2696,7 @@ struct ContentView: View {
                     lastFocusedItemID: lastItemBinding,
                     focusTrigger: contentFocusTrigger,
                     autoFocusOnAppear: !keepFocusInNavBar,
+                    onContentFocused: { keepFocusInNavBar = false },
                     onUnlockHiddenCategories: { pinPromptMode = .unlockHiddenCategories },
                     onSelectItem: { sec, item, queue in select(item, in: sec, queue: queue) },
                     onToggleFavourite: { item, sec in toggleFavourite(item, in: sec) },
@@ -2648,7 +2747,13 @@ struct ContentView: View {
             activeSeriesDetails = nil
             activeSeasonNumber = nil
             selectedSeries = nil
-            if appSettings.showMovieDetailsScreen {
+            let directPlayRating = userStore.effectiveMaxMovieRating(settings: appSettings)
+            let cachedRating = store.mediaInfoCache["\(LibrarySection.movies.id)-\(item.id)"]?.parentsGuide?.ageRating
+            // A retired/synced `showMovieDetailsScreen == false` must never skip the parental gate in Movie Details.
+            let needsParentalGate = directPlayRating != "all"
+                && (ParentalRatingGuard.severityRank(for: cachedRating) == nil
+                    || ParentalRatingGuard.isRestricted(ageRating: cachedRating, maxAllowed: directPlayRating))
+            if appSettings.showMovieDetailsScreen || needsParentalGate {
                 selectedItem = nil
                 selectedMovieQueue = queue.isEmpty ? [item] : queue
                 selectedMovie = item
@@ -3659,16 +3764,80 @@ struct ContentView: View {
                     .padding(.bottom, 48)
                 }
                 .onAppear {
-                    DispatchQueue.main.async {
-                        if let target = lastFocusedHomeTarget {
+                    let shouldFocus = !keepFocusInNavBar
+                    let savedTarget = lastFocusedHomeTarget
+                    let promotedToTopResume: Bool = if case let .continueWatching(id) = savedTarget {
+                        id == topResume?.id
+                    } else {
+                        false
+                    }
+                    let allowQuickStart = hasAnyActivity || !store.isLoading
+                    homeFocusRestoreTask?.cancel()
+                    homeFocusRestoreTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard !Task.isCancelled else { return }
+                        if promotedToTopResume {
+                            verticalProxy.scrollTo("shelf-cw", anchor: .top)
+                            try? await Task.sleep(for: .milliseconds(55))
+                            guard !Task.isCancelled else { return }
+                            if shouldFocus { focusedHomeQuickStart = true }
+                        } else if let target = savedTarget {
                             verticalProxy.scrollTo(homeShelfID(for: target), anchor: .center)
-                            if !keepFocusInNavBar {
+                            try? await Task.sleep(for: .milliseconds(60))
+                            guard !Task.isCancelled else { return }
+                            if shouldFocus {
                                 focusedHomeTarget = target
+                                try? await Task.sleep(for: .milliseconds(120))
+                                guard !Task.isCancelled else { return }
+                                if focusedHomeTarget != target {
+                                    verticalProxy.scrollTo(homeShelfID(for: target), anchor: .center)
+                                    focusedHomeTarget = target
+                                    try? await Task.sleep(for: .milliseconds(80))
+                                    guard !Task.isCancelled else { return }
+                                    if focusedHomeTarget == nil && allowQuickStart {
+                                        lastFocusedHomeTarget = nil
+                                        focusedHomeQuickStart = true
+                                    }
+                                }
                             }
-                        } else if !keepFocusInNavBar, hasAnyActivity || !store.isLoading {
+                        } else if shouldFocus && allowQuickStart {
                             focusedHomeQuickStart = true
                         }
                     }
+                }
+                .onChange(of: contentFocusTrigger) { _, _ in
+                    guard selectedSection == nil, !showingMyStuff, !showingFavourites, !showingDownloads, !showingWatchHistory, !showingDiscover else { return }
+                    let savedTarget = lastFocusedHomeTarget
+                    let promotedToTopResume: Bool = if case let .continueWatching(id) = savedTarget {
+                        id == topResume?.id
+                    } else {
+                        false
+                    }
+                    homeFocusRestoreTask?.cancel()
+                    homeFocusRestoreTask = Task { @MainActor in
+                        if promotedToTopResume {
+                            verticalProxy.scrollTo("shelf-cw", anchor: .top)
+                            try? await Task.sleep(for: .milliseconds(55))
+                            guard !Task.isCancelled else { return }
+                            focusedHomeQuickStart = true
+                        } else if let target = savedTarget {
+                            verticalProxy.scrollTo(homeShelfID(for: target), anchor: .center)
+                            try? await Task.sleep(for: .milliseconds(55))
+                            guard !Task.isCancelled else { return }
+                            focusedHomeTarget = target
+                            try? await Task.sleep(for: .milliseconds(120))
+                            guard !Task.isCancelled else { return }
+                            if focusedHomeTarget == nil {
+                                lastFocusedHomeTarget = nil
+                                focusedHomeQuickStart = true
+                            }
+                        } else {
+                            focusedHomeQuickStart = true
+                        }
+                    }
+                }
+                .onDisappear {
+                    homeFocusRestoreTask?.cancel()
                 }
             }
             .focusSection()
@@ -3677,6 +3846,10 @@ struct ContentView: View {
         .focusSection()
         .onChange(of: focusedHomeTarget) { _, newValue in
             guard let newValue else { return }
+            if isSettlingLaunchNavFocus || showsLaunchSplash {
+                navFocusTrigger &+= 1
+                return
+            }
             keepFocusInNavBar = false
             lastFocusedHomeTarget = newValue
         }
@@ -3808,6 +3981,16 @@ struct ContentView: View {
             }
             .buttonStyle(OzButtonStyle(variant: .primary))
             .focused($focusedHomeQuickStart)
+            .accessibilityIdentifier("home.quickStart.button")
+            .onChange(of: focusedHomeQuickStart) { _, isFocused in
+                guard isFocused else { return }
+                if isSettlingLaunchNavFocus || showsLaunchSplash {
+                    focusedHomeQuickStart = false
+                    navFocusTrigger &+= 1
+                } else {
+                    keepFocusInNavBar = false
+                }
+            }
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
@@ -3844,50 +4027,107 @@ struct ContentView: View {
                 kidsMode: userStore.activeProfile.isKids,
                 tasteProfile: userStore.tasteProfile
             )
+        let hasDiscoverContent = !pickedRecs.isEmpty
+            || !becauseRecs.isEmpty
+            || !homeTopTen.isEmpty
+            || !hubs.isEmpty
+            || !editorialShelves.isEmpty
+        let showDiscoverLoading = (!discoverHasLoadedOnce && isCurating) || (isCurating && !hasDiscoverContent)
+        let validFocusedDiscoverStage: FocusedStageItem? = {
+            guard let stage = focusedStageItem else { return nil }
+            let matchesPicked = pickedRecs.contains { $0.section == stage.section && $0.item.id == stage.item.id }
+            let matchesBecause = becauseRecs.contains { $0.section == stage.section && $0.item.id == stage.item.id }
+            let matchesTopTen = homeTopTen.contains { $0.section == stage.section && $0.item.id == stage.item.id }
+            let matchesEditorial = editorialShelves.prefix(3).contains { shelf in
+                shelf.items.contains { $0.section == stage.section && $0.item.id == stage.item.id }
+            }
+            return (matchesPicked || matchesBecause || matchesTopTen || matchesEditorial) ? stage : nil
+        }()
 
         return VStack(spacing: 0) {
-            TVLivingFocusStage(
-                focused: focusedStageItem ?? defaultDiscoverStageItem(pickedRecs: pickedRecs),
-                store: store,
-                credentials: credentials,
-                tasteProfile: userStore.tasteProfile,
-                compact: false,
-                showMatchBadge: true,
-                ambientColor: $ambientStageColor
-            )
+            if showDiscoverLoading {
+                VStack(spacing: 22) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 56, weight: .semibold))
+                        .foregroundStyle(activeTheme.accent)
 
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 22) {
-                    HStack {
-                        Label(t("Discover"), systemImage: "sparkles")
-                            .font(.system(size: 38, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                        Spacer()
-                        Button {
-                            showingTasteOnboarding = true
-                        } label: {
-                            Label(t("Taste Studio"), systemImage: "wand.and.stars")
-                                .font(.system(size: 25, weight: .bold, design: .rounded))
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+                    Text(t("Discover"))
+                        .font(.system(size: 42, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+
+                    HStack(spacing: 16) {
+                        ProgressView()
+                            .scaleEffect(1.2)
+                            .tint(activeTheme.accent)
+                        Text(store.isLoading ? t("Loading your library…") : t("Curating your picks…"))
+                            .font(.system(size: 28, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.84))
                     }
-                    .focusSection()
-
-                    if isCurating && homeTopTen.isEmpty && pickedRecs.isEmpty && editorialShelves.isEmpty {
-                        HStack(spacing: 16) {
-                            ProgressView()
-                                .scaleEffect(1.2)
-                                .tint(activeTheme.accent)
-                            Text(t("Curating your picks…"))
-                                .font(.system(size: 28, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.78))
-                        }
-                        .padding(.horizontal, 26)
-                        .padding(.vertical, 18)
-                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.white.opacity(0.06)))
+                }
+                .padding(.horizontal, 52)
+                .padding(.vertical, 42)
+                .background(
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                        )
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("discover.loading")
+            } else if !hasDiscoverContent {
+                VStack(spacing: 20) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 54, weight: .semibold))
+                        .foregroundStyle(activeTheme.accent.opacity(0.85))
+                    Text(t("Discover"))
+                        .font(.system(size: 40, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Button {
+                        showingTasteOnboarding = true
+                    } label: {
+                        Label(t("Taste Studio"), systemImage: "wand.and.stars")
+                            .font(.system(size: 25, weight: .bold, design: .rounded))
                     }
+                    .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 24, verticalPadding: 12))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            } else {
+                TVLivingFocusStage(
+                    focused: validFocusedDiscoverStage ?? defaultDiscoverStageItem(
+                        pickedRecs: pickedRecs,
+                        homeTopTen: homeTopTen,
+                        editorialShelves: editorialShelves
+                    ),
+                    store: store,
+                    credentials: credentials,
+                    tasteProfile: userStore.tasteProfile,
+                    compact: false,
+                    showMatchBadge: true,
+                    ambientColor: $ambientStageColor
+                )
 
-                    if !pickedRecs.isEmpty {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        HStack {
+                            Label(t("Discover"), systemImage: "sparkles")
+                                .font(.system(size: 38, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Button {
+                                showingTasteOnboarding = true
+                            } label: {
+                                Label(t("Taste Studio"), systemImage: "wand.and.stars")
+                                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                            }
+                            .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 10))
+                            .accessibilityIdentifier("discover.tasteStudio")
+                        }
+                        .focusSection()
+
+                        if !pickedRecs.isEmpty {
                         let pickedTitle = userStore.activeProfile.id == UserProfile.defaultID
                             ? t("Picked for You")
                             : tf("Picked for {1}", userStore.activeProfile.name)
@@ -4028,10 +4268,14 @@ struct ContentView: View {
             }
             .focusSection()
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .accessibilityIdentifier("discover.content")
+            }
         }
         .focusSection()
         .onChange(of: focusedHomeTarget) { _, newValue in
             guard let newValue else { return }
+            keepFocusInNavBar = false
+            lastFocusedDiscoverTarget = newValue
             stageFocusDebounceTask?.cancel()
             stageFocusDebounceTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(110))
@@ -4039,23 +4283,67 @@ struct ContentView: View {
                 updateFocusedStage(for: newValue)
             }
         }
+        .onChange(of: isCurating) { _, curating in
+            if !curating {
+                discoverHasLoadedOnce = true
+            }
+        }
+        .onChange(of: store.isLoading) { _, loading in
+            if !loading && userStore.recommendations.pickedForYou.isEmpty {
+                userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings), force: true)
+            }
+        }
+        .onChange(of: "\(userStore.activeProfile.id)|\(userStore.activeProviderScopeKey)") { _, _ in
+            focusedStageItem = nil
+            lastFocusedDiscoverTarget = nil
+            discoverHasLoadedOnce = false
+        }
         .onAppear {
-            if userStore.recommendations.pickedForYou.isEmpty {
+            if !isCurating {
+                discoverHasLoadedOnce = true
+            }
+            if userStore.recommendations.pickedForYou.isEmpty && !store.isLoading {
                 userStore.refreshRecommendations(store: store, settings: userStore.effectiveSettingsForProfile(appSettings), force: true)
             }
         }
     }
 
-    private func defaultDiscoverStageItem(pickedRecs: [RecommendationItem]) -> FocusedStageItem? {
-        guard let rec = pickedRecs.first else { return nil }
-        return FocusedStageItem(
-            section: rec.section,
-            item: rec.item,
-            subtitle: t(rec.reason),
-            sourceCount: store.cachedVariantCount(for: rec.item, in: rec.section),
-            hasNewEpisode: userStore.newEpisodeAlert(for: rec.item.id) != nil,
-            progress: userStore.historyEntry(for: rec.item.id, in: rec.section)?.progress
-        )
+    private func defaultDiscoverStageItem(
+        pickedRecs: [RecommendationItem],
+        homeTopTen: [TopTenEntry],
+        editorialShelves: [EditorialShelf]
+    ) -> FocusedStageItem? {
+        if let rec = pickedRecs.first {
+            return FocusedStageItem(
+                section: rec.section,
+                item: rec.item,
+                subtitle: t(rec.reason),
+                sourceCount: store.cachedVariantCount(for: rec.item, in: rec.section),
+                hasNewEpisode: userStore.newEpisodeAlert(for: rec.item.id) != nil,
+                progress: userStore.historyEntry(for: rec.item.id, in: rec.section)?.progress
+            )
+        }
+        if let entry = homeTopTen.first {
+            return FocusedStageItem(
+                section: entry.section,
+                item: entry.item,
+                subtitle: t("Top 10 in Your Library"),
+                sourceCount: store.cachedVariantCount(for: entry.item, in: entry.section),
+                hasNewEpisode: userStore.newEpisodeAlert(for: entry.item.id) != nil,
+                progress: userStore.historyEntry(for: entry.item.id, in: entry.section)?.progress
+            )
+        }
+        if let shelf = editorialShelves.first, let pair = shelf.items.first {
+            return FocusedStageItem(
+                section: pair.section,
+                item: pair.item,
+                subtitle: t(shelf.title),
+                sourceCount: store.cachedVariantCount(for: pair.item, in: pair.section),
+                hasNewEpisode: userStore.newEpisodeAlert(for: pair.item.id) != nil,
+                progress: userStore.historyEntry(for: pair.item.id, in: pair.section)?.progress
+            )
+        }
+        return nil
     }
 
     private func updateFocusedStage(for target: HomeFocusTarget) {
@@ -4213,246 +4501,359 @@ struct ContentView: View {
         }
     }
 
+    private func myStuffShelfID(for focusID: String) -> String {
+        if focusID.hasPrefix("ms-hist-") || focusID == "ms-history-all" { return "ms-shelf-history" }
+        if focusID.hasPrefix("ms-list-") { return "ms-shelf-list" }
+        if focusID.hasPrefix("ms-live-") { return "ms-shelf-live" }
+        if focusID.hasPrefix("ms-dl-") { return "ms-shelf-downloads" }
+        return "ms-shelf-header"
+    }
+
     private var myStuffScreen: some View {
         let myListVODEntries = userStore.myListVOD
         let favLiveEntries = userStore.favouriteLiveChannels
-        return ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 32) {
-                HStack(spacing: 18) {
-                    Text(t("My Stuff"))
-                        .font(.system(size: 48, weight: .bold, design: .rounded))
-                    Spacer()
-                    Button {
-                        showingMyStuff = false
-                        showingFavourites = true
-                    } label: {
-                        Label("\(t("My List")) (\(myListVODEntries.count))", systemImage: "bookmark.fill")
-                            .font(.system(size: 26, weight: .semibold))
-                    }
-                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
-                    .focused($focusedMyStuffPrimary)
+        return ScrollViewReader { verticalProxy in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 32) {
+                    HStack(spacing: 18) {
+                        Text(t("My Stuff"))
+                            .font(.system(size: 48, weight: .bold, design: .rounded))
+                        Spacer()
+                        Button {
+                            lastFocusedMyStuffID = "header-mylist"
+                            showingMyStuff = false
+                            showingFavourites = true
+                        } label: {
+                            Label("\(t("My List")) (\(myListVODEntries.count))", systemImage: "bookmark.fill")
+                                .font(.system(size: 26, weight: .semibold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
+                        .focused($focusedMyStuffID, equals: "header-mylist")
 
-                    Button {
-                        showingMyStuff = false
-                        showingDownloads = true
-                    } label: {
-                        Label("\(t("Downloads")) (\(downloadManager.downloads.count))", systemImage: "arrow.down.circle.fill")
-                            .font(.system(size: 26, weight: .semibold))
-                    }
-                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
+                        Button {
+                            lastFocusedMyStuffID = "header-downloads"
+                            showingMyStuff = false
+                            showingDownloads = true
+                        } label: {
+                            Label("\(t("Downloads")) (\(downloadManager.downloads.count))", systemImage: "arrow.down.circle.fill")
+                                .font(.system(size: 26, weight: .semibold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
+                        .focused($focusedMyStuffID, equals: "header-downloads")
 
-                    Button {
-                        showingMyStuff = false
-                        showingWatchHistory = true
-                    } label: {
-                        Label("\(t("Watch History")) (\(userStore.watchHistory.count))", systemImage: "clock.arrow.circlepath")
-                            .font(.system(size: 26, weight: .semibold))
+                        Button {
+                            lastFocusedMyStuffID = "header-history"
+                            showingMyStuff = false
+                            showingWatchHistory = true
+                        } label: {
+                            Label("\(t("Watch History")) (\(userStore.watchHistory.count))", systemImage: "clock.arrow.circlepath")
+                                .font(.system(size: 26, weight: .semibold))
+                        }
+                        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
+                        .focused($focusedMyStuffID, equals: "header-history")
                     }
-                    .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 11))
+                    .id("ms-shelf-header")
+                    .focusSection()
+
+                    if userStore.favourites.isEmpty && downloadManager.downloads.isEmpty && userStore.watchHistory.isEmpty {
+                        ContentUnavailableView(
+                            t("Your library is empty"),
+                            systemImage: "bookmark.fill",
+                            description: Text(t("Add titles to My List, watch shows, or download for offline playback to see them here."))
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 420)
+                    } else {
+                        if !userStore.watchHistory.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .center, spacing: 16) {
+                                    Label(t("Watch History"), systemImage: "clock.arrow.circlepath")
+                                        .font(.system(size: 36, weight: .bold, design: .rounded))
+                                    Spacer()
+                                    Button(t("See All")) {
+                                        lastFocusedMyStuffID = "ms-history-all"
+                                        showingMyStuff = false
+                                        showingWatchHistory = true
+                                    }
+                                    .font(.system(size: 25, weight: .semibold))
+                                    .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 8))
+                                    .focused($focusedMyStuffID, equals: "ms-history-all")
+                                }
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(userStore.watchHistory.prefix(16)) { entry in
+                                                let available = canResume(entry)
+                                                let focusID = "ms-hist-\(entry.id)"
+                                                Button {
+                                                    lastFocusedMyStuffID = focusID
+                                                    resumeHistoryEntry(entry)
+                                                } label: {
+                                                    StreamCard(
+                                                        item: entry.item,
+                                                        section: entry.section,
+                                                        isFavourite: userStore.isFavourite(entry.item, in: entry.section),
+                                                        progress: entry.progress,
+                                                        isUnavailable: !available,
+                                                        statusSubtitle: available ? entry.subtitle : nil,
+                                                        statusColor: entry.isCompleted ? .green : activeTheme.accent,
+                                                        posterHeight: 330
+                                                    )
+                                                    .frame(width: 220)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.07, fillOnFocus: false))
+                                                .focused($focusedMyStuffID, equals: focusID)
+                                                .id(focusID)
+                                                .contextMenu {
+                                                    Button {
+                                                        resumeHistoryEntry(entry)
+                                                    } label: {
+                                                        Label(t("Resume"), systemImage: "play.fill")
+                                                    }
+                                                    Button {
+                                                        resumeHistoryEntry(entry, startFromBeginning: true)
+                                                    } label: {
+                                                        Label(t("Play from Beginning"), systemImage: "arrow.counterclockwise")
+                                                    }
+                                                    Button(role: .destructive) {
+                                                        userStore.removeFromHistory(entry, playbackURLProvider: resolvePlaybackURL)
+                                                    } label: {
+                                                        Label(t("Remove from History"), systemImage: "trash")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if let saved = lastFocusedMyStuffID, saved.hasPrefix("ms-hist-") {
+                                            rowProxy.scrollTo(saved, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("ms-shelf-history")
+                            .focusSection()
+                        }
+
+                        if !myListVODEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Label(t("My List"), systemImage: "bookmark.fill")
+                                        .font(.system(size: 36, weight: .bold, design: .rounded))
+                                    Spacer()
+                                    Text(tf(myListVODEntries.count == 1 ? "{1} title" : "{1} titles", myListVODEntries.count.formatted()))
+                                        .font(.system(size: 25, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(myListVODEntries.prefix(24)) { fav in
+                                                let queue = myListVODEntries.filter { $0.section == fav.section }.map(\.item)
+                                                let focusID = "ms-list-\(fav.id)"
+                                                Button {
+                                                    lastFocusedMyStuffID = focusID
+                                                    selectFavourite(fav, queue: queue)
+                                                } label: {
+                                                    StreamCard(
+                                                        item: fav.item,
+                                                        section: fav.section,
+                                                        isFavourite: true,
+                                                        progress: userStore.historyEntry(for: fav.item.id, in: fav.section)?.progress,
+                                                        isUnavailable: !store.isSavedItemAvailable(fav.item, in: fav.section, downloads: downloadManager),
+                                                        posterHeight: 330
+                                                    )
+                                                    .frame(width: 220)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.07, fillOnFocus: false))
+                                                .focused($focusedMyStuffID, equals: focusID)
+                                                .id(focusID)
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        toggleFavourite(fav.item, in: fav.section)
+                                                    } label: {
+                                                        Label(t("Remove from My List"), systemImage: "bookmark.slash")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if let saved = lastFocusedMyStuffID, saved.hasPrefix("ms-list-") {
+                                            rowProxy.scrollTo(saved, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("ms-shelf-list")
+                            .focusSection()
+                        }
+
+                        if !favLiveEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Label(t("Live TV"), systemImage: "dot.radiowaves.left.and.right")
+                                        .font(.system(size: 36, weight: .bold, design: .rounded))
+                                    Spacer()
+                                    Text("\(favLiveEntries.count)")
+                                        .font(.system(size: 25, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(favLiveEntries.prefix(24)) { fav in
+                                                let queue = favLiveEntries.map(\.item)
+                                                let focusID = "ms-live-\(fav.id)"
+                                                Button {
+                                                    lastFocusedMyStuffID = focusID
+                                                    selectFavourite(fav, queue: queue)
+                                                } label: {
+                                                    StreamCard(
+                                                        item: fav.item,
+                                                        section: .live,
+                                                        isFavourite: true,
+                                                        isUnavailable: !store.containsCatalogItem(fav.item, in: .live),
+                                                        posterHeight: 165
+                                                    )
+                                                    .frame(width: 280)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
+                                                .focused($focusedMyStuffID, equals: focusID)
+                                                .id(focusID)
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        toggleFavourite(fav.item, in: .live)
+                                                    } label: {
+                                                        Label(t("Remove from Favourites"), systemImage: "heart.slash")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if let saved = lastFocusedMyStuffID, saved.hasPrefix("ms-live-") {
+                                            rowProxy.scrollTo(saved, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("ms-shelf-live")
+                            .focusSection()
+                        }
+
+                        if !downloadManager.downloads.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(t("Downloads")).font(.system(size: 36, weight: .bold, design: .rounded))
+                                    Spacer()
+                                    Text(downloadManager.formattedTotalStorage)
+                                        .font(.system(size: 25, weight: .bold))
+                                        .foregroundStyle(activeTheme.accent)
+                                }
+                                ScrollViewReader { rowProxy in
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        LazyHStack(spacing: 24) {
+                                            ForEach(downloadManager.downloads.prefix(16)) { entry in
+                                                let focusID = "ms-dl-\(entry.id)"
+                                                Button {
+                                                    lastFocusedMyStuffID = focusID
+                                                    playDownloadedItem(entry)
+                                                } label: {
+                                                    StreamCard(
+                                                        item: StreamItem(
+                                                            id: entry.item.id,
+                                                            name: entry.displayTitle,
+                                                            artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork
+                                                        ),
+                                                        section: entry.section,
+                                                        isFavourite: false,
+                                                        isDownloaded: true,
+                                                        statusSubtitle: "\(t("Offline")) · \(entry.formattedSize)",
+                                                        statusColor: .green,
+                                                        posterHeight: 330
+                                                    )
+                                                    .frame(width: 220)
+                                                }
+                                                .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.07, fillOnFocus: false))
+                                                .focused($focusedMyStuffID, equals: focusID)
+                                                .id(focusID)
+                                            }
+                                        }
+                                        .padding(.vertical, 22)
+                                        .padding(.horizontal, 18)
+                                    }
+                                    .scrollClipDisabled()
+                                    .onAppear {
+                                        if let saved = lastFocusedMyStuffID, saved.hasPrefix("ms-dl-") {
+                                            rowProxy.scrollTo(saved, anchor: .center)
+                                        }
+                                    }
+                                }
+                            }
+                            .id("ms-shelf-downloads")
+                            .focusSection()
+                        }
+                    }
                 }
-                .focusSection()
-
-                if userStore.favourites.isEmpty && downloadManager.downloads.isEmpty && userStore.watchHistory.isEmpty {
-                    ContentUnavailableView(
-                        t("Your library is empty"),
-                        systemImage: "bookmark.fill",
-                        description: Text(t("Add titles to My List, watch shows, or download for offline playback to see them here."))
-                    )
-                    .frame(maxWidth: .infinity, minHeight: 420)
-                } else {
-                    if !userStore.watchHistory.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .center, spacing: 16) {
-                                Label(t("Watch History"), systemImage: "clock.arrow.circlepath")
-                                    .font(.system(size: 36, weight: .bold, design: .rounded))
-                                Spacer()
-                                Button(t("See All")) {
-                                    showingMyStuff = false
-                                    showingWatchHistory = true
-                                }
-                                .font(.system(size: 25, weight: .semibold))
-                                .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 12, horizontalPadding: 18, verticalPadding: 8))
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 24) {
-                                    ForEach(userStore.watchHistory.prefix(16)) { entry in
-                                        let available = canResume(entry)
-                                        Button {
-                                            resumeHistoryEntry(entry)
-                                        } label: {
-                                            StreamCard(
-                                                item: entry.item,
-                                                section: entry.section,
-                                                isFavourite: userStore.isFavourite(entry.item, in: entry.section),
-                                                progress: entry.progress,
-                                                isUnavailable: !available,
-                                                statusSubtitle: available ? entry.subtitle : nil,
-                                                statusColor: entry.isCompleted ? .green : activeTheme.accent,
-                                                posterHeight: 330
-                                            )
-                                            .frame(width: 220)
-                                        }
-                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.07, fillOnFocus: false))
-                                        .contextMenu {
-                                            Button {
-                                                resumeHistoryEntry(entry)
-                                            } label: {
-                                                Label(t("Resume"), systemImage: "play.fill")
-                                            }
-                                            Button {
-                                                resumeHistoryEntry(entry, startFromBeginning: true)
-                                            } label: {
-                                                Label(t("Play from Beginning"), systemImage: "arrow.counterclockwise")
-                                            }
-                                            Button(role: .destructive) {
-                                                userStore.removeFromHistory(entry, playbackURLProvider: resolvePlaybackURL)
-                                            } label: {
-                                                Label(t("Remove from History"), systemImage: "trash")
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 22)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
+                .padding(.horizontal, 44)
+                .padding(.bottom, 32)
+            }
+            .onChange(of: focusedMyStuffID) { _, newID in
+                guard let newID else { return }
+                keepFocusInNavBar = false
+                lastFocusedMyStuffID = newID
+            }
+            .onAppear {
+                guard !keepFocusInNavBar else { return }
+                let target = lastFocusedMyStuffID ?? "header-mylist"
+                myStuffFocusRestoreTask?.cancel()
+                myStuffFocusRestoreTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard !Task.isCancelled else { return }
+                    verticalProxy.scrollTo(myStuffShelfID(for: target), anchor: .center)
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard !Task.isCancelled else { return }
+                    focusedMyStuffID = target
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    if focusedMyStuffID != target {
+                        focusedMyStuffID = target
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled else { return }
+                        if focusedMyStuffID == nil {
+                            focusedMyStuffID = "header-mylist"
                         }
-                        .focusSection()
-                    }
-
-                    if !myListVODEntries.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Label(t("My List"), systemImage: "bookmark.fill")
-                                    .font(.system(size: 36, weight: .bold, design: .rounded))
-                                Spacer()
-                                Text(tf(myListVODEntries.count == 1 ? "{1} title" : "{1} titles", myListVODEntries.count.formatted()))
-                                    .font(.system(size: 25, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.65))
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 24) {
-                                    ForEach(myListVODEntries.prefix(24)) { fav in
-                                        let queue = myListVODEntries.filter { $0.section == fav.section }.map(\.item)
-                                        Button {
-                                            selectFavourite(fav, queue: queue)
-                                        } label: {
-                                            StreamCard(
-                                                item: fav.item,
-                                                section: fav.section,
-                                                isFavourite: true,
-                                                progress: userStore.historyEntry(for: fav.item.id, in: fav.section)?.progress,
-                                                isUnavailable: !store.isSavedItemAvailable(fav.item, in: fav.section, downloads: downloadManager),
-                                                posterHeight: 330
-                                            )
-                                            .frame(width: 220)
-                                        }
-                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.07, fillOnFocus: false))
-                                        .contextMenu {
-                                            Button(role: .destructive) {
-                                                toggleFavourite(fav.item, in: fav.section)
-                                            } label: {
-                                                Label(t("Remove from My List"), systemImage: "bookmark.slash")
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 22)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
-                        }
-                        .focusSection()
-                    }
-
-                    if !favLiveEntries.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Label(t("Live TV"), systemImage: "dot.radiowaves.left.and.right")
-                                    .font(.system(size: 36, weight: .bold, design: .rounded))
-                                Spacer()
-                                Text("\(favLiveEntries.count)")
-                                    .font(.system(size: 25, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.65))
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 24) {
-                                    ForEach(favLiveEntries.prefix(24)) { fav in
-                                        let queue = favLiveEntries.map(\.item)
-                                        Button {
-                                            selectFavourite(fav, queue: queue)
-                                        } label: {
-                                            StreamCard(
-                                                item: fav.item,
-                                                section: .live,
-                                                isFavourite: true,
-                                                isUnavailable: !store.containsCatalogItem(fav.item, in: .live),
-                                                posterHeight: 165
-                                            )
-                                            .frame(width: 280)
-                                        }
-                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 18, focusScale: 1.05, fillOnFocus: true))
-                                        .contextMenu {
-                                            Button(role: .destructive) {
-                                                toggleFavourite(fav.item, in: .live)
-                                            } label: {
-                                                Label(t("Remove from Favourites"), systemImage: "heart.slash")
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(.vertical, 22)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
-                        }
-                        .focusSection()
-                    }
-
-                    if !downloadManager.downloads.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(t("Downloads")).font(.system(size: 36, weight: .bold, design: .rounded))
-                                Spacer()
-                                Text(downloadManager.formattedTotalStorage)
-                                    .font(.system(size: 25, weight: .bold))
-                                    .foregroundStyle(activeTheme.accent)
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 24) {
-                                    ForEach(downloadManager.downloads.prefix(16)) { entry in
-                                        Button {
-                                            playDownloadedItem(entry)
-                                        } label: {
-                                            StreamCard(
-                                                item: StreamItem(
-                                                    id: entry.item.id,
-                                                    name: entry.displayTitle,
-                                                    artwork: downloadManager.localArtworkURL(for: entry) ?? entry.item.artwork ?? entry.parentSeries?.artwork
-                                                ),
-                                                section: entry.section,
-                                                isFavourite: false,
-                                                isDownloaded: true,
-                                                statusSubtitle: "\(t("Offline")) · \(entry.formattedSize)",
-                                                statusColor: .green,
-                                                posterHeight: 330
-                                            )
-                                            .frame(width: 220)
-                                        }
-                                        .buttonStyle(OzCardButtonStyle(cornerRadius: 16, focusScale: 1.07, fillOnFocus: false))
-                                    }
-                                }
-                                .padding(.vertical, 22)
-                                .padding(.horizontal, 18)
-                            }
-                            .scrollClipDisabled()
-                        }
-                        .focusSection()
                     }
                 }
             }
-            .padding(.horizontal, 44)
-            .padding(.bottom, 32)
+            .onChange(of: contentFocusTrigger) { _, _ in
+                guard showingMyStuff else { return }
+                let target = lastFocusedMyStuffID ?? "header-mylist"
+                myStuffFocusRestoreTask?.cancel()
+                myStuffFocusRestoreTask = Task { @MainActor in
+                    verticalProxy.scrollTo(myStuffShelfID(for: target), anchor: .center)
+                    try? await Task.sleep(for: .milliseconds(55))
+                    guard !Task.isCancelled else { return }
+                    focusedMyStuffID = target
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    if focusedMyStuffID == nil {
+                        focusedMyStuffID = "header-mylist"
+                    }
+                }
+            }
+            .onDisappear {
+                myStuffFocusRestoreTask?.cancel()
+            }
         }
     }
 
@@ -4634,7 +5035,7 @@ struct ContentView: View {
                         let favourited = userStore.isFavourite(rec.item, in: rec.section)
                         let sectionQueue = items.filter { $0.section == rec.section }.map(\.item)
                         Button {
-                            lastFocusedHomeTarget = .recommendation(focusKey)
+                            lastFocusedDiscoverTarget = .recommendation(focusKey)
                             select(rec.item, in: rec.section, queue: sectionQueue)
                         } label: {
                             VStack(alignment: .leading, spacing: 8) {
@@ -4872,15 +5273,24 @@ struct ContentView: View {
                     }
                     .onChange(of: focusedFavouriteID) { _, newValue in
                         if let newValue {
+                            keepFocusInNavBar = false
                             lastFocusedFavouriteID = newValue
                         }
                     }
                     .onAppear {
                         let target = lastFocusedFavouriteID ?? favouriteEntries.first?.id
                         guard let target else { return }
-                        DispatchQueue.main.async {
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(60))
                             proxy.scrollTo(target, anchor: .center)
+                            guard !keepFocusInNavBar else { return }
+                            try? await Task.sleep(for: .milliseconds(60))
+                            guard !keepFocusInNavBar else { return }
                             focusedFavouriteID = target
+                            try? await Task.sleep(for: .milliseconds(120))
+                            if !keepFocusInNavBar && focusedFavouriteID != target {
+                                focusedFavouriteID = target
+                            }
                         }
                     }
                 }
@@ -5319,6 +5729,7 @@ private struct StreamCard: View {
     let section: LibrarySection
     var isFavourite = false
     var progress: Double? = nil
+    var isWatched = false
     var downloadProgress: Double? = nil
     var isDownloaded = false
     var isUnavailable = false
@@ -5360,7 +5771,7 @@ private struct StreamCard: View {
             let yearText = item.releaseYear.map(String.init) ?? TopShelfEntry.inferReleaseYear(from: item.name).map(String.init)
             let metaLine = [yearText, ratingText].compactMap { $0 }.joined(separator: " · ")
             let is4K = TopShelfEntry.inferQualityTags(from: item.name).contains("4K")
-            let showsBar = downloadProgress != nil || (progress != nil && (progress ?? 0) > 0.02 && (progress ?? 0) < 0.96)
+            let showsBar = downloadProgress != nil || (progress != nil && (progress ?? 0) > 0.02 && (progress ?? 0) < WatchHistoryEntry.completionThreshold)
             let revealFooter = isFocused || isUnavailable
 
             ZStack(alignment: .bottomLeading) {
@@ -5446,7 +5857,7 @@ private struct StreamCard: View {
                         }
                     }
                     .frame(height: 4)
-                } else if let progress, progress > 0.02, progress < 0.96 {
+                } else if let progress, progress > 0.02, progress < WatchHistoryEntry.completionThreshold {
                     GeometryReader { bar in
                         ZStack(alignment: .leading) {
                             Rectangle().fill(Color.white.opacity(0.18))
@@ -5466,6 +5877,7 @@ private struct StreamCard: View {
                     .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
             )
             .overlay(alignment: .topLeading) {
+                let showWatched = section != .live && (isWatched || (progress ?? 0) >= WatchHistoryEntry.completionThreshold)
                 if let downloadProgress {
                     HStack(spacing: 6) {
                         ZStack {
@@ -5485,6 +5897,14 @@ private struct StreamCard: View {
                     .padding(.vertical, 5)
                     .background(Self.pageNavy.opacity(0.78), in: Capsule())
                     .padding(10)
+                } else if showWatched {
+                    Label(L10n.t("Watched", language: lang), systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 15, weight: .heavy, design: .rounded))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.green.opacity(0.92), in: Capsule())
+                        .padding(10)
                 } else if isDownloaded {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.system(size: 20, weight: .bold))
@@ -5830,7 +6250,15 @@ private struct SeriesDetailsView: View {
                                                                 : Color.white.opacity(0.20),
                                                             in: Capsule()
                                                         )
-                                                    if let epDLJob {
+                                                    let isWatchedEp = historyEntry?.isEpisodeWatched(episode.id) == true
+                                                    if isWatchedEp {
+                                                        Label(L10n.t("Watched", language: lang), systemImage: "checkmark.circle.fill")
+                                                            .font(.system(size: 18, weight: .heavy, design: .rounded))
+                                                            .foregroundStyle(.black)
+                                                            .padding(.horizontal, 9)
+                                                            .padding(.vertical, 3)
+                                                            .background(Color.green.opacity(0.92), in: Capsule())
+                                                    } else if let epDLJob {
                                                         Text("\(Int(epDLJob.progress * 100))%")
                                                             .font(.system(size: 19, weight: .heavy, design: .rounded))
                                                             .monospacedDigit()
@@ -5868,7 +6296,7 @@ private struct SeriesDetailsView: View {
                                                         }
                                                     }
                                                     .frame(height: 5)
-                                                } else if isCurrentEpisode, let progress = historyEntry?.progress {
+                                                } else if isCurrentEpisode, let progress = historyEntry?.progress, progress < WatchHistoryEntry.completionThreshold {
                                                     GeometryReader { bar in
                                                         ZStack(alignment: .leading) {
                                                             Capsule().fill(.white.opacity(0.24))
@@ -5906,6 +6334,14 @@ private struct SeriesDetailsView: View {
                                                             : Color.white.opacity(0.18),
                                                         in: Capsule()
                                                     )
+                                                if historyEntry?.isEpisodeWatched(episode.id) == true {
+                                                    Label(L10n.t("Watched", language: lang), systemImage: "checkmark.circle.fill")
+                                                        .font(.system(size: 18, weight: .heavy, design: .rounded))
+                                                        .foregroundStyle(.black)
+                                                        .padding(.horizontal, 9)
+                                                        .padding(.vertical, 3)
+                                                        .background(Color.green.opacity(0.92), in: Capsule())
+                                                }
                                                 Spacer()
                                                 Image(systemName: isCurrentEpisode ? "play.circle.fill" : "play.circle")
                                                     .font(.system(size: 32, weight: .semibold))
@@ -5920,7 +6356,7 @@ private struct SeriesDetailsView: View {
                                                 .minimumScaleFactor(0.82)
                                                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                                            if isCurrentEpisode, let progress = historyEntry?.progress {
+                                            if isCurrentEpisode, let progress = historyEntry?.progress, progress < WatchHistoryEntry.completionThreshold {
                                                 GeometryReader { bar in
                                                     ZStack(alignment: .leading) {
                                                         Capsule().fill(.white.opacity(0.22))
@@ -7924,15 +8360,25 @@ private struct PINPromptSheet: View {
 
     @State private var pinInput = ""
     @State private var errorText: String?
+    @State private var verifiedCurrentPIN: String?
 
     private var sanitizedPIN: String {
         String(pinInput.filter(\.isNumber).prefix(4))
     }
 
+    /// Changing or removing an existing PIN requires proving knowledge of the current one first.
+    private var requiresCurrentPINVerification: Bool {
+        isConfiguring && existingPIN.count == 4 && verifiedCurrentPIN != existingPIN
+    }
+
+    private var isSettingNewPIN: Bool {
+        isConfiguring && !requiresCurrentPINVerification
+    }
+
     var body: some View {
         OzTVModalShell(
             style: .dialog(width: 680),
-            title: L10n.t(isConfiguring ? "Set 4-Digit PIN" : "Enter 4-Digit PIN", language: lang),
+            title: L10n.t(isSettingNewPIN ? "Set 4-Digit PIN" : "Enter 4-Digit PIN", language: lang),
             onClose: { dismiss() }
         ) {
             VStack(alignment: .leading, spacing: 18) {
@@ -7949,7 +8395,7 @@ private struct PINPromptSheet: View {
                 }
 
                 HStack(spacing: 14) {
-                    if isConfiguring && existingPIN.count == 4 {
+                    if isSettingNewPIN && existingPIN.count == 4 {
                         Button(L10n.t("Remove PIN", language: lang)) {
                             onRemovePIN()
                             dismiss()
@@ -7963,7 +8409,15 @@ private struct PINPromptSheet: View {
 
                     Button(L10n.t("Confirm", language: lang)) {
                         let clean = sanitizedPIN
-                        if isConfiguring {
+                        if requiresCurrentPINVerification {
+                            if clean == existingPIN {
+                                verifiedCurrentPIN = clean
+                                errorText = nil
+                            } else {
+                                errorText = L10n.t("Incorrect PIN. Try again.", language: lang)
+                            }
+                            pinInput = ""
+                        } else if isConfiguring {
                             onSuccess(clean)
                             dismiss()
                         } else if clean == existingPIN {
@@ -8886,6 +9340,8 @@ private struct SettingsView: View {
     let onConfigureTaste: () -> Void
     let onResetDismissedRecs: () -> Void
     let onConfigurePIN: () -> Void
+    /// Runs the action immediately without a PIN, otherwise only after the current parental PIN is verified.
+    let onRequireParentalPIN: (String, @escaping () -> Void) -> Void
     let onSignOutProvider: () -> Void
     let onRefreshLibrary: () async -> Void
     var lanSync: NearbyProviderSync? = nil
@@ -8897,11 +9353,120 @@ private struct SettingsView: View {
     var activeProfileID: String = UserProfile.defaultID
     var onSwitchProfile: (UserProfile) -> Void = { _ in }
 
+    private enum Category: String, CaseIterable, Identifiable, Hashable {
+        case providers, playback, audio, home, profiles, sync, about
+
+        var id: String { rawValue }
+
+        var titleKey: String {
+            switch self {
+            case .providers: return "Providers & TV Guide"
+            case .playback: return "Playback"
+            case .audio: return "Audio & Subtitles"
+            case .home: return "Home & Appearance"
+            case .profiles: return "Profiles & Parental"
+            case .sync: return "Sync & Accounts"
+            case .about: return "About & Legal"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .providers: return "server.rack"
+            case .playback: return "play.rectangle.fill"
+            case .audio: return "captions.bubble.fill"
+            case .home: return "sparkles"
+            case .profiles: return "person.2.fill"
+            case .sync: return "arrow.triangle.2.circlepath.circle.fill"
+            case .about: return "info.circle.fill"
+            }
+        }
+
+        var helpKey: String {
+            switch self {
+            case .providers: return "Manage providers, library refresh, the TV Guide and categories."
+            case .playback: return "Buffering, skipping, auto-play and volume behaviour for every stream."
+            case .audio: return "Preferred track languages and how subtitles look."
+            case .home: return "Start screen, Discover, Top Shelf, language and accent colour."
+            case .profiles: return "Family profiles, parental controls and watch history."
+            case .sync: return "Keep profiles, history and settings in sync across your devices and Trakt."
+            case .about: return "Version information, legal notices and reset."
+            }
+        }
+    }
+
+    /// Raw values double as the focus identifier of the row that opens each page.
+    private enum Page: String, Hashable {
+        case autoRefresh, tvGuide, epgOffset, categories, sortOrder
+        case liveBuffer, skipInterval
+        case preferredAudio, preferredSubtitles, subtitleStyle, subtitleSize, subtitleColor, subtitleBackground
+        case startScreen, discover, topShelf, topShelfStyle, topShelfContent, appLanguage
+        case parental, movieRating
+
+        var titleKey: String {
+            switch self {
+            case .autoRefresh: return "Auto-Refresh"
+            case .tvGuide: return "TV Guide"
+            case .epgOffset: return "Global Time Shift (All Providers)"
+            case .categories: return "Categories"
+            case .sortOrder: return "Default Sort"
+            case .liveBuffer: return "Live Buffer"
+            case .skipInterval: return "Skip Interval"
+            case .preferredAudio: return "Preferred Audio"
+            case .preferredSubtitles: return "Preferred Subtitles"
+            case .subtitleStyle: return "Subtitle Style"
+            case .subtitleSize: return "Text Size"
+            case .subtitleColor: return "Color"
+            case .subtitleBackground: return "Background"
+            case .startScreen: return "Open App To"
+            case .discover: return "Discover"
+            case .topShelf: return "Top Shelf"
+            case .topShelfStyle: return "Layout Style"
+            case .topShelfContent: return "Content"
+            case .appLanguage: return "App Language"
+            case .parental: return "Parental Controls"
+            case .movieRating: return "Movie Rating Limit"
+            }
+        }
+    }
+
+    private enum Focus: Hashable {
+        case category(Category)
+        case row(String)
+    }
+
+    private enum Confirmation: String, Identifiable {
+        case signOut, clearHistory, resetAll
+        var id: String { rawValue }
+    }
+
+    private struct PickerOption: Identifiable {
+        let id: String
+        let title: String
+        var detail: String? = nil
+    }
+
+    private struct PickerSpec {
+        let options: [PickerOption]
+        let selectedID: String
+        let apply: (String) -> Void
+    }
+
+    private static let languageCodes = ["ar", "en", "fr", "es", "de", "tr"]
+    private static let accentThemes = ["cyan", "crimson", "amber", "emerald"]
+    private static let canvasColor = Color(red: 0.035, green: 0.045, blue: 0.075)
+    private static let paneColor = Color(red: 0.065, green: 0.085, blue: 0.13)
+    private static let destructiveColor = Color(red: 1.0, green: 0.45, blue: 0.42)
+
+    @State private var selectedCategory: Category = .providers
+    @State private var pageStack: [Page] = []
     @State private var feedbackMessage: String?
-    @State private var showAdvanced = false
+    @State private var feedbackTask: Task<Void, Never>?
     @State private var showTraktSheet = false
     @State private var showEPGPacksSheet = false
-    @FocusState private var focusedPrimaryButton: Bool
+    @State private var pendingConfirmation: Confirmation?
+    @State private var isRepositioningFocus = false
+    @FocusState private var focus: Focus?
 
     private func t(_ key: String) -> String {
         L10n.t(key, language: lang)
@@ -8915,39 +9480,33 @@ private struct SettingsView: View {
         return text
     }
 
-    private func cycle<T: Equatable>(_ value: T, in options: [T]) -> T {
-        guard let idx = options.firstIndex(of: value) else { return options.first ?? value }
-        return options[(idx + 1) % options.count]
-    }
+    // MARK: - Labels
 
-    private func formatSecondsLabel(_ seconds: Int, zeroLabel: String = "Off") -> String {
-        if seconds <= 0 { return t(zeroLabel) }
-        if seconds < 60 { return "\(seconds)s" }
-        return "\(seconds / 60)m"
-    }
-
-    private func languageLabel(_ code: String, allowOff: Bool = false) -> String {
+    private func languageLabel(_ code: String) -> String {
         switch code {
-        case "off": return t(allowOff ? "Off" : "System Default")
+        case "off": return t("Off")
         case "ar": return t("Arabic")
         case "en": return t("English")
+        case "fr": return t("French")
+        case "es": return t("Spanish")
+        case "de": return t("German")
+        case "tr": return t("Turkish")
         default: return t("System Default")
         }
     }
 
     private func appLanguageLabel(_ code: String) -> String {
         let selected = AppLanguage(rawValue: code) ?? .system
-        if selected == .system {
-            return t("System Default")
-        }
-        return selected.displayName
+        return selected == .system ? t("System Default") : selected.displayName
     }
 
     private func cachingLabel(_ ms: Int) -> String {
         switch ms {
         case 600: return t("Low Latency (0.6s)")
+        case 1500: return t("Balanced (1.5s)")
         case 3000: return t("Stable (3.0s)")
-        default: return t("Balanced (1.5s)")
+        case 5000: return t("Max Stability (5.0s)")
+        default: return String(format: "%.1fs", Double(max(ms, 0)) / 1000.0)
         }
     }
 
@@ -8963,15 +9522,10 @@ private struct SettingsView: View {
     private func themeLabel(_ raw: String) -> String {
         switch raw {
         case "crimson": return t("Crimson")
-        case "amber": return t("Amber Gold")
+        case "amber": return t("Amber")
         case "emerald": return t("Emerald")
-        default: return t("Cyan Cinema")
+        default: return t("Cyan")
         }
-    }
-
-    private func audioDelayLabel(_ ms: Int) -> String {
-        if ms == 0 { return "0 ms" }
-        return ms > 0 ? "+\(ms) ms" : "\(ms) ms"
     }
 
     private func movieRatingLimitLabel(_ raw: String) -> String {
@@ -8987,563 +9541,215 @@ private struct SettingsView: View {
         case 0: return t("Every Launch")
         case 6: return t("Every 6 Hours")
         case 12: return t("Every 12 Hours")
+        case 24: return t("Daily (24h)")
         case 72: return t("Every 3 Days")
         case 168: return t("Weekly")
-        case let h where h < 0: return t("Manual Only")
-        default: return t("Every 24 Hours")
+        case let h where h < 0: return t("Manual")
+        default: return "\(hours)h"
         }
     }
 
-    private func deviceSyncIntervalLabel(_ minutes: Int) -> String {
-        switch minutes {
-        case 0: return t("Every Launch")
-        case 60: return t("Hourly")
-        case let m where m < 0: return t("Manual Only")
-        default: return t("Every 15 Min")
+    private func subtitleSizeLabel(_ raw: String) -> String {
+        switch raw {
+        case "small": return t("Small")
+        case "large": return t("Large")
+        default: return t("Medium")
         }
     }
 
-    private var refreshLibrarySubtitle: String {
-        guard let lastLibrarySyncDate else {
-            return t("Re-download channels, movies, and series from your provider")
+    private func subtitleColorLabel(_ raw: String) -> String {
+        switch raw {
+        case "yellow": return t("Yellow")
+        case "cyan": return t("Cyan")
+        case "green": return t("Green")
+        default: return t("White")
         }
+    }
+
+    private func subtitleBackgroundLabel(_ opacity: Int) -> String {
+        switch opacity {
+        case let o where o <= 0: return t("None")
+        case 128: return "50%"
+        case 204: return "80%"
+        default: return "\(Int((Double(opacity) / 255.0 * 100).rounded()))%"
+        }
+    }
+
+    private func topShelfStyleLabel(_ raw: String) -> String {
+        t(raw == "poster" ? "Up Next Shelf" : "Cinematic Spotlight")
+    }
+
+    private func topShelfContentLabel(_ raw: String) -> String {
+        t(raw == "personal" ? "My History & Favourites Only" : "Adaptive (Up Next, Picks & Live)")
+    }
+
+    private func relativeLabel(_ date: Date) -> String {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = Locale(identifier: lang.localeIdentifier)
         formatter.unitsStyle = .short
-        let relative = formatter.localizedString(for: lastLibrarySyncDate, relativeTo: .now)
-        return "\(t("Re-download channels, movies, and series from your provider")) · \(relative)"
+        return formatter.localizedString(for: date, relativeTo: .now)
     }
+
+    private var activeProviderName: String {
+        credentials.isComplete ? SavedProviderProfile.defaultName(for: credentials) : t("Not Set Up")
+    }
+
+    private var refreshValue: String {
+        if isRefreshingLibrary { return t("Refreshing…") }
+        guard let lastLibrarySyncDate else { return t("Never") }
+        return relativeLabel(lastLibrarySyncDate)
+    }
+
+    private func syncStatus(_ lanSync: NearbyProviderSync) -> String {
+        if lanSync.isSyncing { return t("Syncing…") }
+        if let last = lanSync.lastSyncedAt {
+            let who = lanSync.lastSyncedPeerName.map { " · \($0)" } ?? ""
+            return "\(relativeLabel(last))\(who)"
+        }
+        let peers = lanSync.companionTVPeers.count
+        return peers > 0 ? "\(peers) \(t("Nearby"))" : t("Sync Now")
+    }
+
+    // MARK: - Navigation
+
+    private var currentPage: Page? { pageStack.last }
+
+    private func firstRowID(for category: Category) -> String {
+        switch category {
+        case .providers: return "providers"
+        case .playback: return Page.liveBuffer.rawValue
+        case .audio: return Page.preferredAudio.rawValue
+        case .home: return Page.startScreen.rawValue
+        case .profiles: return "manageProfiles"
+        case .sync: return lanSync != nil ? "syncNow" : "trakt"
+        case .about: return "resetAll"
+        }
+    }
+
+    private func entryRowID(for page: Page) -> String {
+        if let spec = pickerSpec(for: page) {
+            return "opt.\(spec.selectedID)"
+        }
+        switch page {
+        case .tvGuide: return "tvGuideToggle"
+        case .categories: return Page.sortOrder.rawValue
+        case .subtitleStyle: return Page.subtitleSize.rawValue
+        case .discover: return "showDiscover"
+        case .topShelf: return Page.topShelfStyle.rawValue
+        case .parental: return "pin"
+        default: return firstRowID(for: selectedCategory)
+        }
+    }
+
+    private var detailEntryRowID: String {
+        if let currentPage { return entryRowID(for: currentPage) }
+        return firstRowID(for: selectedCategory)
+    }
+
+    /// Moves focus to a detail row after the pane re-renders; transient sidebar hits during the swap must not switch category.
+    private func focusRow(_ id: String) {
+        isRepositioningFocus = true
+        DispatchQueue.main.async {
+            focus = .row(id)
+            DispatchQueue.main.async {
+                isRepositioningFocus = false
+            }
+        }
+    }
+
+    private func push(_ page: Page) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            pageStack.append(page)
+        }
+        focusRow(entryRowID(for: page))
+    }
+
+    private func popPage() {
+        guard let page = pageStack.last else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            _ = pageStack.removeLast()
+        }
+        focusRow(page.rawValue)
+    }
+
+    /// A focused sidebar item always shows that category's first level, so Menu from the sidebar can exit directly.
+    private func handleFocusChange(_ newValue: Focus?) {
+        guard !isRepositioningFocus,
+              case .category(let category)? = newValue,
+              category != selectedCategory || !pageStack.isEmpty else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            selectedCategory = category
+            pageStack = []
+        }
+    }
+
+    /// Menu: pop sub-page → return focus to the sidebar → leave Settings.
+    private func handleExitCommand() {
+        if !pageStack.isEmpty {
+            popPage()
+        } else if case .row(_)? = focus {
+            focus = .category(selectedCategory)
+        } else {
+            onBack()
+        }
+    }
+
+    private func showFeedback(_ message: String) {
+        feedbackTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) { feedbackMessage = message }
+        feedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.25)) { feedbackMessage = nil }
+        }
+    }
+
+    // MARK: - Body
 
     var body: some View {
         ZStack {
-            Color(red: 0.035, green: 0.045, blue: 0.075).ignoresSafeArea()
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 28) {
-                    HStack(spacing: 18) {
-                        Button {
-                            onBack()
-                        } label: {
-                            Label(t("Back"), systemImage: "chevron.left")
-                                .font(.system(size: 32, weight: .semibold))
-                        }
-                        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
-
-                        Text(t("Settings"))
-                            .font(.system(size: 48, weight: .bold, design: .rounded))
-
-                        Spacer()
-
-                        if let feedbackMessage {
-                            Text(feedbackMessage)
-                                .font(.system(size: 26, weight: .semibold))
-                                .foregroundStyle(.cyan)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 8)
-                                .background(.cyan.opacity(0.14), in: Capsule())
-                        }
-                    }
-                    .focusSection()
-
-                    // 1. Provider & Library
-                    settingsSection(t("PROVIDER & LIBRARY"), icon: "server.rack") {
-                        HStack(spacing: 24) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(credentials.isComplete ? SavedProviderProfile.defaultName(for: credentials) : t("No provider configured"))
-                                    .font(.system(size: 31, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                Text(
-                                    credentials.username.isEmpty
-                                        ? (credentials.isM3U ? t("M3U / M3U8 Playlist") : t("No provider configured"))
-                                        : tf("Account: {1} · {2}", credentials.username, t(syncWithICloud ? "iCloud / Wi-Fi Sync" : "Local Device Only"))
-                                )
-                                .font(.system(size: 25, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.68))
-                            }
-                            Spacer()
-                            Button {
-                                onEditProvider()
-                            } label: {
-                                Label(t("Providers"), systemImage: "server.rack")
-                                    .font(.system(size: 28, weight: .bold))
-                            }
-                            .buttonStyle(OzButtonStyle(variant: .primary))
-                            .focused($focusedPrimaryButton)
-
-                            Button {
-                                onSignOutProvider()
-                            } label: {
-                                Label(t("Sign Out"), systemImage: "rectangle.portrait.and.arrow.right")
-                                    .font(.system(size: 28, weight: .semibold))
-                                    .foregroundStyle(.orange)
-                            }
-                            .buttonStyle(OzButtonStyle(variant: .secondary))
-                        }
-                        .focusSection()
-
-                        settingRow(
-                            title: t("Refresh Library Now"),
-                            subtitle: refreshLibrarySubtitle,
-                            value: t(isRefreshingLibrary ? "Refreshing…" : "Refresh Now"),
-                            disabled: isRefreshingLibrary || !credentials.isComplete
-                        ) {
-                            Task {
-                                await onRefreshLibrary()
-                                feedbackMessage = t("Library refreshed")
-                            }
-                        }
-
-                        let guideEnabled = store.isTVGuideEnabled(for: credentials)
-                        settingRow(
-                            title: t("TV Guide for This Provider"),
-                            subtitle: t("Show schedules and Catch-Up in Live when available."),
-                            value: t(guideEnabled ? "On" : "Off"),
-                            disabled: store.isDemoMode || !credentials.isComplete,
-                            action: onToggleTVGuide
-                        )
-
-                        if guideEnabled && !store.isDemoMode {
-                            settingRow(
-                                title: t("Guide Sources"),
-                                subtitle: t("Optional public feeds fill gaps without replacing your main guide."),
-                                value: t("Open")
-                            ) {
-                                showEPGPacksSheet = true
-                            }
-
-                            settingRow(
-                                title: "Global EPG Time Shift",
-                                subtitle: "Shift TV Guide schedules if your provider timezone is offset",
-                                value: EPGOffsetFormatter.label(forMinutes: credentials.epgOffsetMinutes)
-                            ) {
-                                let next = cycle(credentials.epgOffsetMinutes, in: EPGOffsetFormatter.standardMinuteOptions)
-                                onCycleGlobalEPGOffset(next)
-                            }
-                        }
-                    }
-
-                    // 2. Everyday Playback Essentials
-                    settingsSection(t("PLAYBACK"), icon: "play.rectangle.fill") {
-                        settingRow(
-                            title: t("Show Smart Recommendations"),
-                            subtitle: t("Show Discover and Tonight on Home."),
-                            value: t(settings.showSmartRecommendations ? "On" : "Off")
-                        ) {
-                            settings.showSmartRecommendations.toggle()
-                        }
-                        if settings.showSmartRecommendations {
-                            settingRow(
-                                title: t("Taste & Recommendations"),
-                                subtitle: "\(activeProfileName) · \(tasteSummary)",
-                                value: t(hasTasteProfile ? "Update Preferences" : "Set Up")
-                            ) {
-                                onConfigureTaste()
-                            }
-                        }
-                        settingRow(
-                            title: t("Preferred Audio Language"),
-                            subtitle: t("Automatically selects a matching audio track when available"),
-                            value: languageLabel(settings.preferredAudioLanguage)
-                        ) {
-                            settings.preferredAudioLanguage = cycle(settings.preferredAudioLanguage, in: ["system", "ar", "en", "fr", "es", "de", "tr"])
-                        }
-                        settingRow(
-                            title: t("Preferred Subtitles"),
-                            subtitle: t("Default subtitle track selection on playback start"),
-                            value: languageLabel(settings.preferredSubtitleLanguage, allowOff: true)
-                        ) {
-                            settings.preferredSubtitleLanguage = cycle(settings.preferredSubtitleLanguage, in: ["off", "system", "ar", "en", "fr", "es", "de", "tr"])
-                        }
-                        settingRow(
-                            title: t("Remember Track Languages"),
-                            subtitle: t("Automatically remember your chosen audio & subtitle language across episodes"),
-                            value: t(settings.rememberTrackLanguages ? "On" : "Off")
-                        ) {
-                            settings.rememberTrackLanguages.toggle()
-                        }
-                        settingRow(
-                            title: t("Subtitle Size"),
-                            subtitle: t("Adjust rendered subtitle text size"),
-                            value: t(settings.subtitleSize == "small" ? "Small" : (settings.subtitleSize == "large" ? "Large" : "Medium"))
-                        ) {
-                            settings.subtitleSize = cycle(settings.subtitleSize, in: ["small", "medium", "large"])
-                        }
-                        settingRow(
-                            title: t("Subtitle Color"),
-                            subtitle: t("Customize subtitle text color"),
-                            value: t(settings.subtitleColor.capitalized)
-                        ) {
-                            settings.subtitleColor = cycle(settings.subtitleColor, in: ["white", "yellow", "cyan", "green"])
-                        }
-                        settingRow(
-                            title: t("Subtitle Background"),
-                            subtitle: t("Subtitle backdrop box opacity for readability"),
-                            value: settings.subtitleBackgroundOpacity == 0 ? t("None") : (settings.subtitleBackgroundOpacity >= 180 ? "80%" : "50%")
-                        ) {
-                            settings.subtitleBackgroundOpacity = cycle(settings.subtitleBackgroundOpacity, in: [0, 128, 204])
-                        }
-                        settingRow(
-                            title: t("Default Playback Speed"),
-                            subtitle: t("Default VOD playback speed"),
-                            value: String(format: "%.2g×", settings.defaultPlaybackSpeed)
-                        ) {
-                            settings.defaultPlaybackSpeed = cycle(settings.defaultPlaybackSpeed, in: [0.75, 1.0, 1.25, 1.5, 2.0])
-                        }
-                        settingRow(
-                            title: t("Low Data Mode"),
-                            subtitle: t("Auto-switch to lower-quality streams, cap adaptive HLS bitrate, and pause live previews & background refreshes"),
-                            value: t(settings.lowDataMode == "on" ? "Always On" : (settings.lowDataMode == "cellular" ? "Auto (Cellular / System)" : "Off"))
-                        ) {
-                            settings.lowDataMode = cycle(settings.lowDataMode, in: ["off", "cellular", "on"])
-                        }
-                        settingRow(
-                            title: t("Auto-Play Next Episode"),
-                            subtitle: t("Automatically start the next episode in the final 15 seconds"),
-                            value: t(settings.autoPlayNextEpisode ? "On" : "Off")
-                        ) {
-                            settings.autoPlayNextEpisode.toggle()
-                        }
-                    }
-
-                    // 3. Appearance & Language
-                    settingsSection(t("APPEARANCE & LANGUAGE"), icon: "sparkles") {
-                        settingRow(
-                            title: t("App Language"),
-                            subtitle: t("Switch interface language immediately (Arabic enables right-to-left layout)"),
-                            value: appLanguageLabel(settings.appLanguage)
-                        ) {
-                            let allCodes = AppLanguage.allCases.map(\.rawValue)
-                            settings.appLanguage = cycle(settings.appLanguage, in: allCodes)
-                        }
-                        settingRow(
-                            title: t("Accent Theme"),
-                            subtitle: t("Customize highlight borders and primary buttons across the app"),
-                            value: themeLabel(settings.accentTheme)
-                        ) {
-                            settings.accentTheme = cycle(settings.accentTheme, in: ["cyan", "crimson", "amber", "emerald"])
-                        }
-                        settingRow(
-                            title: t("Top Shelf Style"),
-                            subtitle: t("Choose Apple TV Home Screen banner layout"),
-                            value: t(settings.topShelfStyle == "poster" ? "Up Next Shelf" : "Cinematic Spotlight")
-                        ) {
-                            settings.topShelfStyle = settings.topShelfStyle == "poster" ? "carousel" : "poster"
-                        }
-                    }
-
-                    // 4. Family & Parental Controls
-                    settingsSection(t("FAMILY & PARENTAL CONTROL"), icon: "lock.shield.fill") {
-                        if !profiles.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 14) {
-                                    ForEach(profiles) { profile in
-                                        let isActive = profile.id == activeProfileID
-                                        Button {
-                                            onSwitchProfile(profile)
-                                            feedbackMessage = "\(t("Profiles")): \(profile.name)"
-                                        } label: {
-                                            HStack(spacing: 10) {
-                                                Image(systemName: profile.isKids ? "figure.and.child.holdinghands" : "person.crop.circle.fill")
-                                                    .font(.system(size: 28, weight: .semibold))
-                                                    .foregroundStyle(isActive ? .black : (profile.isKids ? .orange : theme.accent))
-                                                Text(profile.name)
-                                                    .font(.system(size: 26, weight: .bold, design: .rounded))
-                                                if isActive {
-                                                    Image(systemName: "checkmark.circle.fill")
-                                                        .font(.system(size: 23, weight: .bold))
-                                                }
-                                            }
-                                        }
-                                        .buttonStyle(OzButtonStyle(variant: isActive ? .primary : .secondary, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
-                                    }
-
-                                    Button {
-                                        onManageProfiles()
-                                    } label: {
-                                        Label(t("Add Profile"), systemImage: "person.badge.plus")
-                                            .font(.system(size: 26, weight: .semibold))
-                                    }
-                                    .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 14, horizontalPadding: 20, verticalPadding: 12))
-                                }
-                                .padding(.vertical, 8)
-                                .padding(.horizontal, 4)
-                            }
-                            .scrollClipDisabled()
-                            .focusSection()
-                        }
-
-                        settingRow(
-                            title: t("Profiles & Kids Mode"),
-                            subtitle: t("Separate Favourites, Watch History, and age limits per family member"),
-                            value: activeProfileName
-                        ) {
-                            onManageProfiles()
-                        }
-                        if profiles.count > 1 {
-                            settingRow(
-                                title: t("Ask Who's Watching on Launch"),
-                                subtitle: t("Show the profile picker when OzOTV starts so each family member gets their own feed"),
-                                value: t(settings.showProfilePickerOnLaunch ? "On" : "Off")
-                            ) {
-                                settings.showProfilePickerOnLaunch.toggle()
-                            }
-                        }
-                        settingRow(
-                            title: t("Parental Control PIN"),
-                            subtitle: t("Require a 4-digit PIN to unhide categories or play restricted movies"),
-                            value: t(settings.hasParentalPIN ? "Change / Remove PIN" : "Set PIN")
-                        ) {
-                            onConfigurePIN()
-                        }
-                        if settings.hasParentalPIN {
-                            settingRow(
-                                title: t("Movie Rating Limit"),
-                                subtitle: t("Require PIN before playing movies above this certification"),
-                                value: movieRatingLimitLabel(settings.maxMovieRating)
-                            ) {
-                                settings.maxMovieRating = cycle(settings.maxMovieRating, in: ["all", "PG-13", "PG"])
-                            }
-                        }
-                    }
-
-                    // 5. Collapsed Advanced Section (power-user & troubleshooting knobs)
-                    settingsSection(t("ADVANCED"), icon: "slider.horizontal.3") {
-                        settingRow(
-                            title: t("Advanced Settings"),
-                            subtitle: t("Startup, previews, buffering, audio delay & data"),
-                            value: t(showAdvanced ? "Hide" : "Show")
-                        ) {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showAdvanced.toggle()
-                            }
-                        }
-
-                        if showAdvanced {
-                            Divider().overlay(.white.opacity(0.10)).padding(.vertical, 6)
-
-                            settingRow(
-                                title: t("Start Screen on Launch"),
-                                subtitle: t("Choose which screen opens automatically when launching OzOTV"),
-                                value: startScreenLabel(settings.startScreen)
-                            ) {
-                                settings.startScreen = cycle(settings.startScreen, in: ["home", "live", "favourites", "lastChannel"])
-                            }
-                            settingRow(
-                                title: t("Default Category Sort"),
-                                subtitle: t("Default order for Movies and Series inside categories"),
-                                value: t(settings.defaultSortAlphabetically ? "A–Z" : "Provider Order")
-                            ) {
-                                settings.defaultSortAlphabetically.toggle()
-                            }
-                            settingRow(
-                                title: t("Continue Watching on Home"),
-                                subtitle: t("Show or hide the Continue Watching shelf on the Home screen"),
-                                value: t(settings.showContinueWatchingOnHome ? "Show" : "Hide")
-                            ) {
-                                settings.showContinueWatchingOnHome.toggle()
-                            }
-                            if settings.showSmartRecommendations {
-                                settingRow(
-                                    title: t("Top Shelf Content"),
-                                    subtitle: t("Choose what appears on the Apple TV Home Screen"),
-                                    value: t(settings.topShelfContent == "personal" ? "My History & Favourites Only" : "Adaptive (Up Next, Picks & Live)")
-                                ) {
-                                    settings.topShelfContent = settings.topShelfContent == "personal" ? "featured" : "personal"
-                                }
-                            }
-                            settingRow(
-                                title: t("Movie Details Screen"),
-                                subtitle: t("Show IMDb info & Parents Guide before playing a movie"),
-                                value: t(settings.showMovieDetailsScreen ? "Show Details" : "Play Immediately")
-                            ) {
-                                settings.showMovieDetailsScreen.toggle()
-                            }
-                            settingRow(
-                                title: t("Skip Step Duration"),
-                                subtitle: t("Jump size for the player's - / + skip buttons"),
-                                value: formatSecondsLabel(settings.skipStepSeconds)
-                            ) {
-                                settings.skipStepSeconds = cycle(settings.skipStepSeconds, in: [15, 30, 60, 120])
-                            }
-                            settingRow(
-                                title: t("Live Buffer / Caching"),
-                                subtitle: t("Increase if live channels stutter on your connection"),
-                                value: cachingLabel(settings.liveCachingMs)
-                            ) {
-                                settings.liveCachingMs = cycle(settings.liveCachingMs, in: [600, 1500, 3000])
-                            }
-                            settingRow(
-                                title: t("Audio Delay Offset"),
-                                subtitle: t("Fine-tune lip-sync for Bluetooth headphones or soundbars"),
-                                value: audioDelayLabel(settings.audioDelayMs)
-                            ) {
-                                settings.audioDelayMs = cycle(settings.audioDelayMs, in: [0, 100, 200, 300, 500, -500, -300, -200, -100])
-                            }
-                            settingRow(
-                                title: t("Broadcast Deinterlace"),
-                                subtitle: t("Smooth interlaced 1080i live TV sports broadcasts"),
-                                value: t(settings.deinterlaceMode == "on" ? "On (Yadif 2x)" : (settings.deinterlaceMode == "off" ? "Off" : "Auto"))
-                            ) {
-                                settings.deinterlaceMode = cycle(settings.deinterlaceMode, in: ["auto", "on", "off"])
-                            }
-                            settingRow(
-                                title: t("Audio Loudness Normalization"),
-                                subtitle: t("Night-mode volume leveling for quiet broadcast channels"),
-                                value: t(settings.audioNormalization ? "On" : "Off")
-                            ) {
-                                settings.audioNormalization.toggle()
-                            }
-                            settingRow(
-                                title: t("Default Audio Boost"),
-                                subtitle: t("Boost software gain on quiet live streams"),
-                                value: "\(settings.audioBoostPercent)%"
-                            ) {
-                                settings.audioBoostPercent = cycle(settings.audioBoostPercent, in: [100, 125, 150, 175, 200])
-                            }
-                            settingRow(
-                                title: t("Stream Diagnostics (Stats for Nerds)"),
-                                subtitle: t("Show resolution, codec, FPS, bitrate & dropped frames by default"),
-                                value: t(settings.showStreamStats ? "On" : "Off")
-                            ) {
-                                settings.showStreamStats.toggle()
-                            }
-                            settingRow(
-                                title: "Trakt.tv Sync",
-                                subtitle: t("Auto-scrobble movies and episodes to your Trakt account"),
-                                value: t(TraktConfigStore.load().isReady ? "Connected" : "Off")
-                            ) {
-                                showTraktSheet = true
-                            }
-                            settingRow(
-                                title: t("Player HUD Auto-Hide"),
-                                subtitle: t("How long controls stay visible before fading out"),
-                                value: "\(settings.hudAutoHideSeconds)s"
-                            ) {
-                                settings.hudAutoHideSeconds = cycle(settings.hudAutoHideSeconds, in: [4, 6, 10])
-                            }
-                            settingRow(
-                                title: t("Hardware Decoding"),
-                                subtitle: t("Switch to Software Fallback if a stream stutters or shows artifacts"),
-                                value: t(settings.hardwareDecoding ? "Auto (Recommended)" : "Software Fallback")
-                            ) {
-                                settings.hardwareDecoding.toggle()
-                            }
-                            settingRow(
-                                title: t("Library Auto-Refresh"),
-                                subtitle: t("How often OzOTV re-downloads your provider catalog"),
-                                value: libraryRefreshLabel(settings.libraryRefreshHours)
-                            ) {
-                                settings.libraryRefreshHours = cycle(settings.libraryRefreshHours, in: [6, 12, 24, 72, 168, -1, 0])
-                            }
-                            settingRow(
-                                title: t("Hidden Categories"),
-                                subtitle: t("Restore all categories hidden via long-press"),
-                                value: hiddenCategoriesCount > 0 ? tf("Unhide All ({1})", "\(hiddenCategoriesCount)") : t("None Hidden"),
-                                disabled: hiddenCategoriesCount == 0
-                            ) {
-                                onUnhideAllCategories()
-                                feedbackMessage = t("All categories unhidden")
-                            }
-                            settingRow(
-                                title: t("Watch History & Continue Watching"),
-                                subtitle: t("Clear recently watched titles and Top Shelf history"),
-                                value: watchHistoryCount > 0 ? tf("Clear ({1})", "\(watchHistoryCount)") : t("Empty"),
-                                disabled: watchHistoryCount == 0
-                            ) {
-                                onClearWatchHistory()
-                                feedbackMessage = t("Watch history cleared")
-                            }
-                            if dismissedRecsCount > 0 {
-                                settingRow(
-                                    title: t("Reset Not Interested"),
-                                    subtitle: t("Taste & Recommendations"),
-                                    value: tf("Reset ({1})", "\(dismissedRecsCount)")
-                                ) {
-                                    onResetDismissedRecs()
-                                    feedbackMessage = t("Reset Not Interested")
-                                }
-                            }
-                        }
-                    }
-
-                    // 5b. Sync & Devices (iPhone Middleman, Home Wi-Fi & iCloud)
-                    if let lanSync {
-                        settingsSection(t("SYNC & DEVICES"), icon: "arrow.triangle.2.circlepath.circle.fill") {
-                            let peerNames = lanSync.companionTVPeers.map(\.name)
-                            let syncSubtitle: String = {
-                                if let summary = lanSync.lastSyncSummary, !summary.isEmpty {
-                                    return summary
-                                }
-                                if let last = lanSync.lastSyncedAt {
-                                    let rel = RelativeDateTimeFormatter().localizedString(for: last, relativeTo: .now)
-                                    let who = lanSync.lastSyncedPeerName.map { " · \($0)" } ?? ""
-                                    return "Last synced \(rel)\(who)"
-                                }
-                                return peerNames.isEmpty
-                                    ? t("Syncs profiles, taste, watched history & settings via iPhone, Wi-Fi & iCloud")
-                                    : "Online on Wi-Fi: \(peerNames.joined(separator: ", "))"
-                            }()
-                            settingRow(
-                                title: t("Sync Profiles & Settings Now"),
-                                subtitle: syncSubtitle,
-                                value: lanSync.isSyncing
-                                    ? t("Syncing…")
-                                    : (peerNames.isEmpty ? t("Sync Now") : "\(peerNames.count) \(t("Nearby"))")
-                            ) {
-                                Task {
-                                    await onSyncDevicesNow()
-                                    if let summary = lanSync.lastSyncSummary {
-                                        feedbackMessage = summary
-                                    }
-                                }
-                            }
-                            settingRow(
-                                title: t("Device Sync Frequency"),
-                                subtitle: t("How often profiles, watched history & settings exchange across your devices"),
-                                value: deviceSyncIntervalLabel(settings.deviceSyncIntervalMinutes)
-                            ) {
-                                settings.deviceSyncIntervalMinutes = cycle(settings.deviceSyncIntervalMinutes, in: [15, 60, 0, -1])
-                            }
-                        }
-                    }
-
-                    // 6. About & Legal
-                    settingsSection(t("ABOUT & LEGAL"), icon: "info.circle.fill") {
-                        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-                        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("OzOTV  •  \(tf("Version {1} ({2})", version, build))")
-                                .font(.system(size: 28, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.88))
-                            Text(t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions."))
-                                .font(.system(size: 24))
-                                .foregroundStyle(.white.opacity(0.62))
-                            Text(t("Powered by VLCKit (LGPLv2.1+)"))
-                                .font(.system(size: 23, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.48))
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 26)
-                        .padding(.vertical, 20)
-                        .background(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(Color.white.opacity(0.04))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                                )
-                        )
-                        .focusable()
-                    }
+            Self.canvasColor.ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 24) {
+                headerBar
+                HStack(alignment: .top, spacing: 36) {
+                    sidebar
+                    detailPane
                 }
-                .padding(.horizontal, 54)
-                .padding(.vertical, 34)
+                .frame(maxHeight: .infinity, alignment: .top)
             }
+            .padding(.horizontal, 64)
+            .padding(.top, 28)
+            .padding(.bottom, 36)
         }
+        .defaultFocus($focus, .category(.providers))
         .onAppear {
             DispatchQueue.main.async {
-                focusedPrimaryButton = true
+                focus = .category(selectedCategory)
             }
+        }
+        .onDisappear {
+            feedbackTask?.cancel()
+        }
+        .onChange(of: focus) { _, newValue in
+            handleFocusChange(newValue)
+        }
+        .onExitCommand {
+            handleExitCommand()
+        }
+        .alert(
+            confirmationTitle,
+            isPresented: Binding(
+                get: { pendingConfirmation != nil },
+                set: { if !$0 { pendingConfirmation = nil } }
+            ),
+            presenting: pendingConfirmation
+        ) { action in
+            Button(confirmationButtonTitle(action), role: .destructive) {
+                performConfirmed(action)
+            }
+            Button(t("Cancel"), role: .cancel) {}
+        } message: { action in
+            Text(confirmationMessage(action))
         }
         .fullScreenCover(isPresented: $showTraktSheet) {
             TraktSettingsSheet()
@@ -9560,73 +9766,938 @@ private struct SettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private func settingsSection<Content: View>(
-        _ title: String,
-        icon: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 24, weight: .heavy, design: .rounded))
-                .tracking(lang.isRTL ? 0 : 1.3)
-                .foregroundStyle(theme.accent)
-            VStack(spacing: 12) {
-                content()
+    private var headerBar: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 18) {
+            Text(t("Settings"))
+                .font(.system(size: 46, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+
+            Text(breadcrumb)
+                .font(.system(size: 26, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white.opacity(0.50))
+                .lineLimit(1)
+
+            Spacer(minLength: 20)
+
+            if let feedbackMessage {
+                Label(feedbackMessage, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                    .lineLimit(1)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .background(theme.accent.opacity(0.14), in: Capsule())
+                    .transition(.opacity)
             }
-            .padding(24)
-            .background(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(Color(red: 0.08, green: 0.11, blue: 0.17).opacity(0.92))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(.white.opacity(0.10), lineWidth: 1.2)
-                    )
-            )
         }
     }
 
-    @ViewBuilder
-    private func settingRow(
+    private var breadcrumb: String {
+        var parts = [t(selectedCategory.titleKey)]
+        parts.append(contentsOf: pageStack.map { t($0.titleKey) })
+        return "›  " + parts.joined(separator: "  ›  ")
+    }
+
+    // MARK: - Sidebar
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Category.allCases.filter { $0 != .about }) { category in
+                sidebarButton(category)
+            }
+            Spacer(minLength: 18)
+            sidebarButton(.about)
+        }
+        .frame(width: 430)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .focusSection()
+        .defaultFocus($focus, .category(selectedCategory), priority: .userInitiated)
+    }
+
+    private func sidebarButton(_ category: Category) -> some View {
+        let isSelected = category == selectedCategory
+        let isFocused = focus == .category(category)
+        return Button {
+            focus = .row(detailEntryRowID)
+        } label: {
+            HStack(spacing: 18) {
+                Image(systemName: category.icon)
+                    .font(.system(size: 27, weight: .semibold))
+                    .foregroundStyle(isSelected || isFocused ? theme.accent : .white.opacity(0.62))
+                    .frame(width: 40)
+                Text(t(category.titleKey))
+                    .font(.system(size: 28, weight: isSelected ? .bold : .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                if isSelected && !isFocused {
+                    Capsule()
+                        .fill(theme.accent)
+                        .frame(width: 5, height: 30)
+                        .offset(x: -14)
+                }
+            }
+        }
+        .buttonStyle(OzButtonStyle(variant: isSelected ? .secondary : .subtle, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 16, focusScale: 1.02))
+        .focused($focus, equals: .category(category))
+        .accessibilityIdentifier("tv.settings.category.\(category.rawValue)")
+    }
+
+    // MARK: - Detail Pane
+
+    private var detailPane: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                Image(systemName: selectedCategory.icon)
+                    .font(.system(size: 28, weight: .bold))
+                    .foregroundStyle(theme.accent)
+                Text(t(currentPage?.titleKey ?? selectedCategory.titleKey))
+                    .font(.system(size: 34, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+
+            ScrollView(.vertical) {
+                detailContent
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .focusSection()
+            .defaultFocus($focus, .row(detailEntryRowID), priority: .userInitiated)
+
+            helpFooter
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(Self.paneColor.opacity(0.92))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .stroke(Color.white.opacity(0.09), lineWidth: 1.2)
+                )
+        )
+    }
+
+    private var detailContent: AnyView {
+        if let currentPage {
+            if let spec = pickerSpec(for: currentPage) {
+                return AnyView(pickerContent(currentPage, spec: spec))
+            }
+            return subPageContent(currentPage)
+        }
+        switch selectedCategory {
+        case .providers: return AnyView(providersRoot)
+        case .playback: return AnyView(playbackRoot)
+        case .audio: return AnyView(audioRoot)
+        case .home: return AnyView(homeRoot)
+        case .profiles: return AnyView(profilesRoot)
+        case .sync: return AnyView(syncRoot)
+        case .about: return AnyView(aboutRoot)
+        }
+    }
+
+    private var helpFooter: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 25, weight: .semibold))
+                .foregroundStyle(theme.accent)
+            Text(helpText)
+                .font(.system(size: 23, weight: .medium))
+                .foregroundStyle(.white.opacity(0.70))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.white.opacity(0.05))
+        )
+        .accessibilityIdentifier("tv.settings.help")
+    }
+
+    private var helpText: String {
+        switch focus {
+        case .category(let category)?:
+            return t(category.helpKey)
+        case .row(let id)?:
+            if id.hasPrefix("opt."), let currentPage {
+                return rowHelp(currentPage.rawValue)
+            }
+            return rowHelp(id)
+        case nil:
+            return t(selectedCategory.helpKey)
+        }
+    }
+
+    private func rowHelp(_ id: String) -> String {
+        switch id {
+        case "providers": return t("Switch, add, edit or remove IPTV providers.")
+        case "refresh": return t("Re-download channels, movies and series from your provider now.")
+        case Page.autoRefresh.rawValue: return t("How often OzOTV re-downloads your provider catalog.")
+        case Page.tvGuide.rawValue: return t("TV Guide, extra guide sources and time shift.")
+        case Page.categories.rawValue: return t("Default sort order and hidden categories.")
+        case "signOut": return t("Disconnects the active provider from this Apple TV.")
+        case "tvGuideToggle": return t("Show schedules and Catch-Up in Live when available.")
+        case "guideSources": return t("Optional public feeds fill gaps without replacing your main guide.")
+        case Page.epgOffset.rawValue: return t("Shift guide schedules for all providers if times look offset.")
+        case Page.sortOrder.rawValue: return t("Default order for Movies and Series inside categories.")
+        case "hiddenCategories": return t("Restore all categories hidden via long-press.")
+        case Page.liveBuffer.rawValue: return t("Increase if live channels stutter; lower for faster channel changes.")
+        case "autoPlayNext": return t("Automatically start the next episode in the final seconds.")
+        case Page.skipInterval.rawValue: return t("Jump size for the player's skip buttons.")
+        case "evenOutVolume": return t("Levels loud and quiet channels for comfortable night viewing.")
+        case "dataSaver":
+            return settings.lowDataMode == "cellular"
+                ? t("Auto: only active on Low Data networks. Select to keep Data Saver always on.")
+                : t("Prefers lower-quality streams and caps bitrate to save bandwidth.")
+        case Page.preferredAudio.rawValue: return t("Automatically selects a matching audio track when available.")
+        case Page.preferredSubtitles.rawValue: return t("Default subtitle track selection on playback start.")
+        case Page.subtitleStyle.rawValue: return t("Text size, colour and background of subtitles.")
+        case Page.subtitleSize.rawValue, Page.subtitleColor.rawValue, Page.subtitleBackground.rawValue:
+            return t("Preview updates as you move through the options.")
+        case "rememberTracks": return t("Remember the audio and subtitle language you pick in the player.")
+        case Page.startScreen.rawValue: return t("Choose which screen opens when OzOTV launches.")
+        case Page.discover.rawValue: return t("Personal picks, Taste Studio and dismissed recommendations.")
+        case "showDiscover": return t("Show the Discover tab with personal recommendations.")
+        case "tasteStudio": return "\(activeProfileName) · \(tasteSummary)"
+        case "resetNotInterested": return t("Bring back titles you marked as Not Interested.")
+        case Page.topShelf.rawValue: return t("Choose how OzOTV appears on the Apple TV Home Screen.")
+        case Page.topShelfStyle.rawValue: return t("Choose Apple TV Home Screen banner layout.")
+        case Page.topShelfContent.rawValue: return t("Choose what appears on the Apple TV Home Screen.")
+        case Page.appLanguage.rawValue: return t("Switch interface language immediately (Arabic enables right-to-left layout).")
+        case "manageProfiles": return t("Add, edit or switch family profiles and Kids Mode.")
+        case "askWhosWatching": return t("Show the profile picker when OzOTV starts.")
+        case Page.parental.rawValue: return t("PIN protection and movie rating limits.")
+        case "pin": return t("Require a 4-digit PIN to unhide categories or play restricted movies.")
+        case Page.movieRating.rawValue: return t("Require PIN before playing movies above this certification.")
+        case "clearHistory": return t("Clear recently watched titles and Top Shelf history.")
+        case "syncNow":
+            if let summary = lanSync?.lastSyncSummary, !summary.isEmpty { return summary }
+            let peers = lanSync?.companionTVPeers.map(\.name) ?? []
+            return peers.isEmpty
+                ? t("Syncs profiles, taste, watched history & settings via iPhone, Wi-Fi & iCloud")
+                : "\(t("Nearby")): \(peers.joined(separator: ", "))"
+        case "autoSync": return t("When on, devices exchange profiles, history and settings every 15 minutes.")
+        case "trakt": return t("Auto-scrobble movies and episodes to your Trakt account")
+        case "resetAll": return t("Restore every setting to its default. Parental PIN is kept.")
+        default:
+            if id.hasPrefix("accent.") {
+                return t("Customize highlight borders and primary buttons across the app")
+            }
+            return t(selectedCategory.helpKey)
+        }
+    }
+
+    // MARK: - Category Roots
+
+    private var providersRoot: some View {
+        let guideAvailable = !store.isDemoMode && credentials.isComplete
+        let guideEnabled = store.isTVGuideEnabled(for: credentials)
+        let sortLabel = t(settings.defaultSortAlphabetically ? "A–Z" : "Provider Order")
+        return VStack(spacing: 12) {
+            navRow("providers", title: t("Providers"), value: activeProviderName) {
+                onEditProvider()
+            }
+            navRow("refresh", title: t("Refresh Library Now"), value: refreshValue, showsChevron: false, disabled: !credentials.isComplete) {
+                guard !isRefreshingLibrary else { return }
+                Task {
+                    await onRefreshLibrary()
+                    showFeedback(t("Library refreshed"))
+                }
+            }
+            navRow(Page.autoRefresh.rawValue, title: t("Auto-Refresh"), value: libraryRefreshLabel(settings.libraryRefreshHours)) {
+                push(.autoRefresh)
+            }
+            navRow(
+                Page.tvGuide.rawValue,
+                title: t("TV Guide"),
+                value: guideAvailable ? t(guideEnabled ? "On" : "Off") : t("Unavailable"),
+                disabled: !guideAvailable
+            ) {
+                push(.tvGuide)
+            }
+            navRow(
+                Page.categories.rawValue,
+                title: t("Categories"),
+                value: hiddenCategoriesCount > 0 ? "\(sortLabel) · \(hiddenCategoriesCount) \(t("Hidden"))" : sortLabel
+            ) {
+                push(.categories)
+            }
+            if credentials.isComplete {
+                navRow("signOut", title: t("Sign Out of Provider"), destructive: true, showsChevron: false) {
+                    pendingConfirmation = .signOut
+                }
+            }
+        }
+    }
+
+    private var playbackRoot: some View {
+        VStack(spacing: 12) {
+            navRow(Page.liveBuffer.rawValue, title: t("Live Buffer"), value: cachingLabel(settings.liveCachingMs)) {
+                push(.liveBuffer)
+            }
+            toggleRow("autoPlayNext", title: t("Auto-Play Next Episode"), isOn: settings.autoPlayNextEpisode) {
+                settings.autoPlayNextEpisode.toggle()
+            }
+            navRow(Page.skipInterval.rawValue, title: t("Skip Interval"), value: "\(settings.skipStepSeconds)s") {
+                push(.skipInterval)
+            }
+            toggleRow("evenOutVolume", title: t("Even Out Volume"), isOn: settings.audioNormalization) {
+                settings.audioNormalization.toggle()
+            }
+            toggleRow(
+                "dataSaver",
+                title: t("Data Saver"),
+                isOn: settings.lowDataMode == "on",
+                valueOverride: settings.lowDataMode == "cellular" ? t("Auto") : nil
+            ) {
+                settings.lowDataMode = settings.lowDataMode == "on" ? "off" : "on"
+            }
+        }
+    }
+
+    private var audioRoot: some View {
+        VStack(spacing: 12) {
+            navRow(Page.preferredAudio.rawValue, title: t("Preferred Audio"), value: languageLabel(settings.preferredAudioLanguage)) {
+                push(.preferredAudio)
+            }
+            navRow(Page.preferredSubtitles.rawValue, title: t("Preferred Subtitles"), value: languageLabel(settings.preferredSubtitleLanguage)) {
+                push(.preferredSubtitles)
+            }
+            navRow(
+                Page.subtitleStyle.rawValue,
+                title: t("Subtitle Style"),
+                value: "\(subtitleSizeLabel(settings.subtitleSize)) · \(subtitleColorLabel(settings.subtitleColor))"
+            ) {
+                push(.subtitleStyle)
+            }
+            toggleRow("rememberTracks", title: t("Remember Track Languages"), isOn: settings.rememberTrackLanguages) {
+                settings.rememberTrackLanguages.toggle()
+            }
+        }
+    }
+
+    private var homeRoot: some View {
+        VStack(spacing: 12) {
+            navRow(Page.startScreen.rawValue, title: t("Open App To"), value: startScreenLabel(settings.startScreen)) {
+                push(.startScreen)
+            }
+            navRow(Page.discover.rawValue, title: t("Discover"), value: t(settings.showSmartRecommendations ? "On" : "Off")) {
+                push(.discover)
+            }
+            navRow(Page.topShelf.rawValue, title: t("Top Shelf"), value: topShelfStyleLabel(settings.topShelfStyle)) {
+                push(.topShelf)
+            }
+            navRow(Page.appLanguage.rawValue, title: t("App Language"), value: appLanguageLabel(settings.appLanguage)) {
+                push(.appLanguage)
+            }
+            accentSwatchRow
+        }
+    }
+
+    private var profilesRoot: some View {
+        VStack(spacing: 12) {
+            navRow("manageProfiles", title: t("Manage Profiles"), value: activeProfileName) {
+                onManageProfiles()
+            }
+            if profiles.count > 1 {
+                toggleRow("askWhosWatching", title: t("Ask Who's Watching"), isOn: settings.showProfilePickerOnLaunch) {
+                    settings.showProfilePickerOnLaunch.toggle()
+                }
+            }
+            navRow(Page.parental.rawValue, title: t("Parental Controls"), value: t(settings.hasParentalPIN ? "PIN On" : "Off")) {
+                push(.parental)
+            }
+            navRow(
+                "clearHistory",
+                title: t("Clear Watch History"),
+                value: watchHistoryCount > 0 ? "\(watchHistoryCount)" : t("Empty"),
+                destructive: watchHistoryCount > 0,
+                showsChevron: false,
+                disabled: watchHistoryCount == 0
+            ) {
+                pendingConfirmation = .clearHistory
+            }
+        }
+    }
+
+    private var syncRoot: some View {
+        VStack(spacing: 12) {
+            if let lanSync {
+                navRow("syncNow", title: t("Sync Now"), value: syncStatus(lanSync), showsChevron: false) {
+                    guard !lanSync.isSyncing else { return }
+                    Task {
+                        await onSyncDevicesNow()
+                        if let summary = lanSync.lastSyncSummary, !summary.isEmpty {
+                            showFeedback(summary)
+                        }
+                    }
+                }
+                toggleRow("autoSync", title: t("Auto-Sync"), isOn: settings.deviceSyncIntervalMinutes >= 0) {
+                    settings.deviceSyncIntervalMinutes = settings.deviceSyncIntervalMinutes >= 0 ? -1 : 15
+                }
+            }
+            navRow("trakt", title: t("Trakt.tv Sync"), value: t(TraktConfigStore.load().isReady ? "Connected" : "Off")) {
+                showTraktSheet = true
+            }
+        }
+    }
+
+    private var aboutRoot: some View {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("OzOTV  •  \(tf("Version {1} ({2})", version, build))")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                Text(t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions."))
+                    .font(.system(size: 23))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(t("Powered by VLCKit (LGPLv2.1+)"))
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 26)
+            .padding(.vertical, 20)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white.opacity(0.04))
+            )
+
+            navRow("resetAll", title: t("Reset All Settings"), destructive: true, showsChevron: false) {
+                pendingConfirmation = .resetAll
+            }
+        }
+    }
+
+    // MARK: - Sub-Pages
+
+    private func subPageContent(_ page: Page) -> AnyView {
+        switch page {
+        case .tvGuide:
+            let guideEnabled = store.isTVGuideEnabled(for: credentials)
+            return AnyView(VStack(spacing: 12) {
+                toggleRow("tvGuideToggle", title: t("TV Guide for This Provider"), isOn: guideEnabled) {
+                    onToggleTVGuide()
+                }
+                if guideEnabled {
+                    navRow("guideSources", title: t("Guide Sources"), value: t("Open")) {
+                        showEPGPacksSheet = true
+                    }
+                    navRow(Page.epgOffset.rawValue, title: t("Global Time Shift (All Providers)"), value: EPGOffsetFormatter.label(forMinutes: credentials.epgOffsetMinutes)) {
+                        push(.epgOffset)
+                    }
+                }
+            })
+        case .categories:
+            return AnyView(VStack(spacing: 12) {
+                navRow(Page.sortOrder.rawValue, title: t("Default Sort"), value: t(settings.defaultSortAlphabetically ? "A–Z" : "Provider Order")) {
+                    push(.sortOrder)
+                }
+                navRow(
+                    "hiddenCategories",
+                    title: t("Hidden Categories"),
+                    value: hiddenCategoriesCount > 0 ? tf("Unhide All ({1})", "\(hiddenCategoriesCount)") : t("None Hidden"),
+                    showsChevron: false,
+                    disabled: hiddenCategoriesCount == 0
+                ) {
+                    onRequireParentalPIN("unhideAllCategories") {
+                        onUnhideAllCategories()
+                        showFeedback(t("All categories unhidden"))
+                        focusRow(Page.sortOrder.rawValue)
+                    }
+                }
+            })
+        case .subtitleStyle:
+            return AnyView(VStack(spacing: 12) {
+                subtitlePreview(size: settings.subtitleSize, color: settings.subtitleColor, background: settings.subtitleBackgroundOpacity)
+                    .padding(.bottom, 6)
+                navRow(Page.subtitleSize.rawValue, title: t("Text Size"), value: subtitleSizeLabel(settings.subtitleSize)) {
+                    push(.subtitleSize)
+                }
+                navRow(Page.subtitleColor.rawValue, title: t("Color"), value: subtitleColorLabel(settings.subtitleColor)) {
+                    push(.subtitleColor)
+                }
+                navRow(Page.subtitleBackground.rawValue, title: t("Background"), value: subtitleBackgroundLabel(settings.subtitleBackgroundOpacity)) {
+                    push(.subtitleBackground)
+                }
+            })
+        case .discover:
+            return AnyView(VStack(spacing: 12) {
+                toggleRow("showDiscover", title: t("Show Discover Tab"), isOn: settings.showSmartRecommendations) {
+                    settings.showSmartRecommendations.toggle()
+                }
+                if settings.showSmartRecommendations {
+                    navRow("tasteStudio", title: t("Taste Studio"), value: t(hasTasteProfile ? "Update" : "Set Up")) {
+                        onConfigureTaste()
+                    }
+                }
+                if dismissedRecsCount > 0 {
+                    navRow("resetNotInterested", title: t("Reset Not Interested"), value: "\(dismissedRecsCount)", showsChevron: false) {
+                        onResetDismissedRecs()
+                        showFeedback(t("Reset Not Interested"))
+                        focusRow("showDiscover")
+                    }
+                }
+            })
+        case .topShelf:
+            return AnyView(VStack(spacing: 12) {
+                navRow(Page.topShelfStyle.rawValue, title: t("Layout Style"), value: topShelfStyleLabel(settings.topShelfStyle)) {
+                    push(.topShelfStyle)
+                }
+                if settings.showSmartRecommendations {
+                    navRow(Page.topShelfContent.rawValue, title: t("Content"), value: topShelfContentLabel(settings.topShelfContent)) {
+                        push(.topShelfContent)
+                    }
+                }
+            })
+        case .parental:
+            return AnyView(VStack(spacing: 12) {
+                navRow("pin", title: t("Parental PIN"), value: t(settings.hasParentalPIN ? "Change / Remove" : "Set PIN")) {
+                    onConfigurePIN()
+                }
+                if settings.hasParentalPIN {
+                    navRow(Page.movieRating.rawValue, title: t("Movie Rating Limit"), value: movieRatingLimitLabel(settings.maxMovieRating)) {
+                        onRequireParentalPIN("movieRating") {
+                            push(.movieRating)
+                        }
+                    }
+                }
+            })
+        default:
+            return AnyView(EmptyView())
+        }
+    }
+
+    // MARK: - Explicit Pickers
+
+    private func withCustom(_ options: [PickerOption], current: String, label: String) -> [PickerOption] {
+        guard !options.contains(where: { $0.id == current }) else { return options }
+        return options + [PickerOption(id: current, title: label, detail: t("Current"))]
+    }
+
+    private func pickerSpec(for page: Page) -> PickerSpec? {
+        switch page {
+        case .autoRefresh:
+            let current = String(settings.libraryRefreshHours)
+            let base = [0, 24, 168, -1].map { PickerOption(id: String($0), title: libraryRefreshLabel($0)) }
+            return PickerSpec(
+                options: withCustom(base, current: current, label: libraryRefreshLabel(settings.libraryRefreshHours)),
+                selectedID: current
+            ) { id in
+                settings.libraryRefreshHours = Int(id) ?? 24
+            }
+        case .epgOffset:
+            let current = String(credentials.epgOffsetMinutes)
+            let base = EPGOffsetFormatter.standardMinuteOptions.map {
+                PickerOption(id: String($0), title: EPGOffsetFormatter.label(forMinutes: $0))
+            }
+            return PickerSpec(
+                options: withCustom(base, current: current, label: EPGOffsetFormatter.label(forMinutes: credentials.epgOffsetMinutes)),
+                selectedID: current
+            ) { id in
+                let minutes = Int(id) ?? 0
+                if minutes != credentials.epgOffsetMinutes {
+                    onCycleGlobalEPGOffset(minutes)
+                }
+            }
+        case .sortOrder:
+            return PickerSpec(
+                options: [
+                    PickerOption(id: "provider", title: t("Provider Order")),
+                    PickerOption(id: "az", title: t("A–Z"))
+                ],
+                selectedID: settings.defaultSortAlphabetically ? "az" : "provider"
+            ) { id in
+                settings.defaultSortAlphabetically = id == "az"
+            }
+        case .liveBuffer:
+            let current = String(settings.liveCachingMs)
+            let base = [
+                PickerOption(id: "600", title: t("Low Latency (0.6s)")),
+                PickerOption(id: "1500", title: "\(t("Balanced (1.5s)")) · \(t("Recommended"))"),
+                PickerOption(id: "3000", title: t("Stable (3.0s)")),
+                PickerOption(id: "5000", title: t("Max Stability (5.0s)"))
+            ]
+            return PickerSpec(
+                options: withCustom(base, current: current, label: cachingLabel(settings.liveCachingMs)),
+                selectedID: current
+            ) { id in
+                settings.liveCachingMs = Int(id) ?? 1500
+            }
+        case .skipInterval:
+            let current = String(settings.skipStepSeconds)
+            let base = [15, 30, 60, 120].map { PickerOption(id: String($0), title: "\($0)s") }
+            return PickerSpec(
+                options: withCustom(base, current: current, label: "\(settings.skipStepSeconds)s"),
+                selectedID: current
+            ) { id in
+                settings.skipStepSeconds = Int(id) ?? 60
+            }
+        case .preferredAudio:
+            let options = [PickerOption(id: "system", title: t("System Default"))]
+                + Self.languageCodes.map { PickerOption(id: $0, title: languageLabel($0)) }
+            return PickerSpec(
+                options: options,
+                selectedID: settings.preferredAudioLanguage
+            ) { id in
+                settings.preferredAudioLanguage = id
+            }
+        case .preferredSubtitles:
+            let options = [
+                PickerOption(id: "off", title: t("Off")),
+                PickerOption(id: "system", title: t("System Default"))
+            ] + Self.languageCodes.map { PickerOption(id: $0, title: languageLabel($0)) }
+            return PickerSpec(
+                options: options,
+                selectedID: settings.preferredSubtitleLanguage
+            ) { id in
+                settings.preferredSubtitleLanguage = id
+            }
+        case .subtitleSize:
+            return PickerSpec(
+                options: ["small", "medium", "large"].map { PickerOption(id: $0, title: subtitleSizeLabel($0)) },
+                selectedID: settings.subtitleSize
+            ) { id in
+                settings.subtitleSize = id
+            }
+        case .subtitleColor:
+            return PickerSpec(
+                options: ["white", "yellow", "cyan", "green"].map { PickerOption(id: $0, title: subtitleColorLabel($0)) },
+                selectedID: settings.subtitleColor
+            ) { id in
+                settings.subtitleColor = id
+            }
+        case .subtitleBackground:
+            let current = String(settings.subtitleBackgroundOpacity)
+            let base = [0, 128, 204].map { PickerOption(id: String($0), title: subtitleBackgroundLabel($0)) }
+            return PickerSpec(
+                options: withCustom(base, current: current, label: subtitleBackgroundLabel(settings.subtitleBackgroundOpacity)),
+                selectedID: current
+            ) { id in
+                settings.subtitleBackgroundOpacity = Int(id) ?? 128
+            }
+        case .startScreen:
+            return PickerSpec(
+                options: ["home", "live", "favourites", "lastChannel"].map { PickerOption(id: $0, title: startScreenLabel($0)) },
+                selectedID: settings.startScreen
+            ) { id in
+                settings.startScreen = id
+            }
+        case .topShelfStyle:
+            return PickerSpec(
+                options: [
+                    PickerOption(id: "poster", title: topShelfStyleLabel("poster")),
+                    PickerOption(id: "carousel", title: topShelfStyleLabel("carousel"))
+                ],
+                selectedID: settings.topShelfStyle == "poster" ? "poster" : "carousel"
+            ) { id in
+                settings.topShelfStyle = id
+            }
+        case .topShelfContent:
+            return PickerSpec(
+                options: [
+                    PickerOption(id: "featured", title: topShelfContentLabel("featured")),
+                    PickerOption(id: "personal", title: topShelfContentLabel("personal"))
+                ],
+                selectedID: settings.topShelfContent == "personal" ? "personal" : "featured"
+            ) { id in
+                settings.topShelfContent = id
+            }
+        case .appLanguage:
+            return PickerSpec(
+                options: AppLanguage.allCases.map { PickerOption(id: $0.rawValue, title: appLanguageLabel($0.rawValue)) },
+                selectedID: (AppLanguage(rawValue: settings.appLanguage) ?? .system).rawValue
+            ) { id in
+                settings.appLanguage = id
+            }
+        case .movieRating:
+            return PickerSpec(
+                options: ["all", "PG-13", "PG"].map { PickerOption(id: $0, title: movieRatingLimitLabel($0)) },
+                selectedID: settings.maxMovieRating
+            ) { id in
+                settings.maxMovieRating = id
+            }
+        case .tvGuide, .categories, .subtitleStyle, .discover, .topShelf, .parental:
+            return nil
+        }
+    }
+
+    private var focusedOptionID: String? {
+        guard case .row(let id)? = focus, id.hasPrefix("opt.") else { return nil }
+        return String(id.dropFirst(4))
+    }
+
+    private func pickerContent(_ page: Page, spec: PickerSpec) -> some View {
+        VStack(spacing: 10) {
+            if page == .subtitleSize || page == .subtitleColor || page == .subtitleBackground {
+                let preview = focusedOptionID
+                subtitlePreview(
+                    size: page == .subtitleSize ? (preview ?? settings.subtitleSize) : settings.subtitleSize,
+                    color: page == .subtitleColor ? (preview ?? settings.subtitleColor) : settings.subtitleColor,
+                    background: page == .subtitleBackground
+                        ? (preview.flatMap(Int.init) ?? settings.subtitleBackgroundOpacity)
+                        : settings.subtitleBackgroundOpacity
+                )
+                .padding(.bottom, 6)
+            }
+            ForEach(spec.options) { option in
+                optionRow(option, isSelected: option.id == spec.selectedID) {
+                    if option.id != spec.selectedID {
+                        spec.apply(option.id)
+                    }
+                    popPage()
+                }
+            }
+        }
+    }
+
+    private func subtitlePreview(size: String, color: String, background: Int) -> some View {
+        let fontSize: CGFloat = switch size {
+        case "small": 28
+        case "large": 46
+        default: 36
+        }
+        let textColor: Color = switch color {
+        case "yellow": Color(red: 1.0, green: 1.0, blue: 0.0)
+        case "cyan": Color(red: 0.22, green: 0.74, blue: 0.97)
+        case "green": Color(red: 0.29, green: 0.87, blue: 0.50)
+        default: .white
+        }
+        return ZStack(alignment: .bottom) {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.12, green: 0.24, blue: 0.38),
+                    Color(red: 0.32, green: 0.20, blue: 0.24),
+                    Color(red: 0.06, green: 0.07, blue: 0.10)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Image(systemName: "mountain.2.fill")
+                .font(.system(size: 120, weight: .regular))
+                .foregroundStyle(.white.opacity(0.10))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Text(t("This is how your subtitles will look."))
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.black.opacity(Double(max(0, min(background, 255))) / 255.0))
+                )
+                .shadow(color: .black.opacity(background == 0 ? 0.9 : 0), radius: 3, y: 1)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 20)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 210)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+        )
+        .animation(.easeOut(duration: 0.15), value: size)
+        .animation(.easeOut(duration: 0.15), value: color)
+        .animation(.easeOut(duration: 0.15), value: background)
+        .accessibilityHidden(true)
+    }
+
+    private var accentSwatchRow: some View {
+        HStack(spacing: 16) {
+            Text(t("Accent Theme"))
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            Spacer(minLength: 16)
+            ForEach(Self.accentThemes, id: \.self) { raw in
+                let color = (OzAccentTheme(rawValue: raw) ?? .cyan).accent
+                let isSelected = settings.accentTheme == raw
+                Button {
+                    settings.accentTheme = raw
+                    showFeedback("\(t("Accent Theme")): \(themeLabel(raw))")
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(color)
+                            .frame(width: 44, height: 44)
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 21, weight: .heavy))
+                                .foregroundStyle(.black.opacity(0.8))
+                        }
+                    }
+                }
+                .buttonStyle(OzButtonStyle(variant: isSelected ? .secondary : .subtle, cornerRadius: 34, horizontalPadding: 10, verticalPadding: 10, focusScale: 1.10))
+                .focused($focus, equals: .row("accent.\(raw)"))
+                .accessibilityLabel(themeLabel(raw))
+                .accessibilityIdentifier("tv.settings.row.accent.\(raw)")
+            }
+        }
+        .padding(.leading, 26)
+        .padding(.trailing, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+        )
+        .focusSection()
+    }
+
+    // MARK: - Rows
+
+    private func navRow(
+        _ id: String,
         title: String,
-        subtitle: String,
-        value: String,
+        value: String? = nil,
+        destructive: Bool = false,
+        showsChevron: Bool = true,
         disabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 24) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title)
-                        .font(.system(size: 30, weight: .semibold))
-                        .foregroundStyle(disabled ? .white.opacity(0.42) : .white)
-                    Text(subtitle)
-                        .font(.system(size: 24))
-                        .foregroundStyle(.white.opacity(disabled ? 0.32 : 0.62))
-                }
+            HStack(spacing: 18) {
+                Text(title)
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(destructive && !disabled ? Self.destructiveColor : .white)
+                    .lineLimit(1)
                 Spacer(minLength: 16)
-                Text(value)
-                    .font(.system(size: 28, weight: .bold, design: .rounded))
-                    .foregroundStyle(disabled ? .white.opacity(0.38) : theme.accent)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 9)
+                if let value, !value.isEmpty {
+                    Text(value)
+                        .font(.system(size: 26, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(1)
+                }
+                if showsChevron {
+                    Image(systemName: "chevron.forward")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.42))
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        }
+        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 16, focusScale: 1.012))
+        .disabled(disabled)
+        .focused($focus, equals: .row(id))
+        .accessibilityIdentifier("tv.settings.row.\(id)")
+    }
+
+    private func toggleRow(_ id: String, title: String, isOn: Bool, valueOverride: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 18) {
+                Text(title)
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 16)
+                Text(valueOverride ?? t(isOn ? "On" : "Off"))
+                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .foregroundStyle(isOn ? Color.black.opacity(0.85) : .white.opacity(0.70))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 5)
                     .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.white.opacity(disabled ? 0.04 : 0.08))
+                        Capsule().fill(isOn ? theme.accent : Color.white.opacity(0.12))
                     )
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         }
-        .buttonStyle(
-            OzButtonStyle(
-                variant: .subtle,
-                cornerRadius: 16,
-                horizontalPadding: 22,
-                verticalPadding: 14,
-                focusScale: 1.012
-            )
-        )
-        .disabled(disabled)
+        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 16, horizontalPadding: 26, verticalPadding: 16, focusScale: 1.012))
+        .focused($focus, equals: .row(id))
+        .accessibilityIdentifier("tv.settings.row.\(id)")
+        .accessibilityValue(valueOverride ?? t(isOn ? "On" : "Off"))
+    }
+
+    private func optionRow(_ option: PickerOption, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 18) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 25, weight: .bold))
+                    .foregroundStyle(theme.accent)
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 34)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.title)
+                        .font(.system(size: 29, weight: isSelected ? .bold : .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let detail = option.detail {
+                        Text(detail)
+                            .font(.system(size: 21, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        }
+        .buttonStyle(OzButtonStyle(variant: .subtle, cornerRadius: 16, horizontalPadding: 22, verticalPadding: 14, focusScale: 1.012))
+        .focused($focus, equals: .row("opt.\(option.id)"))
+        .accessibilityIdentifier("tv.settings.option.\(option.id)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    // MARK: - Confirmations
+
+    private var confirmationTitle: String {
+        switch pendingConfirmation {
+        case .signOut?: return t("Sign Out of Provider?")
+        case .clearHistory?: return t("Clear Watch History?")
+        case .resetAll?: return t("Reset All Settings?")
+        case nil: return ""
+        }
+    }
+
+    private func confirmationButtonTitle(_ action: Confirmation) -> String {
+        switch action {
+        case .signOut: return t("Sign Out")
+        case .clearHistory: return t("Clear")
+        case .resetAll: return t("Reset")
+        }
+    }
+
+    private func confirmationMessage(_ action: Confirmation) -> String {
+        switch action {
+        case .signOut:
+            return tf("{1} will be disconnected from this Apple TV.", activeProviderName)
+        case .clearHistory:
+            return t("Clear recently watched titles and Top Shelf history.")
+        case .resetAll:
+            return t("Every setting returns to its default. Your providers, profiles and parental PIN are kept.")
+        }
+    }
+
+    private func performConfirmed(_ action: Confirmation) {
+        switch action {
+        case .signOut:
+            onSignOutProvider()
+        case .clearHistory:
+            onClearWatchHistory()
+            showFeedback(t("Watch history cleared"))
+            focusRow("manageProfiles")
+        case .resetAll:
+            var reset = AppSettings.default
+            reset.parentalPIN = settings.parentalPIN
+            reset.maxMovieRating = settings.maxMovieRating
+            settings = reset
+            showFeedback(t("All settings reset"))
+        }
     }
 }
 
@@ -9702,7 +10773,7 @@ private final class PlayerSurfaceView: UIView {
 }
 
 private struct VLCPlayerSurface: UIViewRepresentable {
-    let player: VLCMediaPlayer
+    let playerBox: OzVLCPlayerBox
     let isIdleFocusable: Bool
     let onWake: () -> Void
     let onPlayPause: () -> Void
@@ -9722,7 +10793,7 @@ private struct VLCPlayerSurface: UIViewRepresentable {
                 onGeometryReady(videoView)
             }
         }
-        player.drawable = view.videoView
+        playerBox.player.drawable = view.videoView
         DispatchQueue.main.async {
             onGeometryReady(view.videoView)
         }
@@ -9741,8 +10812,9 @@ private struct VLCPlayerSurface: UIViewRepresentable {
                 onGeometryReady(videoView)
             }
         }
-        if player.drawable as? UIView !== uiView.videoView {
-            player.drawable = uiView.videoView
+        let activePlayer = playerBox.player
+        if activePlayer.drawable as? UIView !== uiView.videoView {
+            activePlayer.drawable = uiView.videoView
         }
         if becameIdleFocusable {
             DispatchQueue.main.async {
@@ -9904,12 +10976,35 @@ private struct PlayerView: View {
     private enum Control: Hashable {
         case scrubber
         case previous, previousChapter, stepBack, playPause, goLive, stepForward, nextChapter, next
-        case chapters, mediaInfo, queueToggle, splitScreen, download, favourite, lastChannel, aspectOptions, trackOptions, close
+        case chapters, mediaInfo, queueToggle, download, favourite, lastChannel, aspectOptions, trackOptions, close
+    }
+
+    private enum PlayerOptionsSubPage: String, Hashable {
+        case root, speed, sleep, quality, aspect, boost, fixPlayback, deinterlace, decoder
+
+        /// Sub-page Menu/back target; the raw value of the page is the focus ID of the row that opened it.
+        var parent: PlayerOptionsSubPage? {
+            switch self {
+            case .root: return nil
+            case .deinterlace, .decoder: return .fixPlayback
+            default: return .root
+            }
+        }
+    }
+
+    private enum TrackOptionsSubPage: String, Hashable {
+        case root, audioSync, subtitleSync
     }
 
     private let accentRed = Color(red: 1.0, green: 0.04, blue: 0.04)
 
-    @State private var player = VLCMediaPlayer()
+    @StateObject private var playerBox = OzVLCPlayerBox()
+    private var player: VLCMediaPlayer { playerBox.player }
+    @State private var activeSessionGeneration: UInt64 = 0
+    @State private var liveStallWatchdog = LiveStreamStallWatchdog()
+    @State private var isLivePlaybackArmed = false
+    @State private var showingStallBufferingMessage = false
+    @State private var showingOpeningMessage = false
     @State private var playbackMessage: String?
     @State private var isPaused = false
     @State private var hudHideTask: Task<Void, Never>?
@@ -9966,7 +11061,12 @@ private struct PlayerView: View {
     @State private var failedVariantIDs: Set<String> = []
     @State private var localDownloadedURL: URL?
     @State private var sleepRemainingSeconds: Int?
+    @State private var sleepSelectedMinutes = 0
+    @State private var sleepAtEndOfPlayback = false
+    @State private var optionsSubPage: PlayerOptionsSubPage = .root
+    @State private var trackSubPage: TrackOptionsSubPage = .root
     @FocusState private var focusedControl: Control?
+    @FocusState private var focusedInspectorRow: String?
     @FocusState private var focusedDrawerChannelID: String?
     @FocusState private var focusedInfoClose: Bool
     @FocusState private var focusedRetryButton: Bool
@@ -10014,7 +11114,8 @@ private struct PlayerView: View {
     var activeConciergeVibe: ConciergeVibe = .surprise
     var conciergeReason: String = ""
     var onPickConciergeVibe: ((ConciergeVibe) -> Void)? = nil
-    var onOpenSplitScreen: (() -> Void)? = nil
+    /// Remembered (audio, subtitle) language codes; nil leaves that preference unchanged.
+    var onUpdatePreferredTrackLanguages: ((String?, String?) -> Void)? = nil
     let onPrevious: (() -> Void)?
     let onNext: (() -> Void)?
 
@@ -10151,8 +11252,10 @@ private struct PlayerView: View {
             media.addOption(":start-time=\(Int(startSeconds))")
         }
         if !allowsSeeking {
-            let baseCaching = forceFreshLive ? 600 : appSettings.liveCachingMs
-            let caching = isUsingLowData ? min(baseCaching, 1000) : baseCaching
+            let caching = LiveCachingPolicy.effectiveCachingMs(
+                configuredMs: appSettings.liveCachingMs,
+                isLowData: isUsingLowData
+            )
             media.addOption(":network-caching=\(caching)")
             media.addOption(":live-caching=\(caching)")
         } else if isUsingLowData {
@@ -10184,8 +11287,10 @@ private struct PlayerView: View {
 
     private func applyDefaultAspectAndTracksIfNeeded() {
         syncVideoGeometry()
-        if allowsSeeking && abs(appSettings.defaultPlaybackSpeed - 1.0) > 0.01 {
-            player.rate = Float(appSettings.defaultPlaybackSpeed)
+        // VLC keeps its rate across media on the reused player, so always re-assert the session speed (1× included).
+        let targetRate = allowsSeeking ? activePlaybackSpeed : 1.0
+        if abs(Double(player.rate) - targetRate) > 0.01 {
+            player.rate = Float(targetRate)
         }
         if activeAudioDelayMs != 0 {
             player.currentAudioPlaybackDelay = activeAudioDelayMs * 1000
@@ -10243,46 +11348,63 @@ private struct PlayerView: View {
         }
         if !allowsSeeking {
             liveEdgeTracker.reset()
+            liveStallWatchdog.reset()
+            isLivePlaybackArmed = false
+            showingStallBufferingMessage = false
         }
+        let sessionGen = playerBox.beginNewSession()
+        activeSessionGeneration = sessionGen
         pendingResumeSeconds = allowsSeeking && startSeconds >= 10 ? startSeconds : 0
         isApplyingResume = pendingResumeSeconds >= 10
         currentSeconds = pendingResumeSeconds
         if silentReconnect {
+            showingOpeningMessage = false
             playbackMessage = nil
         } else if forceFreshLive {
+            showingOpeningMessage = true
             playbackMessage = L10n.t("Resetting to live stream…", language: lang)
             revealControls(preferPlayPause: focusedControl == nil)
         } else if isApplyingResume {
+            showingOpeningMessage = true
             playbackMessage = L10n.format("Resuming at {1}…", Self.formatClock(pendingResumeSeconds), language: lang)
             revealControls(preferPlayPause: focusedControl == nil)
         } else {
+            showingOpeningMessage = true
             playbackMessage = L10n.format("Opening {1}…", title, language: lang)
             revealControls(preferPlayPause: focusedControl == nil)
         }
         player.stop()
-        player.media = nil
         didSyncVideoGeometry = false
         lastObservedVideoSize = .zero
         if let view = drawableContainer, player.drawable as? UIView !== view {
             player.drawable = view
         }
         player.audio?.isMuted = isApplyingResume
-        player.media = makeConfiguredMedia(forceFreshLive: forceFreshLive, startSeconds: pendingResumeSeconds)
 
         startupTask = Task {
+            if !allowsSeeking {
+                await OzVLCPlayerConfig.awaitPendingRetirements()
+                guard !Task.isCancelled, !isPaused, activeSessionGeneration == sessionGen else { return }
+            }
             // Wait up to ~120ms if SwiftUI hasn't laid out the full-screen drawable bounds yet so VLCKit's vout never initializes at 0x0
             for _ in 0..<6 {
                 if let view = drawableContainer, view.bounds.width > 10 && view.bounds.height > 10 {
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(20))
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, activeSessionGeneration == sessionGen else { return }
             }
             if let view = drawableContainer, player.drawable as? UIView !== view {
                 player.drawable = view
             }
-            guard !Task.isCancelled, !isPaused else { return }
+            guard !Task.isCancelled, !isPaused, activeSessionGeneration == sessionGen else { return }
+            player.media = makeConfiguredMedia(forceFreshLive: forceFreshLive, startSeconds: pendingResumeSeconds)
+            playerBox.markPlaybackStarted()
             player.play()
+            if !allowsSeeking {
+                liveStallWatchdog.reset()
+                isLivePlaybackArmed = true
+            }
             startFirstPictureProbe()
             var runtimeSettings = appSettings
             runtimeSettings.deinterlaceMode = activeDeinterlaceMode
@@ -10315,10 +11437,15 @@ private struct PlayerView: View {
                 }
             }
 
+            // Live streams use the single unified telemetry + LiveStreamStallWatchdog path for startup timeout and stall recovery.
+            if !allowsSeeking {
+                return
+            }
+
             var retriedStopped = false
-            let deadline = ContinuousClock.now + .seconds(allowsSeeking ? 25 : 15)
+            let deadline = ContinuousClock.now + .seconds(25)
             while ContinuousClock.now < deadline {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, activeSessionGeneration == sessionGen else { return }
                 if isPaused {
                     player.audio?.isMuted = false
                     isApplyingResume = false
@@ -10331,16 +11458,6 @@ private struct PlayerView: View {
                         syncVideoGeometry()
                         didSyncVideoGeometry = true
                         lastObservedVideoSize = player.videoSize
-                    }
-                    if !allowsSeeking {
-                        playbackMessage = nil
-                        liveEdgeTracker.recordSample(
-                            uptimeSeconds: ProcessInfo.processInfo.systemUptime,
-                            isPlaying: player.isPlaying,
-                            isPaused: isPaused,
-                            mediaTimeSeconds: player.time.value.map { Double($0.intValue) / 1000.0 }
-                        )
-                        return
                     }
                     await applyPendingResumeIfNeeded()
                     if player.hasVideoOut && (!didSyncVideoGeometry || player.videoSize != lastObservedVideoSize) {
@@ -10356,31 +11473,34 @@ private struct PlayerView: View {
                 if player.state == .stopped && !retriedStopped {
                     retriedStopped = true
                     try? await Task.sleep(for: .milliseconds(350))
-                    guard !Task.isCancelled, !isPaused else { return }
+                    guard !Task.isCancelled, !isPaused, activeSessionGeneration == sessionGen else { return }
                     playbackDoctor.recordReconnect()
                     player.media = makeConfiguredMedia(forceFreshLive: forceFreshLive, startSeconds: pendingResumeSeconds)
                     player.play()
                 } else if player.state == .error {
                     player.audio?.isMuted = false
                     isApplyingResume = false
-                    scheduleAutoReconnect()
+                    scheduleAutoReconnect(generation: sessionGen)
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(200))
             }
-            guard !Task.isCancelled, !isPaused else { return }
+            guard !Task.isCancelled, !isPaused, activeSessionGeneration == sessionGen else { return }
             player.audio?.isMuted = false
             isApplyingResume = false
             if player.isPlaying {
                 playbackMessage = nil
             } else {
-                scheduleAutoReconnect()
+                scheduleAutoReconnect(generation: sessionGen)
             }
         }
     }
 
-    private func scheduleAutoReconnect() {
-        guard !isPaused, !reconnectTimer.isPending else { return }
+    private func scheduleAutoReconnect(generation: UInt64? = nil, force: Bool = false) {
+        let expectedGen = generation ?? activeSessionGeneration
+        guard !isPaused, !reconnectTimer.isPending, activeSessionGeneration == expectedGen else { return }
+        showingStallBufferingMessage = false
+        showingOpeningMessage = false
         if reconnectAttempt < StreamReconnectPolicy.maxAttempts {
             reconnectAttempt += 1
             let attempt = reconnectAttempt
@@ -10388,7 +11508,8 @@ private struct PlayerView: View {
             playbackMessage = L10n.format("Reconnecting ({1}/{2})…", "\(attempt)", "\(StreamReconnectPolicy.maxAttempts)", language: lang)
             let delay = StreamReconnectPolicy.delaySeconds(forAttempt: attempt)
             reconnectTimer.schedule(after: .seconds(delay)) {
-                guard !isPaused, !player.isPlaying else { return }
+                guard !isPaused, activeSessionGeneration == expectedGen else { return }
+                if !force, player.isPlaying { return }
                 playbackDoctor.recordReconnect()
                 let resumeAnchor = seekInFlightTarget ?? pendingSeekTarget ?? currentSeconds
                 startPlayback(
@@ -10539,6 +11660,7 @@ private struct PlayerView: View {
     private func resetToLiveStream() {
         guard !allowsSeeking else { return }
         liveEdgeTracker.reset()
+        didApplyPreferredTracks = false
         startPlayback(startSeconds: 0, forceFreshLive: true)
     }
 
@@ -10658,7 +11780,9 @@ private struct PlayerView: View {
     }
 
     private func recordFirstPicture() {
-        guard playbackDoctor.firstPictureMilliseconds == nil, let media = player.media else { return }
+        guard playbackDoctor.firstPictureMilliseconds == nil,
+              player.state == .playing,
+              let media = player.media else { return }
         playbackDoctor.recordPicture(displayedCount: media.statistics.displayedPictures, uptime: ProcessInfo.processInfo.systemUptime)
     }
 
@@ -11086,7 +12210,7 @@ private struct PlayerView: View {
     }
 
     private var anyInspectorOverlayVisible: Bool {
-        infoOverlayVisible || showingAspectOptions || showExternalSubtitlesSheet
+        infoOverlayVisible || showingAspectOptions || showingTrackOptions || showExternalSubtitlesSheet
     }
 
     private var mediaInfoOverlay: some View {
@@ -11193,7 +12317,7 @@ private struct PlayerView: View {
     var body: some View {
         ZStack {
             VLCPlayerSurface(
-                player: player,
+                playerBox: playerBox,
                 isIdleFocusable: !controlsVisible && !channelDrawerVisible && !anyInspectorOverlayVisible,
                 onWake: { revealControls(preferPlayPause: true) },
                 onPlayPause: { togglePlayPause() },
@@ -11329,7 +12453,7 @@ private struct PlayerView: View {
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 6)
                                         .background(.white.opacity(0.16), in: Capsule())
-                                } else if appSettings.sleepTimerMinutes < 0 && allowsSeeking {
+                                } else if sleepAtEndOfPlayback && allowsSeeking {
                                     Label(L10n.t("Sleep after episode", language: lang), systemImage: "moon.zzz.fill")
                                         .font(.system(size: 24, weight: .bold, design: .rounded))
                                         .foregroundStyle(.white)
@@ -11477,16 +12601,6 @@ private struct PlayerView: View {
                                             accessibilityLabel: isFavourite ? "Remove from Favourites" : "Add to Favourites"
                                         ) {
                                             onToggleFavourite()
-                                        }
-
-                                        if let onOpenSplitScreen {
-                                            iconTile(
-                                                .splitScreen,
-                                                systemImage: "rectangle.split.2x2",
-                                                accessibilityLabel: L10n.t("Multi-View", language: lang)
-                                            ) {
-                                                onOpenSplitScreen()
-                                            }
                                         }
 
                                         if let onRecallLastChannel {
@@ -11683,6 +12797,11 @@ private struct PlayerView: View {
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
+            if showingTrackOptions {
+                tvTrackOptionsSheet
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+
             if showExternalSubtitlesSheet {
                 ExternalSubtitleSheet(
                     initialQuery: title,
@@ -11722,54 +12841,10 @@ private struct PlayerView: View {
         }
         .overlay(alignment: .topLeading) {
             if showDiagnosticsHUD {
-                StreamDiagnosticsOverlay(player: player, hardwareDecoding: !forceSoftwareDecoder, playbackDoctor: playbackDoctor)
+                StreamDiagnosticsOverlay(playerBox: playerBox, hardwareDecoding: !forceSoftwareDecoder, playbackDoctor: playbackDoctor)
                     .padding(.top, 52)
                     .padding(.leading, 56)
             }
-        }
-        .confirmationDialog(L10n.t("Audio & Subtitles", language: lang), isPresented: $showingTrackOptions, titleVisibility: .visible) {
-            ForEach(Array(audioTrackNames.enumerated()), id: \.offset) { index, name in
-                let prefix = selectedAudioIndex == index ? "✓ " : ""
-                Button("\(prefix)\(L10n.format("Audio: {1}", name, language: lang))") {
-                    if index < player.audioTracks.count {
-                        player.audioTracks[index].isSelectedExclusively = true
-                        if appSettings.rememberTrackLanguages,
-                           let code = TrackLanguageMatcher.inferLanguageCode(from: name) {
-                            var updated = AppSettingsStore.load()
-                            updated.preferredAudioLanguage = code
-                            AppSettingsStore.save(updated)
-                        }
-                    }
-                }
-            }
-            if !subtitleTrackNames.isEmpty {
-                Button(selectedSubtitleIndex == nil ? "✓ \(L10n.t("Subtitles Off", language: lang))" : L10n.t("Subtitles Off", language: lang)) {
-                    player.deselectAllTextTracks()
-                    if appSettings.rememberTrackLanguages {
-                        var updated = AppSettingsStore.load()
-                        updated.preferredSubtitleLanguage = "off"
-                        AppSettingsStore.save(updated)
-                    }
-                }
-                ForEach(Array(subtitleTrackNames.enumerated()), id: \.offset) { index, name in
-                    let prefix = selectedSubtitleIndex == index ? "✓ " : ""
-                    Button("\(prefix)\(L10n.format("Subtitle: {1}", name, language: lang))") {
-                        if index < player.textTracks.count {
-                            player.textTracks[index].isSelectedExclusively = true
-                            if appSettings.rememberTrackLanguages,
-                               let code = TrackLanguageMatcher.inferLanguageCode(from: name) {
-                                var updated = AppSettingsStore.load()
-                                updated.preferredSubtitleLanguage = code
-                                AppSettingsStore.save(updated)
-                            }
-                        }
-                    }
-                }
-            }
-            Button(L10n.t("Search External Subtitles (.srt / .vtt)", language: lang)) {
-                showExternalSubtitlesSheet = true
-            }
-            Button(L10n.t("Cancel", language: lang), role: .cancel) {}
         }
         .confirmationDialog(L10n.t("Chapters", language: lang), isPresented: $showingChapterOptions, titleVisibility: .visible) {
             ForEach(Array(detectedChapters.enumerated()), id: \.offset) { index, chapter in
@@ -11845,21 +12920,27 @@ private struct PlayerView: View {
             mediaInfo = nil
             infoOverlayVisible = false
             didApplyPreferredTracks = false
-            activeAspectRatio = appSettings.defaultAspectRatio
-            activeAudioDelayMs = appSettings.audioDelayMs
+            // Session-only player controls always start from built-in defaults so retired Settings fields never stick.
+            activeAspectRatio = "default"
+            activeAudioDelayMs = 0
             activeSubtitleDelayMs = 0
-            activePlaybackSpeed = appSettings.defaultPlaybackSpeed
-            showDiagnosticsHUD = appSettings.showStreamStats
-            activeAudioBoostPercent = appSettings.audioBoostPercent
-            activeDeinterlaceMode = appSettings.deinterlaceMode
-            forceSoftwareDecoder = !appSettings.hardwareDecoding
+            activePlaybackSpeed = 1.0
+            showDiagnosticsHUD = false
+            activeAudioBoostPercent = 100
+            activeDeinterlaceMode = "auto"
+            forceSoftwareDecoder = false
             forceFullQuality = false
+            optionsSubPage = .root
+            trackSubPage = .root
+            showingTrackOptions = false
             activeVariantOverrideURL = nil
             activeVariantItemID = playableItemID
             activeVariantLabel = siblingVariants.first(where: { $0.item.id == playableItemID })?.qualityLabel
             failedVariantIDs = []
             localDownloadedURL = url.isFileURL ? url : downloadManager.localMediaURL(section: playbackSection, itemID: playableItemID)
-            sleepRemainingSeconds = appSettings.sleepTimerMinutes > 0 ? appSettings.sleepTimerMinutes * 60 : nil
+            // The minutes sleep timer is user-picked wall-clock state (initially nil) and intentionally survives
+            // episode/channel changes; only the end-of-playback variant is tied to the current item.
+            sleepAtEndOfPlayback = false
             detectedChapters = []
             chapterCheckAttempts = 0
             startPlayback(startSeconds: initialPositionSeconds)
@@ -11905,7 +12986,50 @@ private struct PlayerView: View {
                 tick += 1
                 samplePlaybackMetrics(persistProgress: tick % 30 == 0)
                 let inSeekGrace = seekGraceUntil.map { ContinuousClock.now < $0 } ?? false
-                if player.isPlaying {
+                if !allowsSeeking {
+                    if isLivePlaybackArmed && !reconnectFailed {
+                        let stats = OzVLCPlayerConfig.liveStatsSample(from: player)
+                        let status = liveStallWatchdog.recordSample(
+                            uptimeSeconds: ProcessInfo.processInfo.systemUptime,
+                            isUserPaused: isPaused,
+                            isBuffering: playerBox.isBuffering,
+                            stats: stats
+                        )
+                        switch status {
+                        case .healthy:
+                            if showingStallBufferingMessage || showingOpeningMessage {
+                                showingStallBufferingMessage = false
+                                showingOpeningMessage = false
+                                playbackMessage = nil
+                            }
+                            if liveStallWatchdog.hasConfirmedRecovery && (reconnectAttempt > 0 || reconnectFailed || reconnectTimer.isPending) {
+                                reconnectTimer.cancel()
+                                reconnectAttempt = 0
+                                reconnectFailed = false
+                                showingStallBufferingMessage = false
+                                showingOpeningMessage = false
+                                playbackMessage = nil
+                            }
+                        case .buffering(let elapsed):
+                            if elapsed >= 3.0 && playbackMessage == nil && !reconnectTimer.isPending {
+                                showingStallBufferingMessage = true
+                                playbackMessage = L10n.t("Buffering…", language: lang)
+                            }
+                        case .stalled:
+                            if !isPaused && !reconnectTimer.isPending {
+                                scheduleAutoReconnect(generation: activeSessionGeneration, force: true)
+                            }
+                        case .starting, .paused:
+                            break
+                        }
+                        if !isPaused && !reconnectTimer.isPending {
+                            let state = player.state
+                            if state == .error || (state == .stopped && tick > 3) {
+                                scheduleAutoReconnect(generation: activeSessionGeneration, force: true)
+                            }
+                        }
+                    }
+                } else if player.isPlaying {
                     if reconnectAttempt > 0 || reconnectFailed {
                         reconnectTimer.cancel()
                         reconnectAttempt = 0
@@ -11913,9 +13037,9 @@ private struct PlayerView: View {
                         playbackMessage = nil
                     }
                 } else if !isPaused, !isApplyingResume, pendingSeekTarget == nil, !inSeekGrace, !reconnectFailed {
-                    let isNaturalVODEnd = allowsSeeking && durationSeconds > 0 && currentSeconds + 20 >= durationSeconds
+                    let isNaturalVODEnd = durationSeconds > 0 && currentSeconds + 20 >= durationSeconds
                     if player.state == .error || (player.state == .stopped && !isNaturalVODEnd && tick > 3) {
-                        scheduleAutoReconnect()
+                        scheduleAutoReconnect(generation: activeSessionGeneration)
                     }
                 }
                 if !didApplyPreferredTracks && player.isPlaying {
@@ -11941,7 +13065,9 @@ private struct PlayerView: View {
                 if allowsSeeking, !isPaused, !isApplyingResume, pendingSeekTarget == nil {
                     let isEnded = player.state == .stopping || (player.state == .stopped && durationSeconds > 0 && currentSeconds + 20 >= durationSeconds)
                     if isEnded {
-                        if appSettings.sleepTimerMinutes < 0 {
+                        let isNaturalEnd = durationSeconds > 0 && currentSeconds + 20 >= durationSeconds
+                        if sleepAtEndOfPlayback && isNaturalEnd {
+                            sleepAtEndOfPlayback = false
                             player.stop()
                             onBack()
                             return
@@ -11965,6 +13091,8 @@ private struct PlayerView: View {
         .onChange(of: showingAspectOptions) { _, isOpen in
             if isOpen {
                 hudHideTask?.cancel()
+                optionsSubPage = .root
+                focusInspectorRow(firstPlayerOptionsRowID)
             } else if controlsVisible && !anyInspectorOverlayVisible {
                 resetHUDAutoHideTimer()
                 focusedControl = .aspectOptions
@@ -11978,7 +13106,16 @@ private struct PlayerView: View {
                 focusedControl = .trackOptions
             }
         }
-        .onChange(of: showingTrackOptions) { _, _ in resetHUDAutoHideTimer() }
+        .onChange(of: showingTrackOptions) { _, isOpen in
+            if isOpen {
+                hudHideTask?.cancel()
+                trackSubPage = .root
+                focusInspectorRow(firstTrackOptionsRowID)
+            } else if controlsVisible && !anyInspectorOverlayVisible {
+                resetHUDAutoHideTimer()
+                focusedControl = .trackOptions
+            }
+        }
         .onChange(of: showingChapterOptions) { _, _ in resetHUDAutoHideTimer() }
         .onChange(of: focusedDrawerChannelID) { _, newID in
             if controlsVisible, newID != nil {
@@ -11999,6 +13136,7 @@ private struct PlayerView: View {
             channelDrawerVisible = false
             infoOverlayVisible = false
             showingAspectOptions = false
+            showingTrackOptions = false
             showExternalSubtitlesSheet = false
             player.audio?.isMuted = false
             if !isApplyingResume {
@@ -12010,253 +13148,890 @@ private struct PlayerView: View {
             seekCommitTask?.cancel()
             seekRecoveryTask?.cancel()
             reconnectTimer.cancel()
-            player.stop()
-            player.drawable = nil
+            isLivePlaybackArmed = false
+            playerBox.retireAndReset()
             lanSync?.publishedNowPlaying = nil
         }
     }
 
-    private var tvPlayerOptionsSheet: some View {
-        let sleepOptions = [0, 15, 30, 60, 90]
-        let delayOptions = [-300, -200, -100, 0, 100, 200, 300]
-        let subDelayOptions = [-500, -300, -200, -100, 0, 100, 200, 300, 500]
-        let aspectOptions = ["default", "16:9", "crop16:9", "4:3", "21:9"]
+    // MARK: - Player Inspectors (Gear + CC)
 
-        let currentSleepMinutes: Int = {
-            guard let remaining = sleepRemainingSeconds, remaining > 0 else { return 0 }
-            let mins = (remaining + 59) / 60
-            return sleepOptions.min(by: { abs($0 - mins) < abs($1 - mins) }) ?? 0
-        }()
-        let sleepValueLabel = currentSleepMinutes == 0
-            ? L10n.t("Off", language: lang)
-            : "\(currentSleepMinutes)m"
-        let delayValueLabel = activeAudioDelayMs == 0
-            ? "0 ms"
-            : "\(activeAudioDelayMs > 0 ? "+" : "")\(activeAudioDelayMs) ms"
-        let subDelayValueLabel = activeSubtitleDelayMs == 0
-            ? "0 ms"
-            : "\(activeSubtitleDelayMs > 0 ? "+" : "")\(activeSubtitleDelayMs) ms"
-        let aspectValueLabel: String = switch activeAspectRatio {
-        case "default": L10n.t("Auto (Default)", language: lang)
-        case "crop16:9": "Fill / Crop 16:9"
-        default: activeAspectRatio
+    private struct InspectorOption: Identifiable {
+        let id: String
+        let title: String
+        var subtitle: String? = nil
+    }
+
+    private static let speedOptions: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    private static let sleepMinuteOptions: [Int] = [0, 15, 30, 45, 60, 90]
+    private static let boostOptions: [Int] = [100, 125, 150, 175, 200]
+
+    private func focusInspectorRow(_ id: String) {
+        DispatchQueue.main.async {
+            focusedInspectorRow = id
         }
+    }
 
-        return OzTVModalShell(
+    private static func signedMs(_ ms: Int) -> String {
+        ms == 0 ? "0 ms" : "\(ms > 0 ? "+" : "−")\(abs(ms)) ms"
+    }
+
+    private static func speedLabel(_ speed: Double) -> String {
+        String(format: "%g×", speed)
+    }
+
+    private var firstPlayerOptionsRowID: String {
+        allowsSeeking ? PlayerOptionsSubPage.speed.rawValue : PlayerOptionsSubPage.sleep.rawValue
+    }
+
+    private var firstTrackOptionsRowID: String {
+        if let selectedAudioIndex { return "audio.\(selectedAudioIndex)" }
+        return audioTrackNames.isEmpty ? "sub.off" : "audio.0"
+    }
+
+    // MARK: Gear navigation
+
+    private func openOptionsPage(_ page: PlayerOptionsSubPage, focus rowID: String) {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            optionsSubPage = page
+        }
+        focusInspectorRow(rowID)
+    }
+
+    private func popOptionsPage() {
+        guard let parent = optionsSubPage.parent else {
+            showingAspectOptions = false
+            return
+        }
+        let origin = optionsSubPage.rawValue
+        withAnimation(.easeInOut(duration: 0.16)) {
+            optionsSubPage = parent
+        }
+        focusInspectorRow(origin)
+    }
+
+    private var optionsPageTitle: String {
+        let key: String = switch optionsSubPage {
+        case .root: "Player Options"
+        case .speed: "Playback Speed"
+        case .sleep: "Sleep Timer"
+        case .quality: "Quality"
+        case .aspect: "Aspect Ratio"
+        case .boost: "Volume Boost"
+        case .fixPlayback: "Fix Playback"
+        case .deinterlace: "Deinterlace"
+        case .decoder: "Decoder"
+        }
+        return L10n.t(key, language: lang)
+    }
+
+    private var optionsPageSubtitle: String? {
+        switch optionsSubPage {
+        case .root: return nil
+        case .deinterlace, .decoder: return L10n.t("Fix Playback", language: lang)
+        default: return L10n.t("Player Options", language: lang)
+        }
+    }
+
+    // MARK: Gear values
+
+    private var currentSpeedOptionID: String {
+        let closest = Self.speedOptions.min(by: { abs($0 - activePlaybackSpeed) < abs($1 - activePlaybackSpeed) }) ?? 1.0
+        return String(closest)
+    }
+
+    private var currentSleepOptionID: String {
+        if sleepAtEndOfPlayback { return "end" }
+        guard let remaining = sleepRemainingSeconds, remaining > 0 else { return "0" }
+        return String(sleepSelectedMinutes)
+    }
+
+    private var sleepValueLabel: String {
+        if sleepAtEndOfPlayback {
+            return L10n.t(isSeriesPlayback ? "End of Episode" : "End of Movie", language: lang)
+        }
+        guard let remaining = sleepRemainingSeconds, remaining > 0 else {
+            return L10n.t("Off", language: lang)
+        }
+        let mins = max(1, (remaining + 59) / 60)
+        return L10n.format("{1}m left", "\(mins)", language: lang)
+    }
+
+    private var aspectRatioOptions: [InspectorOption] {
+        [
+            InspectorOption(id: "default", title: L10n.t("Auto", language: lang)),
+            InspectorOption(id: "16:9", title: "16:9"),
+            InspectorOption(id: "crop16:9", title: L10n.t("Fill (Crop)", language: lang)),
+            InspectorOption(id: "4:3", title: "4:3"),
+            InspectorOption(id: "21:9", title: "21:9")
+        ]
+    }
+
+    private var showsQualityRow: Bool {
+        guard localDownloadedURL == nil else { return false }
+        return (siblingVariants.count > 1 && resolveVariantURL != nil) || lowDataActive
+    }
+
+    private var qualityOptions: [InspectorOption] {
+        let restarts = L10n.t("Restarts stream", language: lang)
+        var options: [InspectorOption] = []
+        if lowDataActive {
+            options.append(InspectorOption(
+                id: "dataSaver",
+                title: L10n.t("Data Saver", language: lang),
+                subtitle: lowDataQualityLabel.map { "\($0) · \(restarts)" } ?? restarts
+            ))
+        }
+        var hasOriginal = false
+        if siblingVariants.count > 1, resolveVariantURL != nil {
+            for variant in siblingVariants {
+                let isOriginal = variant.item.id == playableItemID
+                hasOriginal = hasOriginal || isOriginal
+                options.append(InspectorOption(
+                    id: isOriginal ? "original" : "variant.\(variant.item.id)",
+                    title: variant.qualityLabel,
+                    subtitle: restarts
+                ))
+            }
+        }
+        if !hasOriginal {
+            options.insert(
+                InspectorOption(
+                    id: "original",
+                    title: L10n.t(lowDataActive ? "Full Quality" : "Original Stream", language: lang),
+                    subtitle: restarts
+                ),
+                at: lowDataActive ? 1 : 0
+            )
+        }
+        return options
+    }
+
+    private var currentQualityOptionID: String {
+        if activeVariantOverrideURL != nil, let variantID = activeVariantItemID, variantID != playableItemID {
+            return "variant.\(variantID)"
+        }
+        if lowDataActive && !forceFullQuality && activeVariantOverrideURL == nil {
+            return "dataSaver"
+        }
+        return "original"
+    }
+
+    private func applyQuality(_ optionID: String) {
+        let isCappedSibling = optionID.hasPrefix("variant.") && lowDataActive && !forceFullQuality
+        guard optionID != currentQualityOptionID || isCappedSibling else {
+            popOptionsPage()
+            return
+        }
+        let originalLabel = siblingVariants.first(where: { $0.item.id == playableItemID })?.qualityLabel
+        switch optionID {
+        case "dataSaver":
+            forceFullQuality = false
+            activeVariantOverrideURL = nil
+            activeVariantItemID = playableItemID
+            activeVariantLabel = originalLabel
+        case "original":
+            forceFullQuality = true
+            activeVariantOverrideURL = nil
+            activeVariantItemID = playableItemID
+            activeVariantLabel = originalLabel
+        default:
+            let variantID = String(optionID.dropFirst("variant.".count))
+            guard let variant = siblingVariants.first(where: { $0.item.id == variantID }),
+                  let variantURL = resolveVariantURL?(variant.item) else {
+                popOptionsPage()
+                return
+            }
+            forceFullQuality = true
+            activeVariantItemID = variant.item.id
+            activeVariantOverrideURL = variantURL
+            activeVariantLabel = variant.qualityLabel
+        }
+        failedVariantIDs = []
+        showingAspectOptions = false
+        startPlayback(
+            startSeconds: allowsSeeking ? currentSeconds : 0,
+            forceFreshLive: !allowsSeeking
+        )
+    }
+
+    private func deinterlaceLabel(_ mode: String) -> String {
+        switch mode {
+        case "on": return L10n.t("On", language: lang)
+        case "off": return L10n.t("Off", language: lang)
+        default: return L10n.t("Auto", language: lang)
+        }
+    }
+
+    private var playbackHealth: (icon: String, color: Color, short: String, detail: String) {
+        if reconnectFailed {
+            return ("exclamationmark.octagon.fill", .red, L10n.t("Failed", language: lang), L10n.t("The stream stopped responding. Try Restart Stream or a different Decoder.", language: lang))
+        }
+        if reconnectTimer.isPending || reconnectAttempt > 0 {
+            return ("arrow.triangle.2.circlepath", .orange, L10n.t("Reconnecting", language: lang), L10n.t("Reconnecting to the stream…", language: lang))
+        }
+        if playerBox.isBuffering || showingStallBufferingMessage {
+            return ("hourglass", .yellow, L10n.t("Buffering", language: lang), L10n.t("Buffering… a larger Live Buffer in Settings can help on slow connections.", language: lang))
+        }
+        var parts: [String] = [L10n.t("Healthy", language: lang)]
+        if let firstPicture = playbackDoctor.firstPictureMilliseconds {
+            parts.append(L10n.format("started in {1} ms", "\(firstPicture)", language: lang))
+        }
+        if playbackDoctor.reconnects > 0 {
+            parts.append(L10n.format("{1} reconnects", "\(playbackDoctor.reconnects)", language: lang))
+        }
+        if forceSoftwareDecoder {
+            parts.append(L10n.t("Software decoder", language: lang))
+        }
+        return ("checkmark.seal.fill", .green, L10n.t("Healthy", language: lang), parts.joined(separator: " · "))
+    }
+
+    // MARK: Gear inspector
+
+    private var tvPlayerOptionsSheet: some View {
+        OzTVModalShell(
             style: .inspector(width: 660),
-            title: L10n.t("Player Options", language: lang),
-            onClose: { showingAspectOptions = false }
+            title: optionsPageTitle,
+            subtitle: optionsPageSubtitle,
+            onClose: { popOptionsPage() }
         ) {
             ScrollView(.vertical) {
-                VStack(spacing: 10) {
-                    playerOptionRow(
-                        title: L10n.t("Sleep Timer", language: lang),
-                        icon: "moon.zzz.fill",
-                        value: sleepValueLabel
-                    ) {
-                        let idx = sleepOptions.firstIndex(of: currentSleepMinutes) ?? 0
-                        let nextMins = sleepOptions[(idx + 1) % sleepOptions.count]
-                        sleepRemainingSeconds = nextMins > 0 ? nextMins * 60 : nil
-                    }
+                optionsPageContent
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+        .accessibilityIdentifier("tv.player.options")
+    }
 
-                    playerOptionRow(
-                        title: L10n.t("Audio Delay", language: lang),
-                        icon: "speaker.wave.2.fill",
-                        value: delayValueLabel
-                    ) {
-                        let idx = delayOptions.firstIndex(of: activeAudioDelayMs) ?? 3
-                        let nextDelay = delayOptions[(idx + 1) % delayOptions.count]
-                        activeAudioDelayMs = nextDelay
-                        player.currentAudioPlaybackDelay = nextDelay * 1000
-                    }
-
-                    playerOptionRow(
-                        title: L10n.t("Subtitle Delay", language: lang),
-                        icon: "captions.bubble.fill",
-                        value: subDelayValueLabel
-                    ) {
-                        let idx = subDelayOptions.firstIndex(of: activeSubtitleDelayMs) ?? 4
-                        let nextDelay = subDelayOptions[(idx + 1) % subDelayOptions.count]
-                        activeSubtitleDelayMs = nextDelay
-                        player.currentVideoSubTitleDelay = nextDelay * 1000
-                    }
-
-                    playerOptionRow(
-                        title: L10n.t("Aspect Ratio", language: lang),
-                        icon: "aspectratio.fill",
-                        value: aspectValueLabel
-                    ) {
-                        let idx = aspectOptions.firstIndex(of: activeAspectRatio) ?? 0
-                        let nextAspect = aspectOptions[(idx + 1) % aspectOptions.count]
-                        activeAspectRatio = nextAspect
-                        syncVideoGeometry()
-                    }
-
-                    if allowsSeeking {
-                        let speedOptions = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-                        playerOptionRow(
-                            title: L10n.t("Playback Speed", language: lang),
-                            icon: "gauge.with.needle",
-                            value: String(format: "%.2g×", activePlaybackSpeed)
-                        ) {
-                            let idx = speedOptions.firstIndex(where: { abs($0 - activePlaybackSpeed) < 0.02 }) ?? 2
-                            let next = speedOptions[(idx + 1) % speedOptions.count]
-                            activePlaybackSpeed = next
-                            player.rate = Float(next)
-                        }
-                    } else if let onRecallLastChannel {
-                        playerOptionRow(
-                            title: L10n.t("Last Channel Recall", language: lang),
-                            icon: "arrow.uturn.backward.circle",
-                            value: L10n.t("Switch", language: lang)
-                        ) {
-                            showingAspectOptions = false
-                            onRecallLastChannel()
-                        }
-                    }
-
-                    if !allowsSeeking {
-                        playerOptionRow(
-                            title: L10n.t("Reset Live", language: lang),
-                            icon: "arrow.clockwise",
-                            value: ""
-                        ) {
-                            showingAspectOptions = false
-                            resetToLiveStream()
-                        }
-                    }
-
-                    playerOptionRow(
-                        title: L10n.t("Playback Doctor", language: lang),
-                        icon: "waveform.path.ecg",
-                        value: L10n.t(showDiagnosticsHUD ? "On" : "Off", language: lang)
-                    ) {
-                        showDiagnosticsHUD.toggle()
-                        if showDiagnosticsHUD { showingAspectOptions = false }
-                    }
-
-                    playerOptionRow(
-                        title: L10n.t("Audio Boost", language: lang),
-                        icon: "speaker.wave.3.fill",
-                        value: "\(activeAudioBoostPercent)%"
-                    ) {
-                        let boostOptions = [100, 125, 150, 175, 200]
-                        let idx = boostOptions.firstIndex(of: activeAudioBoostPercent) ?? 0
-                        let next = boostOptions[(idx + 1) % boostOptions.count]
-                        activeAudioBoostPercent = next
-                        player.audio?.volume = Int32(next)
-                    }
-
-                    if !allowsSeeking {
-                        playerOptionRow(
-                            title: L10n.t("Deinterlace", language: lang),
-                            icon: "lines.measurement.horizontal",
-                            value: L10n.t(activeDeinterlaceMode == "on" ? "On (Yadif 2x)" : (activeDeinterlaceMode == "off" ? "Off" : "Auto"), language: lang)
-                        ) {
-                            let modes = ["auto", "on", "off"]
-                            let idx = modes.firstIndex(of: activeDeinterlaceMode) ?? 0
-                            activeDeinterlaceMode = modes[(idx + 1) % modes.count]
-                            var rt = appSettings
-                            rt.deinterlaceMode = activeDeinterlaceMode
-                            OzVLCPlayerConfig.applyRuntimeSettings(to: player, settings: rt, isLive: true)
-                        }
-                    }
-
-                    playerOptionRow(
-                        title: L10n.t("Decoder Mode", language: lang),
-                        icon: "cpu",
-                        value: L10n.t(forceSoftwareDecoder ? "Software" : "Hardware", language: lang)
-                    ) {
-                        forceSoftwareDecoder.toggle()
-                        showingAspectOptions = false
-                        startPlayback(
-                            startSeconds: allowsSeeking ? currentSeconds : 0,
-                            forceFreshLive: !allowsSeeking
-                        )
-                    }
-
-                    playerOptionRow(
-                        title: L10n.t("External Subtitles", language: lang),
-                        icon: "captions.bubble",
-                        value: L10n.t("Search", language: lang)
-                    ) {
-                        showingAspectOptions = false
-                        showExternalSubtitlesSheet = true
-                    }
-
-                    if siblingVariants.count > 1, let resolveVariantURL {
-                        let currentID = activeVariantItemID ?? playableItemID
-                        let currentLabel = activeVariantLabel
-                            ?? siblingVariants.first(where: { $0.item.id == currentID })?.qualityLabel
-                            ?? "Auto"
-                        playerOptionRow(
-                            title: L10n.t("Source / Quality", language: lang),
-                            icon: "sparkles.tv",
-                            value: "\(currentLabel) (\(siblingVariants.count))"
-                        ) {
-                            let idx = siblingVariants.firstIndex(where: { $0.item.id == currentID }) ?? 0
-                            let next = siblingVariants[(idx + 1) % siblingVariants.count]
-                            if let nextURL = resolveVariantURL(next.item) {
-                                activeVariantItemID = next.item.id
-                                activeVariantOverrideURL = nextURL
-                                activeVariantLabel = next.qualityLabel
-                                failedVariantIDs = []
-                                showingAspectOptions = false
-                                startPlayback(
-                                    startSeconds: allowsSeeking ? currentSeconds : 0,
-                                    forceFreshLive: !allowsSeeking
-                                )
-                            }
-                        }
-                    }
-
-                    if lowDataActive {
-                        let qualityLabel = forceFullQuality
-                            ? L10n.t("Full Quality", language: lang)
-                            : (lowDataQualityLabel.map { L10n.format("Low Data · Playing {1}", $0, language: lang) } ?? L10n.t("Low Data Mode", language: lang))
-                        playerOptionRow(
-                            title: L10n.t("Stream Quality", language: lang),
-                            icon: "leaf.fill",
-                            value: qualityLabel,
-                            valueColor: forceFullQuality ? theme.accent : .green
-                        ) {
-                            forceFullQuality.toggle()
-                            showingAspectOptions = false
-                            startPlayback(
-                                startSeconds: allowsSeeking ? currentSeconds : 0,
-                                forceFreshLive: !allowsSeeking
-                            )
-                        }
-                    }
+    private var optionsPageContent: AnyView {
+        switch optionsSubPage {
+        case .root:
+            return AnyView(optionsRootContent)
+        case .speed:
+            return AnyView(inspectorChecklist(
+                Self.speedOptions.map {
+                    InspectorOption(id: String($0), title: $0 == 1.0 ? "1× · \(L10n.t("Normal", language: lang))" : Self.speedLabel($0))
+                },
+                selectedID: currentSpeedOptionID
+            ) { id in
+                let speed = Double(id) ?? 1.0
+                activePlaybackSpeed = speed
+                player.rate = Float(speed)
+                popOptionsPage()
+            })
+        case .sleep:
+            var options = Self.sleepMinuteOptions.map { minutes in
+                InspectorOption(id: String(minutes), title: minutes == 0 ? L10n.t("Off", language: lang) : "\(minutes) min")
+            }
+            if allowsSeeking {
+                options.append(InspectorOption(id: "end", title: L10n.t(isSeriesPlayback ? "End of Episode" : "End of Movie", language: lang)))
+            }
+            return AnyView(inspectorChecklist(options, selectedID: currentSleepOptionID) { id in
+                if id == "end" {
+                    sleepAtEndOfPlayback = true
+                    sleepSelectedMinutes = 0
+                    sleepRemainingSeconds = nil
+                } else {
+                    let minutes = Int(id) ?? 0
+                    sleepAtEndOfPlayback = false
+                    sleepSelectedMinutes = minutes
+                    sleepRemainingSeconds = minutes > 0 ? minutes * 60 : nil
                 }
-                .padding(.vertical, 6)
+                popOptionsPage()
+            })
+        case .quality:
+            return AnyView(inspectorChecklist(qualityOptions, selectedID: currentQualityOptionID) { id in
+                applyQuality(id)
+            })
+        case .aspect:
+            return AnyView(inspectorChecklist(aspectRatioOptions, selectedID: activeAspectRatio) { id in
+                activeAspectRatio = id
+                syncVideoGeometry()
+                popOptionsPage()
+            })
+        case .boost:
+            return AnyView(inspectorChecklist(
+                Self.boostOptions.map { InspectorOption(id: String($0), title: $0 == 100 ? "100% · \(L10n.t("Normal", language: lang))" : "\($0)%") },
+                selectedID: String(activeAudioBoostPercent)
+            ) { id in
+                let boost = Int(id) ?? 100
+                activeAudioBoostPercent = boost
+                player.audio?.volume = Int32(boost)
+                popOptionsPage()
+            })
+        case .fixPlayback:
+            return AnyView(fixPlaybackContent)
+        case .deinterlace:
+            return AnyView(inspectorChecklist(
+                ["auto", "on", "off"].map { InspectorOption(id: $0, title: deinterlaceLabel($0)) },
+                selectedID: activeDeinterlaceMode
+            ) { id in
+                if id != activeDeinterlaceMode {
+                    activeDeinterlaceMode = id
+                    var runtime = appSettings
+                    runtime.deinterlaceMode = id
+                    runtime.audioBoostPercent = activeAudioBoostPercent
+                    OzVLCPlayerConfig.applyRuntimeSettings(to: player, settings: runtime, isLive: true)
+                }
+                popOptionsPage()
+            })
+        case .decoder:
+            let restarts = L10n.t("Restarts stream", language: lang)
+            return AnyView(inspectorChecklist(
+                [
+                    InspectorOption(id: "auto", title: L10n.t("Automatic", language: lang), subtitle: restarts),
+                    InspectorOption(id: "software", title: L10n.t("Software", language: lang), subtitle: restarts)
+                ],
+                selectedID: forceSoftwareDecoder ? "software" : "auto"
+            ) { id in
+                let wantsSoftware = id == "software"
+                guard wantsSoftware != forceSoftwareDecoder else {
+                    popOptionsPage()
+                    return
+                }
+                forceSoftwareDecoder = wantsSoftware
+                showingAspectOptions = false
+                startPlayback(
+                    startSeconds: allowsSeeking ? currentSeconds : 0,
+                    forceFreshLive: !allowsSeeking
+                )
+            })
+        }
+    }
+
+    private var optionsRootContent: some View {
+        let aspectLabel = aspectRatioOptions.first(where: { $0.id == activeAspectRatio })?.title ?? activeAspectRatio
+        let qualityLabel = qualityOptions.first(where: { $0.id == currentQualityOptionID })?.title
+            ?? L10n.t("Auto", language: lang)
+        let health = playbackHealth
+        return VStack(alignment: .leading, spacing: 10) {
+            if allowsSeeking {
+                inspectorNavRow(
+                    id: PlayerOptionsSubPage.speed.rawValue,
+                    title: L10n.t("Playback Speed", language: lang),
+                    icon: "gauge.with.needle",
+                    value: Self.speedLabel(activePlaybackSpeed)
+                ) {
+                    openOptionsPage(.speed, focus: "opt.\(currentSpeedOptionID)")
+                }
+            }
+
+            inspectorNavRow(
+                id: PlayerOptionsSubPage.sleep.rawValue,
+                title: L10n.t("Sleep Timer", language: lang),
+                icon: "moon.zzz.fill",
+                value: sleepValueLabel
+            ) {
+                openOptionsPage(.sleep, focus: "opt.\(currentSleepOptionID)")
+            }
+
+            if showsQualityRow {
+                inspectorNavRow(
+                    id: PlayerOptionsSubPage.quality.rawValue,
+                    title: L10n.t("Quality", language: lang),
+                    icon: "sparkles.tv",
+                    value: qualityLabel,
+                    valueColor: currentQualityOptionID == "dataSaver" ? .green : nil
+                ) {
+                    openOptionsPage(.quality, focus: "opt.\(currentQualityOptionID)")
+                }
+            }
+
+            inspectorNavRow(
+                id: PlayerOptionsSubPage.aspect.rawValue,
+                title: L10n.t("Aspect Ratio", language: lang),
+                icon: "aspectratio.fill",
+                value: aspectLabel
+            ) {
+                openOptionsPage(.aspect, focus: "opt.\(activeAspectRatio)")
+            }
+
+            inspectorNavRow(
+                id: PlayerOptionsSubPage.boost.rawValue,
+                title: L10n.t("Volume Boost", language: lang),
+                icon: "speaker.wave.3.fill",
+                value: "\(activeAudioBoostPercent)%"
+            ) {
+                openOptionsPage(.boost, focus: "opt.\(activeAudioBoostPercent)")
+            }
+
+            inspectorNavRow(
+                id: PlayerOptionsSubPage.fixPlayback.rawValue,
+                title: L10n.t("Fix Playback", language: lang),
+                icon: "stethoscope",
+                value: health.short,
+                valueColor: health.color
+            ) {
+                openOptionsPage(.fixPlayback, focus: allowsSeeking ? "decoder" : "restart")
+            }
+
+            Text(L10n.t("Changes apply until you close the player.", language: lang))
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(.white.opacity(0.50))
+                .padding(.top, 10)
+                .padding(.horizontal, 4)
+        }
+    }
+
+    private var fixPlaybackContent: some View {
+        let health = playbackHealth
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: health.icon)
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(health.color)
+                Text(health.detail)
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(health.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .accessibilityElement(children: .combine)
+            .padding(.bottom, 4)
+
+            if !allowsSeeking {
+                inspectorNavRow(
+                    id: "restart",
+                    title: L10n.t("Restart Stream", language: lang),
+                    icon: "arrow.clockwise",
+                    showsChevron: false
+                ) {
+                    showingAspectOptions = false
+                    resetToLiveStream()
+                }
+
+                inspectorNavRow(
+                    id: PlayerOptionsSubPage.deinterlace.rawValue,
+                    title: L10n.t("Deinterlace", language: lang),
+                    icon: "lines.measurement.horizontal",
+                    value: deinterlaceLabel(activeDeinterlaceMode)
+                ) {
+                    openOptionsPage(.deinterlace, focus: "opt.\(activeDeinterlaceMode)")
+                }
+            }
+
+            inspectorNavRow(
+                id: PlayerOptionsSubPage.decoder.rawValue,
+                title: L10n.t("Decoder", language: lang),
+                icon: "cpu",
+                value: L10n.t(forceSoftwareDecoder ? "Software" : "Automatic", language: lang),
+                subtitle: L10n.t("Restarts stream", language: lang)
+            ) {
+                openOptionsPage(.decoder, focus: forceSoftwareDecoder ? "opt.software" : "opt.auto")
+            }
+
+            inspectorToggleRow(
+                id: "diagnostics",
+                title: L10n.t("Stream Diagnostics", language: lang),
+                icon: "waveform.path.ecg",
+                isOn: showDiagnosticsHUD
+            ) {
+                showDiagnosticsHUD.toggle()
             }
         }
     }
 
-    private func playerOptionRow(
+    // MARK: CC inspector
+
+    private func popTrackPage() {
+        guard trackSubPage != .root else {
+            showingTrackOptions = false
+            return
+        }
+        let origin = trackSubPage.rawValue
+        withAnimation(.easeInOut(duration: 0.16)) {
+            trackSubPage = .root
+        }
+        focusInspectorRow(origin)
+    }
+
+    private func openTrackPage(_ page: TrackOptionsSubPage) {
+        withAnimation(.easeInOut(duration: 0.16)) {
+            trackSubPage = page
+        }
+        focusInspectorRow("\(page.rawValue).reset")
+    }
+
+    private func selectAudioTrack(_ index: Int, name: String) {
+        guard index < player.audioTracks.count else { return }
+        player.audioTracks[index].isSelectedExclusively = true
+        selectedAudioIndex = index
+        if appSettings.rememberTrackLanguages, let code = TrackLanguageMatcher.inferLanguageCode(from: name) {
+            rememberPreferredTrackLanguages(audio: code, subtitle: nil)
+        }
+    }
+
+    /// Routes remembered languages through the owner so its in-memory settings stay current; falls back to the store.
+    private func rememberPreferredTrackLanguages(audio: String?, subtitle: String?) {
+        if let onUpdatePreferredTrackLanguages {
+            onUpdatePreferredTrackLanguages(audio, subtitle)
+            return
+        }
+        var updated = AppSettingsStore.load()
+        if let audio { updated.preferredAudioLanguage = audio }
+        if let subtitle { updated.preferredSubtitleLanguage = subtitle }
+        AppSettingsStore.save(updated)
+    }
+
+    private func selectSubtitleTrack(_ index: Int?, name: String?) {
+        if let index {
+            guard index < player.textTracks.count else { return }
+            player.textTracks[index].isSelectedExclusively = true
+            selectedSubtitleIndex = index
+            if appSettings.rememberTrackLanguages, let name, let code = TrackLanguageMatcher.inferLanguageCode(from: name) {
+                rememberPreferredTrackLanguages(audio: nil, subtitle: code)
+            }
+        } else {
+            player.deselectAllTextTracks()
+            selectedSubtitleIndex = nil
+            if appSettings.rememberTrackLanguages {
+                rememberPreferredTrackLanguages(audio: nil, subtitle: "off")
+            }
+        }
+    }
+
+    private func setAudioDelay(_ ms: Int) {
+        activeAudioDelayMs = min(max(ms, -2000), 2000)
+        player.currentAudioPlaybackDelay = activeAudioDelayMs * 1000
+    }
+
+    private func setSubtitleDelay(_ ms: Int) {
+        activeSubtitleDelayMs = min(max(ms, -5000), 5000)
+        player.currentVideoSubTitleDelay = activeSubtitleDelayMs * 1000
+    }
+
+    private var tvTrackOptionsSheet: some View {
+        let title: String = switch trackSubPage {
+        case .root: L10n.t("Audio & Subtitles", language: lang)
+        case .audioSync: L10n.t("Audio Sync", language: lang)
+        case .subtitleSync: L10n.t("Subtitle Sync", language: lang)
+        }
+        return OzTVModalShell(
+            style: .inspector(width: 660),
+            title: title,
+            subtitle: trackSubPage == .root ? nil : L10n.t("Audio & Subtitles", language: lang),
+            onClose: { popTrackPage() }
+        ) {
+            ScrollView(.vertical) {
+                trackPageContent
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+        .accessibilityIdentifier("tv.player.tracks")
+    }
+
+    private var trackPageContent: AnyView {
+        switch trackSubPage {
+        case .root:
+            return AnyView(trackRootContent)
+        case .audioSync:
+            return AnyView(syncAdjuster(
+                idPrefix: TrackOptionsSubPage.audioSync.rawValue,
+                valueMs: activeAudioDelayMs,
+                limitMs: 2000,
+                smallStep: 50,
+                largeStep: 250,
+                caption: L10n.t("Positive values delay the audio. Use this when speech doesn't match lips.", language: lang),
+                apply: setAudioDelay
+            ))
+        case .subtitleSync:
+            return AnyView(syncAdjuster(
+                idPrefix: TrackOptionsSubPage.subtitleSync.rawValue,
+                valueMs: activeSubtitleDelayMs,
+                limitMs: 5000,
+                smallStep: 100,
+                largeStep: 500,
+                caption: L10n.t("Positive values show subtitles later. Use this when captions appear too early.", language: lang),
+                apply: setSubtitleDelay
+            ))
+        }
+    }
+
+    private var trackRootContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            inspectorSectionHeader(L10n.t("Audio Track", language: lang))
+            if audioTrackNames.isEmpty {
+                inspectorEmptyNote(L10n.t("No audio tracks reported by this stream yet.", language: lang))
+            }
+            ForEach(Array(audioTrackNames.enumerated()), id: \.offset) { index, name in
+                inspectorCheckRow(id: "audio.\(index)", title: name, isSelected: selectedAudioIndex == index) {
+                    selectAudioTrack(index, name: name)
+                }
+            }
+
+            inspectorSectionHeader(L10n.t("Subtitles", language: lang))
+                .padding(.top, 10)
+            inspectorCheckRow(id: "sub.off", title: L10n.t("Off", language: lang), isSelected: selectedSubtitleIndex == nil) {
+                selectSubtitleTrack(nil, name: nil)
+            }
+            ForEach(Array(subtitleTrackNames.enumerated()), id: \.offset) { index, name in
+                inspectorCheckRow(id: "sub.\(index)", title: name, isSelected: selectedSubtitleIndex == index) {
+                    selectSubtitleTrack(index, name: name)
+                }
+            }
+
+            inspectorSectionHeader(L10n.t("Sync", language: lang))
+                .padding(.top, 10)
+            inspectorNavRow(
+                id: TrackOptionsSubPage.audioSync.rawValue,
+                title: L10n.t("Audio Sync", language: lang),
+                icon: "waveform",
+                value: Self.signedMs(activeAudioDelayMs)
+            ) {
+                openTrackPage(.audioSync)
+            }
+            inspectorNavRow(
+                id: TrackOptionsSubPage.subtitleSync.rawValue,
+                title: L10n.t("Subtitle Sync", language: lang),
+                icon: "captions.bubble",
+                value: Self.signedMs(activeSubtitleDelayMs)
+            ) {
+                openTrackPage(.subtitleSync)
+            }
+
+            inspectorNavRow(
+                id: "findSubtitles",
+                title: L10n.t("Find Subtitles Online…", language: lang),
+                icon: "magnifyingglass",
+                showsChevron: false
+            ) {
+                showExternalSubtitlesSheet = true
+                showingTrackOptions = false
+            }
+            .padding(.top, 10)
+        }
+    }
+
+    private func syncAdjuster(
+        idPrefix: String,
+        valueMs: Int,
+        limitMs: Int,
+        smallStep: Int,
+        largeStep: Int,
+        caption: String,
+        apply: @escaping (Int) -> Void
+    ) -> some View {
+        VStack(spacing: 22) {
+            VStack(spacing: 6) {
+                Text(Self.signedMs(valueMs))
+                    .font(.system(size: 76, weight: .heavy, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(valueMs == 0 ? .white : theme.accent)
+                    .contentTransition(.numericText())
+                    .animation(.easeOut(duration: 0.12), value: valueMs)
+                Text("±\(limitMs) ms")
+                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 18)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .accessibilityElement(children: .combine)
+
+            HStack(spacing: 8) {
+                syncStepButton(id: "\(idPrefix).-\(largeStep)", label: "−\(largeStep)", width: 80) {
+                    apply(valueMs - largeStep)
+                }
+                syncStepButton(id: "\(idPrefix).-\(smallStep)", label: "−\(smallStep)", width: 80) {
+                    apply(valueMs - smallStep)
+                }
+                syncStepButton(id: "\(idPrefix).reset", label: L10n.t("Reset (0 ms)", language: lang), width: 144) {
+                    apply(0)
+                }
+                syncStepButton(id: "\(idPrefix).+\(smallStep)", label: "+\(smallStep)", width: 80) {
+                    apply(valueMs + smallStep)
+                }
+                syncStepButton(id: "\(idPrefix).+\(largeStep)", label: "+\(largeStep)", width: 80) {
+                    apply(valueMs + largeStep)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .environment(\.layoutDirection, .leftToRight)
+            .focusSection()
+
+            Text(caption)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(.white.opacity(0.58))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(.top, 6)
+    }
+
+    private func syncStepButton(id: String, label: String, width: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(width: width)
+        }
+        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 8, verticalPadding: 14, focusScale: 1.06))
+        .focused($focusedInspectorRow, equals: id)
+        .accessibilityIdentifier("tv.player.tracks.\(id)")
+    }
+
+    // MARK: Inspector rows
+
+    private func inspectorSectionHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 18, weight: .heavy, design: .rounded))
+            .tracking(lang.isRTL ? 0 : 1.2)
+            .foregroundStyle(theme.accent)
+            .padding(.horizontal, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func inspectorEmptyNote(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 20, weight: .medium))
+            .foregroundStyle(.white.opacity(0.50))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+    }
+
+    private func inspectorChecklist(
+        _ options: [InspectorOption],
+        selectedID: String?,
+        onSelect: @escaping (String) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(options) { option in
+                inspectorCheckRow(
+                    id: "opt.\(option.id)",
+                    title: option.title,
+                    subtitle: option.subtitle,
+                    isSelected: option.id == selectedID
+                ) {
+                    onSelect(option.id)
+                }
+            }
+        }
+    }
+
+    private func inspectorCheckRow(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(theme.accent)
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 24, weight: isSelected ? .bold : .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 16, verticalPadding: 12, focusScale: 1.015))
+        .focused($focusedInspectorRow, equals: id)
+        .accessibilityIdentifier("tv.player.inspector.\(id)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func inspectorNavRow(
+        id: String,
         title: String,
         icon: String,
-        value: String,
+        value: String = "",
         valueColor: Color? = nil,
+        subtitle: String? = nil,
+        showsChevron: Bool = true,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Label(title, systemImage: icon)
-                    .font(.system(size: 24, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                Image(systemName: icon)
+                    .font(.system(size: 23, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 24, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.52))
+                            .lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 10)
-                Text(value)
-                    .font(.system(size: 23, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(valueColor ?? theme.accent)
-                    .lineLimit(1)
+                if !value.isEmpty {
+                    Text(value)
+                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(valueColor ?? .white.opacity(0.72))
+                        .lineLimit(1)
+                }
+                if showsChevron {
+                    Image(systemName: "chevron.forward")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.45))
+                }
             }
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 13, focusScale: 1.015))
+        .focused($focusedInspectorRow, equals: id)
+        .accessibilityIdentifier("tv.player.inspector.\(id)")
+    }
+
+    private func inspectorToggleRow(
+        id: String,
+        title: String,
+        icon: String,
+        isOn: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 23, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 32)
+                Text(title)
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 10)
+                Text(L10n.t(isOn ? "On" : "Off", language: lang))
+                    .font(.system(size: 21, weight: .bold, design: .rounded))
+                    .foregroundStyle(isOn ? Color.black.opacity(0.85) : .white.opacity(0.70))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(isOn ? theme.accent : Color.white.opacity(0.12)))
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(OzButtonStyle(variant: .secondary, cornerRadius: 14, horizontalPadding: 18, verticalPadding: 13, focusScale: 1.015))
+        .focused($focusedInspectorRow, equals: id)
+        .accessibilityIdentifier("tv.player.inspector.\(id)")
+        .accessibilityValue(L10n.t(isOn ? "On" : "Off", language: lang))
     }
 
     private func bottomQueueShelf(onSelect: @escaping (StreamItem) -> Void) -> some View {

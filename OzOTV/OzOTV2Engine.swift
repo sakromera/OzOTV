@@ -883,7 +883,7 @@ nonisolated enum OzMatchAndClockEngine {
             }
             if let mins = runtimeMinutes, mins >= 10 {
                 let full = Double(mins) * 60.0
-                if let prog = progressFraction, prog > 0.02, prog < 0.96 {
+                if let prog = progressFraction, prog > 0.02, prog < WatchHistoryEntry.completionThreshold {
                     return max(60, full * (1.0 - prog))
                 }
                 return full
@@ -2199,20 +2199,6 @@ nonisolated struct MatchdaySchedule: Sendable {
     var replays: [Feed] = []
 
     var isEmpty: Bool { live.isEmpty && upcoming.isEmpty && replays.isEmpty }
-
-    func wallChannels(providerLimit: Int) -> [StreamItem] {
-        guard providerLimit >= 2 else { return [] }
-        var used: Set<String> = []
-        var channels: [StreamItem] = []
-        for event in live {
-            if let feed = event.feeds.first(where: { !used.contains($0.channel.id) }) {
-                used.insert(feed.channel.id)
-                channels.append(feed.channel)
-            }
-            if channels.count >= min(providerLimit, 4) { break }
-        }
-        return channels.count >= 2 ? channels : []
-    }
 
     static func build(from schedules: [ChannelSchedule], now: Date = .now) -> Self {
         let horizon = now.addingTimeInterval(24 * 3600)

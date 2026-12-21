@@ -1,0 +1,70 @@
+name: UI Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: UI test platform to run
+        type: choice
+        options: [tvos, ios, all]
+        default: all
+  pull_request:
+    paths:
+      - 'OzOTV/**'
+      - 'OzOTViOS/**'
+      - 'OzOTVUITests/**'
+      - 'OzOTViOSUITests/**'
+      - 'Tests/**'
+      - 'OzOTV Project.xcodeproj/**'
+
+concurrency:
+  group: ui-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+# `project.xcproj` (Xcode 27 JSON format) requires Xcode 27+ and tvOS 26 / iOS 18+ simulators.
+# Set repository variable `MACOS_XCODE27_RUNNER` once a hosted macOS runner ships Xcode 27+,
+# or run UI jobs on a self-hosted macOS runner with Xcode 27+ installed.
+jobs:
+  unit-tests:
+    name: Unit tests
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash Tests/run.sh
+
+  tvos-ui-tests:
+    name: tvOS UI tests
+    needs: unit-tests
+    if: github.event_name == 'pull_request' || inputs.platform == 'tvos' || inputs.platform == 'all'
+    runs-on: ${{ vars.MACOS_XCODE27_RUNNER || 'self-hosted' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version
+      - run: bash Tests/run_ui.sh --tvos
+      - name: Upload result bundle
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tvos-xcresult
+          path: /tmp/ozotv-xcresult
+          if-no-files-found: ignore
+
+  ios-ui-tests:
+    name: iOS UI tests
+    needs: unit-tests
+    if: github.event_name == 'pull_request' || inputs.platform == 'ios' || inputs.platform == 'all'
+    runs-on: ${{ vars.MACOS_XCODE27_RUNNER || 'self-hosted' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version
+      - run: bash Tests/run_ui.sh --ios
+      - name: Upload result bundle
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcresult
+          path: /tmp/ozotv-xcresult
+          if-no-files-found: ignore

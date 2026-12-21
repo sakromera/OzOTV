@@ -1,3 +1,4 @@
+import Compression
 import CryptoKit
 import Foundation
 import zlib
@@ -2705,9 +2706,11 @@ nonisolated enum OzSyncFrameCodec {
     static let magicBytes: [UInt8] = [0x4F, 0x5A, 0x53, 0x46] // "OZSF"
     static let headerLength = 8
     static let maxFrameBytes = 4 * 1024 * 1024
+    static let maxDecompressedBytes = 16 * 1024 * 1024
 
     static func encode(_ rawPayload: Data) -> Data? {
-        guard let compressed = try? (rawPayload as NSData).compressed(using: .zlib) as Data,
+        guard rawPayload.count <= maxDecompressedBytes,
+              let compressed = try? (rawPayload as NSData).compressed(using: .zlib) as Data,
               compressed.count <= maxFrameBytes else {
             return nil
         }
@@ -2738,8 +2741,63 @@ nonisolated enum OzSyncFrameCodec {
         }
         let start = frame.startIndex.advanced(by: headerLength)
         let end = frame.startIndex.advanced(by: totalLen)
-        let compressed = frame[start..<end]
-        return try? (Data(compressed) as NSData).decompressed(using: .zlib) as Data
+        let compressed = Data(frame[start..<end])
+        return decompressBoundedZlib(compressed, maxOutputBytes: maxDecompressedBytes)
+    }
+
+    /// Streams `COMPRESSION_ZLIB` decompression with a hard output cap so a malicious 4 MB zlib bomb cannot OOM the device.
+    private static func decompressBoundedZlib(_ compressed: Data, maxOutputBytes: Int) -> Data? {
+        guard !compressed.isEmpty else { return nil }
+        let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        let dummySrc = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer {
+            dummyDst.deallocate()
+            dummySrc.deallocate()
+        }
+        var stream = compression_stream(
+            dst_ptr: dummyDst,
+            dst_size: 0,
+            src_ptr: UnsafePointer(dummySrc),
+            src_size: 0,
+            state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) != COMPRESSION_STATUS_ERROR else {
+            return nil
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        let chunkSize = 64 * 1024
+        var chunk = [UInt8](repeating: 0, count: chunkSize)
+        var output = Data()
+
+        return compressed.withUnsafeBytes { rawSrc -> Data? in
+            guard let base = rawSrc.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            stream.src_ptr = base
+            stream.src_size = compressed.count
+
+            while true {
+                let status: compression_status = chunk.withUnsafeMutableBufferPointer { dstBuf in
+                    stream.dst_ptr = dstBuf.baseAddress!
+                    stream.dst_size = chunkSize
+                    return compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                }
+                let produced = chunkSize - stream.dst_size
+                if produced > 0 {
+                    if output.count + produced > maxOutputBytes {
+                        return nil
+                    }
+                    output.append(chunk, count: produced)
+                }
+                switch status {
+                case COMPRESSION_STATUS_OK:
+                    continue
+                case COMPRESSION_STATUS_END:
+                    return output
+                default:
+                    return nil
+                }
+            }
+        }
     }
 }
 
@@ -3237,7 +3295,7 @@ nonisolated enum StreamDiagnosticsFormatter {
     }
 }
 
-// MARK: - Multi-View Layout
+// MARK: - Live Rewind Prototype
 
 // Prototype for authorized, unencrypted MPEG-TS samples. Not connected to provider playback.
 nonisolated struct LiveRewindPrototype {
@@ -3312,36 +3370,6 @@ nonisolated struct LiveRewindPrototype {
         }
         lines.append("#EXT-X-ENDLIST")
         return Clip(segments: segments, playlist: lines.joined(separator: "\n") + "\n")
-    }
-}
-
-nonisolated enum MultiViewLayout: String, CaseIterable, Identifiable, Codable, Sendable {
-    case sideBySide = "2 Channels"
-    case mainPlusTwo = "1 + 2"
-    case quad = "2×2 Quad"
-
-    var id: String { rawValue }
-
-    static func forChannelCount(_ count: Int) -> Self {
-        if count >= 4 { return .quad }
-        return count == 3 ? .mainPlusTwo : .sideBySide
-    }
-
-    var slotCount: Int {
-        switch self {
-        case .sideBySide: return 2
-        case .mainPlusTwo: return 3
-        case .quad: return 4
-        }
-    }
-
-    func playableSlotCount(providerLimit: Int?) -> Int {
-        guard let providerLimit, providerLimit > 0 else { return slotCount }
-        return min(providerLimit, slotCount)
-    }
-
-    func limited(to providerLimit: Int?) -> Self {
-        Self.forChannelCount(playableSlotCount(providerLimit: providerLimit))
     }
 }
 

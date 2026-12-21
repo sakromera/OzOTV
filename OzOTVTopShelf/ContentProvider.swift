@@ -7,29 +7,19 @@ final class ContentProvider: TVTopShelfContentProvider {
         Self.cleanupLegacyCacheFiles()
 
         let snapshot = SharedTopShelfStore.load()
-        let language = (snapshot?.languageCode.flatMap(AppLanguage.init(rawValue:)) ?? .system).resolved()
-        let style = snapshot?.style ?? "poster"
-        let isKids = snapshot?.isKidsProfile ?? false
-        let showSmartRecs = snapshot?.showSmartRecommendations ?? false
-        let showTVGuide = snapshot?.showTVGuide ?? false
-        let rawEntries = Array((snapshot?.items ?? []).prefix(24))
+        // While the library is still loading or has no verified ready snapshot, return `nil` so tvOS
+        // HeadBoard displays the crisp static OzOTV Top Shelf logo (`Top Shelf Image Wide`) cleanly.
+        guard let snapshot, snapshot.isLibraryReady == true else {
+            return nil
+        }
+        let language = (snapshot.languageCode.flatMap(AppLanguage.init(rawValue:)) ?? .system).resolved()
+        let style = snapshot.style ?? "poster"
+        let isKids = snapshot.isKidsProfile ?? false
+        let showSmartRecs = snapshot.showSmartRecommendations ?? false
+        let showTVGuide = snapshot.showTVGuide ?? false
+        let rawEntries = Array(snapshot.items.prefix(24))
 
-        // tvOS HeadBoard enforces ATS (HTTPS) for remote images and reads local files only from Bundle.main.
-        let bundledFallbackURL = Bundle.main.url(forResource: "TopShelfWelcome", withExtension: "jpg")
-        let bundledLiveFallbackURL = Bundle.main.url(forResource: "TopShelfLiveFallback", withExtension: "jpg") ?? bundledFallbackURL
-
-        // Empty / First-Run state: render crisp branded Quick Jump cards only when personal shelves are empty
-        if rawEntries.isEmpty {
-            if let quickSection = Self.makeQuickJumpCollection(
-                language: language,
-                isKids: isKids,
-                showSmartRecs: showSmartRecs,
-                showTVGuide: showTVGuide,
-                fallbackURL: bundledFallbackURL,
-                liveFallbackURL: bundledLiveFallbackURL
-            ) {
-                return TVTopShelfSectionedContent(sections: [quickSection])
-            }
+        guard !rawEntries.isEmpty else {
             return nil
         }
 
@@ -45,30 +35,17 @@ final class ContentProvider: TVTopShelfContentProvider {
                 isKids: isKids,
                 showSmartRecs: showSmartRecs,
                 showTVGuide: showTVGuide,
-                fallbackURL: bundledFallbackURL,
-                liveFallbackURL: bundledLiveFallbackURL
+                fallbackURL: nil,
+                liveFallbackURL: nil
             )
         }
 
-        if let carousel = Self.makeCinematicSpotlightContent(
+        return Self.makeCinematicSpotlightContent(
             entries: entries,
             language: language,
             showSmartRecs: showSmartRecs,
-            fallbackURL: bundledFallbackURL
-        ) {
-            return carousel
-        }
-        if let quickSection = Self.makeQuickJumpCollection(
-            language: language,
-            isKids: isKids,
-            showSmartRecs: showSmartRecs,
-            showTVGuide: showTVGuide,
-            fallbackURL: bundledFallbackURL,
-            liveFallbackURL: bundledLiveFallbackURL
-        ) {
-            return TVTopShelfSectionedContent(sections: [quickSection])
-        }
-        return nil
+            fallbackURL: nil
+        )
     }
 
     // MARK: - Mode 1 (Default): "Up Next Shelf" — Fixed Activity-First Sectioned Shelf (Uniform `.poster` Cards)
@@ -84,7 +61,7 @@ final class ContentProvider: TVTopShelfContentProvider {
     ) -> TVTopShelfSectionedContent? {
         var sections: [TVTopShelfItemCollection<TVTopShelfSectionedItem>] = []
 
-        // 1. Up Next (Continue Watching + New Episodes)
+        // 1. Up Next (Continue Watching + New Episodes) — only render cards with verified HTTPS posters
         let upNext = entries.filter { ($0.group ?? "") == "continue" && $0.isLive != true }
         if let col = makeCollection(
             sectionKey: "upnext",
@@ -92,7 +69,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             entries: upNext,
             shape: .poster,
             preferBackdrop: false,
-            filterToHTTPSWhenPossible: false,
+            filterToHTTPSWhenPossible: true,
             fallbackURL: fallbackURL
         ) {
             sections.append(col)
@@ -106,13 +83,13 @@ final class ContentProvider: TVTopShelfContentProvider {
             entries: liveNow,
             shape: .square,
             preferBackdrop: false,
-            filterToHTTPSWhenPossible: false,
+            filterToHTTPSWhenPossible: true,
             fallbackURL: liveFallbackURL
         ) {
             sections.append(col)
         }
 
-        // 3. My List (merged Watch Later + non-live Favourites, deduped preserving order — never drop saved items lacking HTTPS art)
+        // 3. My List (merged Watch Later + non-live Favourites, deduped preserving order — only render cards with verified HTTPS posters)
         var seenMyList: Set<String> = []
         let myList = entries.filter { entry in
             let g = entry.group ?? ""
@@ -125,7 +102,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             entries: myList,
             shape: .poster,
             preferBackdrop: false,
-            filterToHTTPSWhenPossible: false,
+            filterToHTTPSWhenPossible: true,
             fallbackURL: fallbackURL
         ) {
             sections.append(col)
@@ -150,19 +127,7 @@ final class ContentProvider: TVTopShelfContentProvider {
             }
         }
 
-        // 5. Quick Jump only when personal shelves are empty
-        if sections.isEmpty,
-           let quickCol = makeQuickJumpCollection(
-               language: language,
-               isKids: isKids,
-               showSmartRecs: showSmartRecs,
-               showTVGuide: showTVGuide,
-               fallbackURL: fallbackURL,
-               liveFallbackURL: liveFallbackURL
-           ) {
-            sections.append(quickCol)
-        }
-
+        // If no verified HTTPS shelf cards are ready, return `nil` so tvOS renders the static OzOTV Top Shelf logo cleanly.
         guard !sections.isEmpty else { return nil }
         return TVTopShelfSectionedContent(sections: sections)
     }
@@ -385,7 +350,8 @@ final class ContentProvider: TVTopShelfContentProvider {
             TopShelfEntry.headBoardSafeImageURL($0.backdropURL) != nil
                 || TopShelfEntry.headBoardSafeImageURL($0.artworkURL) != nil
         }
-        let chosenSlides = Array((httpsSlides.isEmpty ? dedupedOrdered : httpsSlides).prefix(7))
+        guard !httpsSlides.isEmpty else { return nil }
+        let chosenSlides = Array(httpsSlides.prefix(7))
 
         var carouselItems: [TVTopShelfCarouselItem] = []
         for entry in chosenSlides {

@@ -27,6 +27,7 @@ When you use iPhone QR setup or local Wi-Fi transfer to configure an Apple TV, O
 ## 5. Third-Party Services & Streams
 - **Your Configured Provider:** Live TV, Movies, Series, and EPG requests are sent directly from your device to the Xtream-compatible server you configure. Your use of that server is subject to your provider's privacy policy.
 - **Public Metadata & Channel Logos:** To enrich title details and channel logos, OzOTV may send non-personal title or channel names to public metadata endpoints (such as Wikipedia, IMDb suggestion lookup, Screenwise, and `iptv-org` channel/logo lists). No user accounts, credentials, or device identifiers are sent.
+- **Optional Trakt.tv Scrobbling:** If you explicitly connect a Trakt.tv account in Settings, OzOTV sends watched movie/episode titles, IDs, and playback progress directly to Trakt using your Trakt account token. Disconnecting Trakt stops all reporting immediately.
 - **Demo Streams:** If you choose **Try Demo Streams**, playback connects directly to public Apple HLS test streams and Blender Foundation open-source demo media hosts.
 
 ## 6. Children's Privacy

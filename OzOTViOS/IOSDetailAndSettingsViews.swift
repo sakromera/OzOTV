@@ -135,18 +135,21 @@ struct IOSArtworkImage: View {
 }
 
 struct IOSCategoryCard: View {
+    @Environment(\.appLanguage) private var lang
     @Environment(\.ozTheme) private var theme
     let category: ProviderCategory
     let section: LibrarySection
     let summary: CategoryPreviewSummary?
     let isHidden: Bool
 
+    private static let pageNavy = Color(red: 0.035, green: 0.045, blue: 0.075)
+
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [Color(red: 0.10, green: 0.14, blue: 0.22), Color(red: 0.05, green: 0.08, blue: 0.13)],
+                        colors: [Color(red: 0.09, green: 0.13, blue: 0.21), Self.pageNavy],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -166,11 +169,15 @@ struct IOSCategoryCard: View {
                         .clipped()
                     }
                 }
-                .opacity(section == .live ? 0.55 : 0.72)
+                .opacity(section == .live ? 0.55 : 0.78)
             }
 
             LinearGradient(
-                colors: [.clear, .black.opacity(0.86)],
+                stops: [
+                    .init(color: .clear, location: 0.18),
+                    .init(color: Self.pageNavy.opacity(0.72), location: 0.62),
+                    .init(color: Self.pageNavy.opacity(0.96), location: 1.0)
+                ],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -188,14 +195,14 @@ struct IOSCategoryCard: View {
                     }
                 }
                 if let count = summary?.itemCount {
-                    Text("\(count)")
+                    Text(L10n.format(section == .live ? "{1} channels" : "{1} titles", count.formatted(), language: lang))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(theme.accent)
                 }
             }
             .padding(10)
         }
-        .frame(height: 112)
+        .frame(height: 118)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -235,6 +242,9 @@ struct IOSMovieDetailView: View {
     }
     private var isFavourite: Bool {
         userStore.isFavourite(movie, in: .movies)
+    }
+    private var isWaitingForRating: Bool {
+        isLoading && userStore.effectiveMaxMovieRating(settings: appSettings) != "all"
     }
     private var isRestricted: Bool {
         let effectiveMax = userStore.effectiveMaxMovieRating(settings: appSettings)
@@ -306,6 +316,7 @@ struct IOSMovieDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(theme.accent)
                     .foregroundStyle(.black)
+                    .disabled(isWaitingForRating)
 
                     HStack(spacing: 10) {
                         if canResume {
@@ -316,6 +327,7 @@ struct IOSMovieDetailView: View {
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
+                            .disabled(isWaitingForRating)
                         }
 
                         Button {
@@ -517,6 +529,7 @@ struct IOSMovieDetailView: View {
     }
 
     private func attemptPlay(startFromBeginning: Bool) {
+        guard !isWaitingForRating else { return }
         let override: Double? = startFromBeginning ? 0 : nil
         if isRestricted {
             onRequirePIN { onPlay(movie, queue, override) }
@@ -731,7 +744,7 @@ struct IOSSeriesDetailView: View {
                     LazyVStack(spacing: 12) {
                         ForEach(Array(episodesInSeason.enumerated()), id: \.element.id) { epIdx, ep in
                             let isCurrentSaved = savedEntry?.episode?.id == ep.id
-                            let isCompleted = isCurrentSaved && (savedEntry?.isCompleted == true)
+                            let isCompleted = savedEntry?.isEpisodeWatched(ep.id) == true
                             let epDownloaded = downloadManager.downloadedItem(section: .series, itemID: ep.id)
                             let epJob = downloadManager.activeJob(section: .series, itemID: ep.id)
                             HStack(spacing: 10) {
@@ -791,7 +804,11 @@ struct IOSSeriesDetailView: View {
                                                 .foregroundStyle(.white)
                                                 .lineLimit(2)
                                                 .multilineTextAlignment(.leading)
-                                            if let epDownloaded {
+                                            if isCompleted {
+                                                Label(t("Watched"), systemImage: "checkmark.circle.fill")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(.green)
+                                            } else if let epDownloaded {
                                                 Text("\(t("Offline")) · \(epDownloaded.formattedSize)")
                                                     .font(.caption2.weight(.semibold))
                                                     .foregroundStyle(.green)
@@ -1002,6 +1019,14 @@ struct IOSSeriesDetailView: View {
 // MARK: - Provider Setup Sheet (with Nearby Apple TV Wi-Fi Import)
 
 struct IOSProviderSheet: View {
+    struct ActiveStats {
+        let liveCount: Int
+        let moviesCount: Int
+        let seriesCount: Int
+        let maxConnections: Int?
+        let lastSyncedAt: Date?
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appLanguage) private var lang
     @Environment(\.ozTheme) private var theme
@@ -1010,6 +1035,7 @@ struct IOSProviderSheet: View {
     let initialSync: Bool
     let lanSync: NearbyProviderSync
     var isDemoMode = false
+    var activeStats: ActiveStats? = nil
     let onTryDemo: (() -> Void)?
     let onRemoveProvider: (SavedProviderProfile, Bool) -> Void
     let onSave: (SavedProviderRequest, Bool) async -> SavedProviderIssue?
@@ -1025,6 +1051,10 @@ struct IOSProviderSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if draft == nil, !isDemoMode, initialCredentials.isComplete, let stats = activeStats {
+                        activeProviderStatsCard(stats)
+                    }
+
                     SavedProvidersPanel(
                         draft: $draft,
                         saving: $saving,
@@ -1094,6 +1124,65 @@ struct IOSProviderSheet: View {
         .interactiveDismissDisabled(saving)
     }
 
+    private func activeProviderStatsCard(_ stats: ActiveStats) -> some View {
+        let fourthLabel = stats.maxConnections != nil ? t("Stream Limit") : t("Last Synced")
+        let fourthValue: String = {
+            if let maxConn = stats.maxConnections {
+                return "\(maxConn) \(maxConn == 1 ? t("stream") : t("streams"))"
+            }
+            if let synced = stats.lastSyncedAt {
+                return synced.formatted(date: .omitted, time: .shortened)
+            }
+            return t("Connected")
+        }()
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(t("Active Library"), systemImage: "checkmark.seal.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(theme.accent)
+                Spacer()
+                Text(initialCredentials.sourceType == .m3u ? "M3U" : "Xtream")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+            }
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                statTile(t("Live TV"), stats.liveCount.formatted(), icon: "dot.radiowaves.left.and.right")
+                statTile(t("Movies"), stats.moviesCount.formatted(), icon: "film")
+                statTile(t("Series"), stats.seriesCount.formatted(), icon: "tv")
+                statTile(fourthLabel, fourthValue, icon: stats.maxConnections != nil ? "rectangle.split.2x2" : "clock")
+            }
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(theme.accent.opacity(0.28), lineWidth: 1))
+    }
+
+    private func statTile(_ label: String, _ value: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                Text(label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Text(value)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
     private func importPlaylist(_ file: URL) throws {
         guard var draft else { return }
         let accessed = file.startAccessingSecurityScopedResource()
@@ -1138,13 +1227,18 @@ struct IOSPINPromptSheet: View {
 
     @State private var pinInput = ""
     @State private var errorText: String?
+    @State private var verifiedPIN: String?
 
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
+
+    private var needsCurrentPIN: Bool {
+        mode == .unlock || (currentPIN.count == 4 && verifiedPIN != currentPIN)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section(mode == .configure ? t("Set 4-Digit Parental PIN") : t("Enter Parental PIN")) {
+                Section(needsCurrentPIN ? t("Enter Parental PIN") : t("Set 4-Digit Parental PIN")) {
                     SecureField("0000", text: $pinInput)
                         .keyboardType(.numberPad)
                         .onChange(of: pinInput) { _, val in
@@ -1160,7 +1254,7 @@ struct IOSPINPromptSheet: View {
                     }
                 }
 
-                if mode == .configure && currentPIN.count == 4 {
+                if mode == .configure && !needsCurrentPIN && currentPIN.count == 4 {
                     Section {
                         Button(t("Remove Parental PIN"), role: .destructive) {
                             onRemovePIN()
@@ -1176,19 +1270,25 @@ struct IOSPINPromptSheet: View {
                     Button(t("Cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(mode == .configure ? t("Save") : t("Unlock")) {
-                        if mode == .configure {
+                    Button(needsCurrentPIN ? t("Unlock") : t("Save")) {
+                        if !needsCurrentPIN {
                             onSavePIN(pinInput)
                             dismiss()
                         } else if pinInput == currentPIN {
-                            dismiss()
-                            onUnlocked()
+                            if mode == .configure {
+                                verifiedPIN = currentPIN
+                                pinInput = ""
+                                errorText = nil
+                            } else {
+                                onUnlocked()
+                                dismiss()
+                            }
                         } else {
                             errorText = t("Incorrect PIN")
                             pinInput = ""
                         }
                     }
-                    .disabled(pinInput.count != 4)
+                    .disabled(pinInput.count != 4 || !pinInput.allSatisfy(\.isNumber))
                 }
             }
         }
@@ -1220,6 +1320,7 @@ struct IOSSettingsView: View {
     let onResetDismissedRecs: () -> Void
     let onSignOutProvider: () -> Void
     let onConfigurePIN: () -> Void
+    let onRequirePIN: (@escaping () -> Void) -> Void
     let onRefreshLibrary: () async -> Void
     let onUnhideAllCategories: () -> Void
     var onOpenWatchHistory: (() -> Void)? = nil
@@ -1229,467 +1330,294 @@ struct IOSSettingsView: View {
     var onSyncDevicesNow: () async -> Void = {}
     var onSetupAppleTV: (NearbyProviderSync.Peer, String) async -> Bool = { _, _ in false }
 
-    @State private var showAdvanced = false
+    @State private var confirmSignOut = false
+    @State private var confirmClearHistory = false
+    @State private var confirmReset = false
     @State private var showTraktSheet = false
+    @State private var traktConnected = TraktConfigStore.load().isReady
     @State private var showEPGPacksSheet = false
     @State private var setupTargetPeer: NearbyProviderSync.Peer? = nil
     @State private var setupCodeInput: String = ""
     @State private var isSendingSetup: Bool = false
     @State private var setupFeedbackMessage: String? = nil
 
+    private enum Page: String {
+        case providers = "Providers & TV Guide"
+        case guide = "TV Guide"
+        case playback = "Playback"
+        case audio = "Audio & Subtitles"
+        case subtitleStyle = "Subtitle Style"
+        case appearance = "Home & Appearance"
+        case profiles = "Profiles & Parental"
+        case sync = "Sync & Accounts"
+        case about = "About & Legal"
+    }
+
     private func t(_ key: String) -> String { L10n.t(key, language: lang) }
 
-    private var lastSyncRelative: String? {
-        guard let lastLibrarySyncDate else { return nil }
+    private func relativeDate(_ date: Date) -> String {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = Locale(identifier: lang.localeIdentifier)
         formatter.unitsStyle = .short
-        return formatter.localizedString(for: lastLibrarySyncDate, relativeTo: .now)
+        return formatter.localizedString(for: date, relativeTo: .now)
     }
 
     var body: some View {
-        Form {
-            // 1. Provider & Library
-            Section(t("PROVIDER & LIBRARY")) {
-                HStack {
-                    Text(t("Server"))
-                    Spacer()
-                    Text(credentials.server.isEmpty ? t("No provider configured") : credentials.server)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Button(t("Edit Provider"), action: onEditProvider)
+        List {
+            Section {
+                providerHeader
+            }
+            Section(t("Core Watching")) {
+                category(
+                    .providers, icon: "server.rack", color: .blue,
+                    summary: "\(t("TV Guide")) \(onOff(tvGuideEnabled)) · \(refreshLabel(settings.libraryRefreshHours))"
+                )
+                category(
+                    .playback, icon: "play.rectangle.fill", color: .cyan,
+                    summary: "\(bufferLabel(settings.liveCachingMs)) · \(t("Auto-Play")) \(onOff(settings.autoPlayNextEpisode))"
+                )
+                category(
+                    .audio, icon: "captions.bubble.fill", color: .purple,
+                    summary: "\(t("Audio")): \(trackLanguageName(settings.preferredAudioLanguage)) · \(t("Subtitles")): \(trackLanguageName(settings.preferredSubtitleLanguage))"
+                )
+            }
+            Section(t("Personalization & Family")) {
+                category(
+                    .appearance, icon: "sparkles", color: .orange,
+                    summary: "\(t("Discover")) \(onOff(settings.showSmartRecommendations)) · \(themeName(OzAccentTheme(rawValue: settings.accentTheme) ?? .cyan))"
+                )
+                category(
+                    .profiles, icon: "person.2.fill", color: .green,
+                    summary: "\(activeProfileName) · \(t("PIN")) \(onOff(settings.hasParentalPIN))"
+                )
+            }
+            Section(t("Sync & Info")) {
+                category(
+                    .sync, icon: "arrow.triangle.2.circlepath.circle.fill", color: .indigo,
+                    summary: lanSync == nil
+                        ? "\(t("Trakt")) \(onOff(traktConnected))"
+                        : "\(t("Auto-Sync")) \(onOff(settings.deviceSyncIntervalMinutes >= 0)) · \(t("Trakt")) \(onOff(traktConnected))"
+                )
+                category(.about, icon: "info.circle.fill", color: .gray, summary: "v\(version)")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(t("Settings"))
+        .navigationDestination(for: Page.self) { page in
+            destination(for: page)
+                .navigationTitle(t(page.rawValue))
+                .navigationBarTitleDisplayMode(.inline)
+        }
+    }
 
+    @ViewBuilder
+    private func destination(for page: Page) -> some View {
+        switch page {
+        case .providers: providersPage
+        case .guide: guidePage
+        case .playback: playbackPage
+        case .audio: audioPage
+        case .subtitleStyle: subtitleStylePage
+        case .appearance: appearancePage
+        case .profiles: profilesPage
+        case .sync: syncPage
+        case .about: aboutPage
+        }
+    }
+
+    private func category(_ page: Page, icon: String, color: Color, summary: String) -> some View {
+        NavigationLink(value: page) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(color, in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                rowText(t(page.rawValue), summary: summary)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func rowText(_ title: String, summary: String, summaryLineLimit: Int? = 1) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+            Text(summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(summaryLineLimit)
+        }
+    }
+
+    private func onOff(_ enabled: Bool) -> String { t(enabled ? "On" : "Off") }
+
+    private var providerSummary: String {
+        guard credentials.isComplete else {
+            return t(store.isDemoMode ? "Demo Streams" : "No provider configured")
+        }
+        let name = SavedProviderProfile.displayName(for: credentials, in: SavedProvidersStore.load())
+        // A playlist URL can contain credentials. Show only the server address.
+        guard let url = URLComponents(string: credentials.normalized.server), let host = url.host, !host.isEmpty else {
+            return name
+        }
+        let address = url.port.map { "\(host):\($0)" } ?? host
+        return name == address ? name : "\(name) · \(address)"
+    }
+
+    private var librarySyncStatus: String {
+        lastLibrarySyncDate.map { "\(t("Last synced")) \(relativeDate($0))" } ?? t("Not synced yet")
+    }
+
+    private var providerHeader: some View {
+        let peerCount = lanSync?.companionTVPeers.count ?? 0
+        return Button(action: onEditProvider) {
+            HStack(spacing: 12) {
+                Image(systemName: "person.crop.circle.fill")
+                    .font(.largeTitle)
+                    .foregroundStyle(theme.accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(activeProfileName).font(.headline)
+                    Text(providerSummary).font(.subheadline)
+                    Text(peerCount > 0
+                         ? "\(librarySyncStatus) · \(peerCount) \(t(peerCount == 1 ? "nearby Apple TV" : "nearby Apple TVs"))"
+                         : librarySyncStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 6)
+            .foregroundStyle(.primary)
+        }
+        .accessibilityHint(t("Edit / Switch Provider"))
+    }
+
+    private var tvGuideEnabled: Bool {
+        store.isTVGuideEnabled(for: credentials)
+    }
+
+    private func refreshLabel(_ hours: Int) -> String {
+        switch hours {
+        case -1: t("Manual")
+        case 0: t("Every Launch")
+        case 6: t("Every 6 Hours")
+        case 12: t("Every 12 Hours")
+        case 24: t("Daily (24h)")
+        case 72: t("Every 3 Days")
+        case 168: t("Weekly")
+        default: "\(hours)h"
+        }
+    }
+
+    private var providersPage: some View {
+        let refreshOptions = [0, 24, 168, -1]
+        return Form {
+            Section {
+                Button(action: onEditProvider) {
+                    rowText(t("Edit / Switch Provider"), summary: providerSummary, summaryLineLimit: 2)
+                        .foregroundStyle(.primary)
+                }
                 Button {
                     Task { await onRefreshLibrary() }
                 } label: {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(t("Refresh Library Now"))
-                            if let lastSyncRelative {
-                                Text(lastSyncRelative)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
+                        rowText(t("Refresh Library Now"), summary: librarySyncStatus)
                         if isRefreshingLibrary {
+                            Spacer()
                             ProgressView()
-                        } else {
-                            Text(t("Refresh Now")).foregroundStyle(theme.accent)
                         }
                     }
                 }
                 .disabled(isRefreshingLibrary || !credentials.isComplete)
+                Picker(t("Auto-Refresh"), selection: $settings.libraryRefreshHours) {
+                    ForEach(refreshOptions, id: \.self) { hours in
+                        Text(refreshLabel(hours)).tag(hours)
+                    }
+                    if !refreshOptions.contains(settings.libraryRefreshHours) {
+                        Text(refreshLabel(settings.libraryRefreshHours)).tag(settings.libraryRefreshHours)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                if credentials.isComplete {
+                    NavigationLink(t("TV Guide"), value: Page.guide)
+                }
+            }
+            Section(t("Categories")) {
+                Picker(t("Default Category Sort"), selection: $settings.defaultSortAlphabetically) {
+                    Text(t("Provider Order")).tag(false)
+                    Text(t("A–Z")).tag(true)
+                }
+                LabeledContent(t("Hidden Categories"), value: hiddenCategoriesCount > 0 ? "\(hiddenCategoriesCount)" : t("None Hidden"))
+                if hiddenCategoriesCount > 0 {
+                    Button(t("Unhide All")) {
+                        if settings.hasParentalPIN {
+                            onRequirePIN(onUnhideAllCategories)
+                        } else {
+                            onUnhideAllCategories()
+                        }
+                    }
+                }
+            }
+            if credentials.isComplete {
+                Section {
+                    Button(t("Sign Out"), role: .destructive) { confirmSignOut = true }
+                        .confirmationDialog(t("Sign Out of This Provider?"), isPresented: $confirmSignOut, titleVisibility: .visible) {
+                            Button(t("Sign Out"), role: .destructive, action: onSignOutProvider)
+                            Button(t("Cancel"), role: .cancel) {}
+                        }
+                }
+            }
+        }
+    }
 
-                let realLiveTotal = store.realLiveChannelCount > 0 ? store.realLiveChannelCount : (store.items[.live]?.count ?? 0)
-                let epgMatched = store.linkedEPGChannelByStreamID.count
+    private var guidePage: some View {
+        let total = store.realLiveChannelCount > 0 ? store.realLiveChannelCount : (store.items[.live]?.count ?? 0)
+        let matched = store.linkedEPGChannelByStreamID.count
+        let offset = credentials.epgOffsetMinutes
+        let options = EPGOffsetFormatter.standardMinuteOptions
+        return Form {
+            Section {
+                Toggle(t("TV Guide"), isOn: Binding(
+                    get: { tvGuideEnabled },
+                    set: { store.setTVGuideEnabled($0, credentials: credentials) }
+                ))
                 Button {
                     showEPGPacksSheet = true
                 } label: {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Smart EPG & Regional Packs")
-                                .foregroundStyle(.primary)
-                            Text(store.activeEPGPackNames.isEmpty
-                                 ? "Auto-matched regional XMLTV & iCloud sync"
-                                 : store.activeEPGPackNames.prefix(3).joined(separator: " · "))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+                        rowText(t("Guide Sources"), summary: store.activeEPGPackNames.isEmpty
+                                ? t("Auto-matched regional XMLTV & iCloud sync")
+                                : store.activeEPGPackNames.prefix(3).joined(separator: " · "))
+                            .foregroundStyle(.primary)
                         Spacer()
-                        Text(store.isLoadingXMLTV ? "Syncing…" : "\(epgMatched)/\(realLiveTotal)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(theme.accent)
-                    }
-                }
-
-                Picker(
-                    "Global EPG Time Shift",
-                    selection: Binding(
-                        get: { credentials.epgOffsetMinutes },
-                        set: { onUpdateGlobalEPGOffset($0) }
-                    )
-                ) {
-                    ForEach(EPGOffsetFormatter.standardMinuteOptions, id: \.self) { mins in
-                        Text(EPGOffsetFormatter.label(forMinutes: mins)).tag(mins)
-                    }
-                }
-
-                if credentials.isComplete {
-                    Button(t("Sign Out"), role: .destructive, action: onSignOutProvider)
-                }
-            }
-
-            // 2. Everyday Playback Essentials
-            Section {
-                Toggle(t("Show Smart Recommendations"), isOn: $settings.showSmartRecommendations)
-                if settings.showSmartRecommendations {
-                    Button(action: onConfigureTaste) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(t("Taste & Recommendations"))
-                                Text(tasteSummary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            Spacer()
-                            Text(t(hasTasteProfile ? "Update Preferences" : "Set Up"))
-                                .foregroundStyle(theme.accent)
+                        if store.isLoadingXMLTV {
+                            ProgressView()
+                        } else if tvGuideEnabled {
+                            Text("\(matched)/\(total)").font(.subheadline)
                         }
                     }
-                    .foregroundStyle(.primary)
                 }
-
-                Picker(t("Preferred Audio Language"), selection: $settings.preferredAudioLanguage) {
-                    Text(t("System Default")).tag("system")
-                    Text(t("English")).tag("en")
-                    Text(t("Arabic")).tag("ar")
-                    Text("Français").tag("fr")
-                    Text("Español").tag("es")
-                    Text("Deutsch").tag("de")
-                    Text("Türkçe").tag("tr")
+                Picker(t("Global Time Shift (All Providers)"), selection: Binding(
+                    get: { credentials.epgOffsetMinutes },
+                    set: { onUpdateGlobalEPGOffset($0) }
+                )) {
+                    ForEach(options, id: \.self) { minutes in
+                        Text(t(EPGOffsetFormatter.label(forMinutes: minutes))).tag(minutes)
+                    }
+                    if !options.contains(offset) {
+                        Text(EPGOffsetFormatter.label(forMinutes: offset)).tag(offset)
+                    }
                 }
-                Picker(t("Preferred Subtitle Language"), selection: $settings.preferredSubtitleLanguage) {
-                    Text(t("Off")).tag("off")
-                    Text(t("System Default")).tag("system")
-                    Text(t("English")).tag("en")
-                    Text(t("Arabic")).tag("ar")
-                    Text("Français").tag("fr")
-                    Text("Español").tag("es")
-                    Text("Deutsch").tag("de")
-                    Text("Türkçe").tag("tr")
-                }
-                Toggle(t("Remember Track Languages"), isOn: $settings.rememberTrackLanguages)
-                Picker(t("Subtitle Size"), selection: $settings.subtitleSize) {
-                    Text(t("Small")).tag("small")
-                    Text(t("Medium")).tag("medium")
-                    Text(t("Large")).tag("large")
-                }
-                Picker(t("Subtitle Color"), selection: $settings.subtitleColor) {
-                    Text(t("White")).tag("white")
-                    Text(t("Yellow")).tag("yellow")
-                    Text(t("Cyan")).tag("cyan")
-                    Text(t("Green")).tag("green")
-                }
-                Picker(t("Subtitle Background"), selection: $settings.subtitleBackgroundOpacity) {
-                    Text(t("None")).tag(0)
-                    Text("50%").tag(128)
-                    Text("80%").tag(204)
-                }
-                Picker(t("Default Playback Speed"), selection: $settings.defaultPlaybackSpeed) {
-                    Text("0.75×").tag(0.75)
-                    Text("1×").tag(1.0)
-                    Text("1.25×").tag(1.25)
-                    Text("1.5×").tag(1.5)
-                    Text("2×").tag(2.0)
-                }
-                Picker(t("Low Data Mode"), selection: $settings.lowDataMode) {
-                    Text(t("Off")).tag("off")
-                    Text(t("Auto (Cellular / System)")).tag("cellular")
-                    Text(t("Always On")).tag("on")
-                }
-                Toggle(t("Download Over Cellular"), isOn: $settings.downloadOverCellular)
-                Toggle(t("Auto-Play Next Episode"), isOn: $settings.autoPlayNextEpisode)
-            } header: {
-                Text(t("PLAYBACK"))
+                .pickerStyle(.navigationLink)
             } footer: {
-                Text(t("Downloads use Wi-Fi only unless cellular downloads are enabled."))
+                Text(t("Shifts all guide sources for the active provider. Each saved provider remembers its own time shift."))
             }
-
-            // 3. Appearance & Language
-            Section(t("APPEARANCE & LANGUAGE")) {
-                Picker(t("App Language"), selection: $settings.appLanguage) {
-                    ForEach(AppLanguage.allCases, id: \.rawValue) { language in
-                        Text(language == .system ? t("System Default") : language.displayName)
-                            .tag(language.rawValue)
-                    }
-                }
-                Picker(t("Accent Theme"), selection: $settings.accentTheme) {
-                    Text(t("Cyan Cinema")).tag("cyan")
-                    Text(t("Crimson")).tag("crimson")
-                    Text(t("Amber Gold")).tag("amber")
-                    Text(t("Emerald")).tag("emerald")
-                }
-            }
-
-            // 4. Profiles & Parental Controls
-            Section(t("PROFILES & PARENTAL CONTROLS")) {
-                Button(action: onManageProfiles) {
-                    HStack {
-                        Label(t("Profiles & Kids Mode"), systemImage: "person.2.fill")
-                        Spacer()
-                        Text(activeProfileName).foregroundStyle(.secondary)
-                    }
-                }
-                .foregroundStyle(.primary)
-
-                Toggle(t("Ask Who's Watching on Launch"), isOn: $settings.showProfilePickerOnLaunch)
-
-                Button(action: onConfigurePIN) {
-                    HStack {
-                        Text(t("Parental PIN"))
-                        Spacer()
-                        Text(settings.hasParentalPIN ? t("Enabled") : t("Off"))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .foregroundStyle(.primary)
-
-                if settings.hasParentalPIN {
-                    Picker(t("Allowed Movie Rating"), selection: $settings.maxMovieRating) {
-                        Text(t("All Movies")).tag("all")
-                        Text(t("Up to PG-13")).tag("PG-13")
-                        Text(t("Up to PG")).tag("PG")
-                    }
-                }
-            }
-
-            // 5. Collapsed Advanced Settings
-            Section {
-                DisclosureGroup(isExpanded: $showAdvanced) {
-                    Picker(t("Start Screen on Launch"), selection: $settings.startScreen) {
-                        Text(t("Home")).tag("home")
-                        Text(t("Live TV")).tag("live")
-                        Text(t("Favourites")).tag("favourites")
-                    }
-                    Toggle(t("Default Category Sort"), isOn: $settings.defaultSortAlphabetically)
-                    Toggle(t("Continue Watching on Home"), isOn: $settings.showContinueWatchingOnHome)
-                    Toggle(t("Movie Details Screen"), isOn: $settings.showMovieDetailsScreen)
-
-                    Picker(t("Skip Step"), selection: $settings.skipStepSeconds) {
-                        Text("15s").tag(15)
-                        Text("30s").tag(30)
-                        Text("60s").tag(60)
-                        Text("120s").tag(120)
-                    }
-                    Picker(t("Live Stream Buffer"), selection: $settings.liveCachingMs) {
-                        Text(t("Low Latency (0.6s)")).tag(600)
-                        Text(t("Balanced (1.5s)")).tag(1500)
-                        Text(t("Stable (3.0s)")).tag(3000)
-                    }
-                    Stepper(value: $settings.audioDelayMs, in: -500...500, step: 50) {
-                        HStack {
-                            Text(t("Audio Delay"))
-                            Spacer()
-                            Text("\(settings.audioDelayMs > 0 ? "+" : "")\(settings.audioDelayMs) ms")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Picker(t("HUD Auto-Hide"), selection: $settings.hudAutoHideSeconds) {
-                        Text("4s").tag(4)
-                        Text("6s").tag(6)
-                        Text("10s").tag(10)
-                        Text(t("Never")).tag(0)
-                    }
-                    Toggle(t("Hardware Video Decoding"), isOn: $settings.hardwareDecoding)
-                    Toggle(t("Stream Diagnostics by Default"), isOn: $settings.showStreamStats)
-                    Picker(t("Broadcast Deinterlace"), selection: $settings.deinterlaceMode) {
-                        Text(t("Auto")).tag("auto")
-                        Text(t("Off")).tag("off")
-                        Text(t("On (Yadif 2x)")).tag("on")
-                    }
-                    Toggle(t("Audio Loudness Normalization"), isOn: $settings.audioNormalization)
-                    Stepper(value: $settings.audioBoostPercent, in: 100...200, step: 25) {
-                        HStack {
-                            Text(t("Default Audio Boost"))
-                            Spacer()
-                            Text("\(settings.audioBoostPercent)%").foregroundStyle(.secondary)
-                        }
-                    }
-                    Button {
-                        showTraktSheet = true
-                    } label: {
-                        HStack {
-                            Label("Trakt.tv Sync", systemImage: "arrow.triangle.2.circlepath")
-                            Spacer()
-                            Text(TraktConfigStore.load().isReady ? t("Connected") : t("Off"))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .foregroundStyle(.primary)
-                    Picker(t("Library Auto-Refresh"), selection: $settings.libraryRefreshHours) {
-                        Text(t("Every 6 Hours")).tag(6)
-                        Text(t("Every 12 Hours")).tag(12)
-                        Text(t("Every 24 Hours")).tag(24)
-                        Text(t("Every 3 Days")).tag(72)
-                        Text(t("Weekly")).tag(168)
-                        Text(t("Manual Only")).tag(-1)
-                        Text(t("Every Launch")).tag(0)
-                    }
-
-                    Button {
-                        onUnhideAllCategories()
-                    } label: {
-                        HStack {
-                            Text(t("Hidden Categories"))
-                            Spacer()
-                            Text(hiddenCategoriesCount > 0 ? "\(hiddenCategoriesCount)" : t("None Hidden"))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .disabled(hiddenCategoriesCount == 0)
-
-                    if let onOpenWatchHistory {
-                        Button {
-                            onOpenWatchHistory()
-                        } label: {
-                            HStack {
-                                Label(t("Watch History"), systemImage: "clock.arrow.circlepath")
-                                Spacer()
-                                Text(watchHistoryCount > 0 ? "\(watchHistoryCount)" : t("Empty"))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .foregroundStyle(.primary)
-                    }
-
-                    Button(role: .destructive) {
-                        onClearWatchHistory()
-                    } label: {
-                        HStack {
-                            Text(t("Clear Watch History"))
-                            Spacer()
-                            Text(watchHistoryCount > 0 ? "\(watchHistoryCount)" : t("Empty"))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .disabled(watchHistoryCount == 0)
-
-                    if dismissedRecsCount > 0 {
-                        Button(role: .destructive) {
-                            onResetDismissedRecs()
-                        } label: {
-                            HStack {
-                                Text(t("Reset Not Interested"))
-                                Spacer()
-                                Text("\(dismissedRecsCount)").foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("Advanced Settings"))
-                            .font(.body.weight(.semibold))
-                        Text(t("Startup, buffering, audio delay & data"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            } header: {
-                Text(t("ADVANCED"))
-            }
-
-            // 5b. Sync & Devices (iPhone Middleman, Wi-Fi & iCloud)
-            if let lanSync {
-                Section {
-                    Button {
-                        Task { await onSyncDevicesNow() }
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(t("Sync Profiles & Settings Now"))
-                                    .foregroundStyle(.primary)
-                                if let summary = lanSync.lastSyncSummary, !summary.isEmpty {
-                                    Text(summary)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else if let last = lanSync.lastSyncedAt {
-                                    let rel = RelativeDateTimeFormatter().localizedString(for: last, relativeTo: .now)
-                                    let who = lanSync.lastSyncedPeerName.map { " · \($0)" } ?? ""
-                                    Text("Last synced \(rel)\(who)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text(t("Syncs profiles, taste, watched history & settings with nearby Apple TVs & iCloud"))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            if lanSync.isSyncing {
-                                ProgressView()
-                            } else {
-                                Text(t("Sync Now")).foregroundStyle(theme.accent)
-                            }
-                        }
-                    }
-                    .disabled(lanSync.isSyncing || !credentials.isComplete)
-
-                    Picker(t("Device Sync Frequency"), selection: $settings.deviceSyncIntervalMinutes) {
-                        Text(t("Every 15 Min")).tag(15)
-                        Text(t("Hourly")).tag(60)
-                        Text(t("Every Launch")).tag(0)
-                        Text(t("Manual Only")).tag(-1)
-                    }
-
-                    if !lanSync.companionTVPeers.isEmpty && credentials.isComplete {
-                        ForEach(lanSync.companionTVPeers) { peer in
-                            let status = lanSync.remotePeerStatus[peer.name]
-                            let needsSetup = status?.needsInitialSetup == true
-                            Button {
-                                setupCodeInput = ""
-                                setupFeedbackMessage = nil
-                                setupTargetPeer = peer
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "appletv.fill")
-                                        .foregroundStyle(needsSetup ? theme.accent : .secondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(peer.name)
-                                            .foregroundStyle(.primary)
-                                        Text(needsSetup
-                                             ? "Ready for initial setup · Tap to send account & profiles"
-                                             : "Online on Wi-Fi · Tap to push account & profiles with code")
-                                            .font(.caption)
-                                            .foregroundStyle(needsSetup ? theme.accent : .secondary)
-                                    }
-                                    Spacer()
-                                    Text(needsSetup ? "Set Up" : "Push")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(needsSetup ? .black : theme.accent)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(needsSetup ? theme.accent : theme.accent.opacity(0.14), in: Capsule())
-                                }
-                            }
-                        }
-                    }
-
-                    if let setupFeedbackMessage {
-                        Text(setupFeedbackMessage)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(theme.accent)
-                    }
-                } header: {
-                    Text(t("SYNC & DEVICES"))
-                } footer: {
-                    Text("Your iPhone carries changes across Apple TVs automatically on home Wi-Fi (and via iCloud when signed in).")
-                }
-            }
-
-            // 6. About & Legal
-            Section(t("ABOUT & LEGAL")) {
-                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("OzOTV  •  v\(version) (\(build))")
-                        .font(.subheadline.weight(.semibold))
-                    Text(t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions."))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(t("Powered by VLCKit (LGPLv2.1+)"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-            }
-        }
-        .navigationTitle(t("Settings"))
-        .sheet(isPresented: $showTraktSheet) {
-            TraktSettingsSheet()
         }
         .sheet(isPresented: $showEPGPacksSheet) {
             EPGRegionalPacksSheet(
@@ -1699,6 +1627,306 @@ struct IOSSettingsView: View {
             )
             .environment(\.appLanguage, lang)
             .environment(\.ozTheme, theme)
+        }
+    }
+
+    private func bufferLabel(_ milliseconds: Int) -> String {
+        switch milliseconds {
+        case 600: t("Low Latency (0.6s)")
+        case 1500: t("Balanced (1.5s)")
+        case 3000: t("Stable (3.0s)")
+        case 5000: t("Max Stability (5.0s)")
+        default: String(format: "%.1fs", locale: Locale(identifier: lang.localeIdentifier), Double(max(milliseconds, 0)) / 1000)
+        }
+    }
+
+    private var playbackPage: some View {
+        Form {
+            Section {
+                Picker(t("Live Buffer"), selection: $settings.liveCachingMs) {
+                    ForEach(LiveCachingPolicy.presetOptionsMs, id: \.self) { milliseconds in
+                        Text(bufferLabel(milliseconds)).tag(milliseconds)
+                    }
+                    if !LiveCachingPolicy.presetOptionsMs.contains(settings.liveCachingMs) {
+                        Text(bufferLabel(settings.liveCachingMs)).tag(settings.liveCachingMs)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                Toggle(t("Auto-Play Next Episode"), isOn: $settings.autoPlayNextEpisode)
+                Picker(t("Skip Interval"), selection: $settings.skipStepSeconds) {
+                    ForEach([15, 30, 60, 120], id: \.self) { seconds in
+                        Text("\(seconds)s").tag(seconds)
+                    }
+                }
+                Toggle(t("Even Out Volume"), isOn: $settings.audioNormalization)
+            }
+            Section {
+                Picker(t("Data Saver"), selection: $settings.lowDataMode) {
+                    Text(t("Off")).tag("off")
+                    Text(t("Auto Cellular")).tag("cellular")
+                    Text(t("Always On")).tag("on")
+                }
+                Toggle(t("Download Over Cellular"), isOn: $settings.downloadOverCellular)
+            } header: {
+                Text(t("Data Saver"))
+            } footer: {
+                Text(t("Downloads use Wi-Fi only unless cellular downloads are enabled."))
+            }
+        }
+    }
+
+    private func trackLanguageName(_ code: String) -> String {
+        switch code {
+        case "off": t("Off")
+        case "system": t("System Default")
+        case "en": t("English")
+        case "ar": t("Arabic")
+        default: AppLanguage(rawValue: code)?.displayName ?? code
+        }
+    }
+
+    private var audioPage: some View {
+        Form {
+            Section {
+                Picker(t("Preferred Audio Language"), selection: $settings.preferredAudioLanguage) {
+                    ForEach(AppLanguage.allCases) { language in
+                        Text(trackLanguageName(language.rawValue)).tag(language.rawValue)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                Picker(t("Preferred Subtitles"), selection: $settings.preferredSubtitleLanguage) {
+                    Text(t("Off")).tag("off")
+                    ForEach(AppLanguage.allCases) { language in
+                        Text(trackLanguageName(language.rawValue)).tag(language.rawValue)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                NavigationLink(t("Subtitle Style"), value: Page.subtitleStyle)
+                Toggle(t("Remember Track Languages"), isOn: $settings.rememberTrackLanguages)
+            }
+        }
+    }
+
+    private var subtitleStylePage: some View {
+        Form {
+            Section {
+                subtitlePreview
+                    .listRowInsets(EdgeInsets())
+            }
+            Section {
+                Picker(t("Text Size"), selection: $settings.subtitleSize) {
+                    Text(t("Small")).tag("small")
+                    Text(t("Medium")).tag("medium")
+                    Text(t("Large")).tag("large")
+                }
+                Picker(t("Color"), selection: $settings.subtitleColor) {
+                    Text(t("White")).tag("white")
+                    Text(t("Yellow")).tag("yellow")
+                    Text(t("Cyan")).tag("cyan")
+                    Text(t("Green")).tag("green")
+                }
+                Picker(t("Background"), selection: $settings.subtitleBackgroundOpacity) {
+                    Text(t("None")).tag(0)
+                    Text("50%").tag(128)
+                    Text("80%").tag(204)
+                }
+            }
+        }
+    }
+
+    private var subtitlePreview: some View {
+        let rgb = settings.subtitleFreetypeColorRGB
+        let color = Color(
+            red: Double((rgb >> 16) & 255) / 255,
+            green: Double((rgb >> 8) & 255) / 255,
+            blue: Double(rgb & 255) / 255
+        )
+        let font: Font = settings.subtitleSize == "large" ? .title : (settings.subtitleSize == "small" ? .subheadline : .title3)
+        return Text(t("This is how your subtitles will look."))
+            .font(font.weight(.semibold))
+            .foregroundStyle(color)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.black.opacity(Double(min(max(settings.subtitleBackgroundOpacity, 0), 255)) / 255))
+            .padding(16)
+            .frame(maxWidth: .infinity, minHeight: 128)
+            .background(LinearGradient(
+                colors: [Color(red: 0.13, green: 0.20, blue: 0.33), Color(red: 0.30, green: 0.32, blue: 0.43)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            ))
+            .accessibilityLabel(t("Subtitle Preview"))
+    }
+
+    private var appearancePage: some View {
+        Form {
+            Section {
+                Picker(t("Open App To"), selection: $settings.startScreen) {
+                    Text(t("Home")).tag("home")
+                    Text(t("Live TV")).tag("live")
+                    Text(t("Favourites")).tag("favourites")
+                }
+            }
+            Section(t("Discover")) {
+                Toggle(t("Show Discover Tab"), isOn: $settings.showSmartRecommendations)
+                if settings.showSmartRecommendations {
+                    Button(action: onConfigureTaste) {
+                        rowText(t("Taste & Recommendations"),
+                                summary: hasTasteProfile ? tasteSummary : t("Set Up"),
+                                summaryLineLimit: 2)
+                            .foregroundStyle(.primary)
+                    }
+                }
+                if dismissedRecsCount > 0 {
+                    Button(t("Reset Not Interested"), role: .destructive, action: onResetDismissedRecs)
+                }
+            }
+            Section {
+                Picker(t("App Language"), selection: $settings.appLanguage) {
+                    ForEach(AppLanguage.allCases) { language in
+                        Text(language == .system ? t("System Default") : language.displayName)
+                            .tag(language.rawValue)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+            }
+            Section(t("Accent Theme")) {
+                HStack {
+                    ForEach([OzAccentTheme.cyan, .crimson, .amber, .emerald], id: \.rawValue) { option in
+                        let selected = option.rawValue == settings.accentTheme
+                        Button {
+                            settings.accentTheme = option.rawValue
+                        } label: {
+                            Circle()
+                                .fill(option.accent)
+                                .frame(width: 30, height: 30)
+                                .overlay {
+                                    if selected {
+                                        Image(systemName: "checkmark")
+                                            .font(.footnote.weight(.bold))
+                                            .foregroundStyle(.black)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(themeName(option))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+        }
+    }
+
+    private func themeName(_ option: OzAccentTheme) -> String {
+        switch option {
+        case .cyan: t("Cyan Cinema")
+        case .crimson: t("Crimson")
+        case .amber: t("Amber Gold")
+        case .emerald: t("Emerald")
+        }
+    }
+
+    private var profilesPage: some View {
+        Form {
+            Section {
+                Button(action: onManageProfiles) {
+                    LabeledContent(t("Profiles & Kids Mode"), value: activeProfileName)
+                }
+                .foregroundStyle(.primary)
+                Toggle(t("Ask Who's Watching on Launch"), isOn: $settings.showProfilePickerOnLaunch)
+            }
+            Section(t("Parental Controls")) {
+                Button(action: onConfigurePIN) {
+                    LabeledContent(t("Parental PIN"), value: onOff(settings.hasParentalPIN))
+                }
+                .foregroundStyle(.primary)
+                if settings.hasParentalPIN {
+                    Picker(t("Allowed Movie Rating"), selection: Binding(
+                        get: { settings.maxMovieRating },
+                        set: { rating in
+                            guard rating != settings.maxMovieRating else { return }
+                            onRequirePIN { settings.maxMovieRating = rating }
+                        }
+                    )) {
+                        Text(t("All Movies")).tag("all")
+                        Text(t("Up to PG-13")).tag("PG-13")
+                        Text(t("Up to PG")).tag("PG")
+                    }
+                }
+            }
+            Section(t("Watch History")) {
+                if let onOpenWatchHistory {
+                    Button(action: onOpenWatchHistory) {
+                        LabeledContent(t("Watch History"), value: watchHistoryCount > 0 ? "\(watchHistoryCount)" : t("Empty"))
+                    }
+                    .foregroundStyle(.primary)
+                }
+                Button(t("Clear Watch History"), role: .destructive) { confirmClearHistory = true }
+                    .disabled(watchHistoryCount == 0)
+                    .confirmationDialog(t("Clear Watch History?"), isPresented: $confirmClearHistory, titleVisibility: .visible) {
+                        Button(t("Clear Watch History"), role: .destructive, action: onClearWatchHistory)
+                        Button(t("Cancel"), role: .cancel) {}
+                    } message: {
+                        Text(t("This removes all saved movies and series progress from your watch history."))
+                    }
+            }
+        }
+    }
+
+    private var syncPage: some View {
+        Form {
+            if let lanSync {
+                Section {
+                    Button {
+                        Task { await onSyncDevicesNow() }
+                    } label: {
+                        HStack {
+                            rowText(t("Sync Now"), summary: deviceSyncStatus(lanSync), summaryLineLimit: nil)
+                            if lanSync.isSyncing {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(lanSync.isSyncing || !credentials.isComplete)
+
+                    Toggle(t("Auto-Sync"), isOn: Binding(
+                        get: { settings.deviceSyncIntervalMinutes >= 0 },
+                        set: { settings.deviceSyncIntervalMinutes = $0 ? 15 : -1 }
+                    ))
+                } footer: {
+                    Text(t("Syncs profiles, taste, watched history & settings with nearby Apple TVs & iCloud"))
+                }
+                Section(t("Nearby Apple TVs")) {
+                    if lanSync.companionTVPeers.isEmpty {
+                        Text(t("No nearby Apple TVs")).foregroundStyle(.secondary)
+                    } else if credentials.isComplete {
+                        ForEach(lanSync.companionTVPeers) { peer in
+                            peerRow(peer, needsSetup: lanSync.remotePeerStatus[peer.name]?.needsInitialSetup == true)
+                        }
+                    } else {
+                        Text(t("Add a provider to set up a nearby Apple TV.")).foregroundStyle(.secondary)
+                    }
+                    if let setupFeedbackMessage {
+                        Text(setupFeedbackMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section(t("Connected Services")) {
+                Button {
+                    showTraktSheet = true
+                } label: {
+                    LabeledContent(t("Trakt.tv Sync"), value: t(traktConnected ? "Connected" : "Off"))
+                }
+                .foregroundStyle(.primary)
+            }
+        }
+        .sheet(isPresented: $showTraktSheet, onDismiss: { traktConnected = TraktConfigStore.load().isReady }) {
+            TraktSettingsSheet()
         }
         .alert(
             "Set Up \(setupTargetPeer?.name ?? "Apple TV")",
@@ -1729,6 +1957,66 @@ struct IOSSettingsView: View {
             }
         } message: {
             Text("Enter the 4-digit setup code displayed on \(setupTargetPeer?.name ?? "your Apple TV")'s Provider Setup screen to transfer your provider account, profiles, tastes, watch history, and settings.")
+        }
+    }
+
+    private func deviceSyncStatus(_ lanSync: NearbyProviderSync) -> String {
+        if let summary = lanSync.lastSyncSummary, !summary.isEmpty { return summary }
+        guard let lastSyncedAt = lanSync.lastSyncedAt else { return t("Not synced yet") }
+        let peer = lanSync.lastSyncedPeerName.map { " · \($0)" } ?? ""
+        return "\(t("Last synced")) \(relativeDate(lastSyncedAt))\(peer)"
+    }
+
+    private func peerRow(_ peer: NearbyProviderSync.Peer, needsSetup: Bool) -> some View {
+        Button {
+            setupCodeInput = ""
+            setupFeedbackMessage = nil
+            setupTargetPeer = peer
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "appletv.fill")
+                    .foregroundStyle(needsSetup ? theme.accent : .secondary)
+                    .accessibilityHidden(true)
+                rowText(peer.name, summary: t(needsSetup ? "Ready for initial setup" : "Online on Wi-Fi"))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text(t(needsSetup ? "Set Up" : "Push"))
+                    .font(.subheadline.weight(.semibold))
+            }
+        }
+        .disabled(isSendingSetup)
+    }
+
+    private var version: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+    }
+
+    private var aboutPage: some View {
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return Form {
+            Section {
+                LabeledContent(t("Version"), value: "v\(version) (\(build))")
+                Text(t("OzOTV is a media player only and does not provide channels, playlists, or subscriptions."))
+                Text(t("Powered by VLCKit (LGPLv2.1+)"))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Button(t("Reset All Settings"), role: .destructive) { confirmReset = true }
+                    .confirmationDialog(t("Reset All Settings?"), isPresented: $confirmReset, titleVisibility: .visible) {
+                        Button(t("Reset All Settings"), role: .destructive) {
+                            let pin = settings.parentalPIN
+                            let rating = settings.maxMovieRating
+                            var reset = AppSettings.default
+                            reset.parentalPIN = pin
+                            reset.maxMovieRating = rating
+                            settings = reset
+                        }
+                        Button(t("Cancel"), role: .cancel) {}
+                    } message: {
+                        Text(t("This restores app defaults. Your providers, watch history, and parental controls are kept."))
+                    }
+            }
         }
     }
 }

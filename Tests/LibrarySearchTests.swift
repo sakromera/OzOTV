@@ -129,17 +129,34 @@ enum LibrarySearchTests {
         )
         precondition(history[0].episode?.id == "1002" && history[0].seasonNumber == "2" && history[0].resumeSeconds == 0,
                      "Completing a series episode must cue the next episode in Continue Watching.")
+        precondition(history[0].isEpisodeWatched(allEpisodes[0].id),
+                     "Completed episode must stay marked Watched even after advancing to next episode.")
+        precondition(!history[0].isEpisodeWatched(allEpisodes[1].id),
+                     "Unstarted next episode must not be marked Watched.")
 
-        // Completing a movie keeps it in Watch History but removes it from Continue Watching
+        // Completing a movie at >= 90% (skipped end credits) keeps it in Watch History as Watched and removes it from Continue Watching
         history = WatchHistory.updatingProgress(
             in: history,
             section: .movies,
             itemID: movies[0].id,
-            positionSeconds: 3550,
+            positionSeconds: 3168,
+            durationSeconds: 3600,
+            now: t0.addingTimeInterval(45)
+        )
+        precondition(WatchHistory.continueWatching(from: history).contains(where: { $0.id == "Movies-1" }),
+                     "Movie at 88% must remain resumable in Continue Watching.")
+
+        history = WatchHistory.updatingProgress(
+            in: history,
+            section: .movies,
+            itemID: movies[0].id,
+            positionSeconds: 3276,
             durationSeconds: 3600,
             now: t0.addingTimeInterval(50)
         )
         precondition(history.count == 2, "Completed movie must remain in Watch History.")
+        precondition(history.first(where: { $0.id == "Movies-1" })?.isCompleted == true,
+                     "Movie watched past 90% (skipped credits) must be marked Watched.")
         precondition(WatchHistory.continueWatching(from: history).map(\.id) == ["Series-1"],
                      "Completed movie must drop out of Continue Watching.")
 

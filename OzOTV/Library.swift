@@ -1431,37 +1431,35 @@ nonisolated enum IOSWatchLayout {
 
     var isFullscreen: Bool { self != .inline }
 
-    enum VideoSwipe {
-        case enterLandscape
-        case pictureInPicture
+    enum VideoSwipe: Equatable {
+        case enterFullscreen
+        case exitFullscreen
+        case dismissPlayer
     }
 
+    /// Reversible YouTube-style vertical swipe mapping:
+    /// - Inline: swipe up -> enterFullscreen, swipe down -> dismissPlayer
+    /// - Fullscreen (portrait or landscape): swipe down -> exitFullscreen back to inline
     func videoSwipe(horizontal: CGFloat, vertical: CGFloat) -> VideoSwipe? {
         guard abs(vertical) > 1.25 * abs(horizontal) else { return nil }
-        if vertical >= 70 { return .pictureInPicture }
-        if vertical <= -65 && self != .landscapeFullscreen { return .enterLandscape }
+        if vertical <= -65 && self == .inline { return .enterFullscreen }
+        if vertical >= 70 {
+            return isFullscreen ? .exitFullscreen : .dismissPlayer
+        }
         return nil
     }
 
-    struct DetailsPull {
-        static let threshold: CGFloat = -40
-        private var startedAtTop = false
-        private var crossedThreshold = false
+    /// Collapses the expanded queue shelf only on a deliberate downward vertical drag so horizontal carousel scrolling never dismisses it.
+    static func shouldCollapseShelf(horizontal: CGFloat, vertical: CGFloat) -> Bool {
+        vertical >= 28 && abs(vertical) > 1.25 * abs(horizontal)
+    }
 
-        mutating func begin(at offset: CGFloat) {
-            startedAtTop = offset <= 1
-            crossedThreshold = false
+    /// Maps physical device orientation changes into watch layout state.
+    func layoutForDeviceRotation(isLandscape: Bool, portraitFullscreenActive: Bool) -> IOSWatchLayout {
+        if isLandscape {
+            return .landscapeFullscreen
         }
-
-        mutating func crossedTopOverscroll() {
-            if startedAtTop { crossedThreshold = true }
-        }
-
-        mutating func finish(at offset: CGFloat) -> Bool {
-            let expand = startedAtTop && offset <= 0 && (crossedThreshold || offset <= Self.threshold)
-            self = DetailsPull()
-            return expand
-        }
+        return portraitFullscreenActive ? .portraitFullscreen : .inline
     }
 }
 
@@ -1475,11 +1473,12 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
     var hiddenFromContinueWatching: Bool = false
     var watchedAt: Date
     var episodePositions: [String: Double] = [:]
+    var completedEpisodeIDs: Set<String> = []
     var manuallyMarkedWatched: Bool = false
     var isQueuedNextEpisode: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions, manuallyMarkedWatched, isQueuedNextEpisode
+        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions, completedEpisodeIDs, manuallyMarkedWatched, isQueuedNextEpisode
     }
 
     init(
@@ -1492,6 +1491,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         hiddenFromContinueWatching: Bool = false,
         watchedAt: Date,
         episodePositions: [String: Double] = [:],
+        completedEpisodeIDs: Set<String> = [],
         manuallyMarkedWatched: Bool = false,
         isQueuedNextEpisode: Bool = false
     ) {
@@ -1504,6 +1504,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         self.hiddenFromContinueWatching = hiddenFromContinueWatching
         self.watchedAt = watchedAt
         self.episodePositions = episodePositions
+        self.completedEpisodeIDs = completedEpisodeIDs
         self.manuallyMarkedWatched = manuallyMarkedWatched
         self.isQueuedNextEpisode = isQueuedNextEpisode
     }
@@ -1519,6 +1520,7 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         hiddenFromContinueWatching = try c.decodeIfPresent(Bool.self, forKey: .hiddenFromContinueWatching) ?? false
         watchedAt = try c.decode(Date.self, forKey: .watchedAt)
         episodePositions = try c.decodeIfPresent([String: Double].self, forKey: .episodePositions) ?? [:]
+        completedEpisodeIDs = try c.decodeIfPresent(Set<String>.self, forKey: .completedEpisodeIDs) ?? []
         manuallyMarkedWatched = try c.decodeIfPresent(Bool.self, forKey: .manuallyMarkedWatched) ?? false
         isQueuedNextEpisode = try c.decodeIfPresent(Bool.self, forKey: .isQueuedNextEpisode) ?? false
     }
@@ -1531,9 +1533,18 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         return min(max(positionSeconds / durationSeconds, 0), 1)
     }
 
+    /// Watching past 90% treats remaining runtime as end credits so finished titles don't linger in Continue Watching.
+    static let completionThreshold: Double = 0.90
+
     var isCompleted: Bool {
         guard durationSeconds >= 60 else { return false }
-        return (positionSeconds / durationSeconds) >= 0.95
+        return (positionSeconds / durationSeconds) >= Self.completionThreshold
+    }
+
+    func isEpisodeWatched(_ episodeID: String) -> Bool {
+        if completedEpisodeIDs.contains(episodeID) { return true }
+        if playableItem.id == episodeID && isCompleted { return true }
+        return section == .series && manuallyMarkedWatched
     }
 
     var isContinueWatchingCandidate: Bool {
@@ -1629,10 +1640,12 @@ nonisolated enum WatchHistory {
         let keepProgress = existing?.playableItem.id == targetPlayableID && !(existing?.isCompleted ?? false)
 
         var episodeMap = existing?.episodePositions ?? [:]
+        var completedEpisodes = existing?.completedEpisodeIDs ?? []
         if section == .series, let existing {
             let prevID = existing.playableItem.id
             if existing.isCompleted {
                 episodeMap.removeValue(forKey: prevID)
+                completedEpisodes.insert(prevID)
             } else if existing.positionSeconds >= 3 {
                 episodeMap[prevID] = existing.positionSeconds
             }
@@ -1669,7 +1682,8 @@ nonisolated enum WatchHistory {
             durationSeconds: restoredDuration,
             hiddenFromContinueWatching: false,
             watchedAt: now,
-            episodePositions: episodeMap
+            episodePositions: episodeMap,
+            completedEpisodeIDs: completedEpisodes
         )
         let remaining = entries.filter { $0.id != entryID }
         return Array(([updatedEntry] + remaining).prefix(maxEntries))
@@ -1706,6 +1720,7 @@ nonisolated enum WatchHistory {
         if section == .series {
             if entry.isCompleted {
                 entry.episodePositions.removeValue(forKey: activeEpisodeID)
+                entry.completedEpisodeIDs.insert(activeEpisodeID)
             } else if entry.positionSeconds >= 10 {
                 entry.episodePositions[activeEpisodeID] = entry.positionSeconds
                 entry.episodePositions = trimmedEpisodePositions(entry.episodePositions, keeping: activeEpisodeID)
@@ -2963,6 +2978,20 @@ nonisolated struct TopShelfSnapshot: Codable, Hashable, Sendable {
     var showSmartRecommendations: Bool? = nil
     var showTVGuide: Bool? = nil
     var providerScopeKey: String? = nil
+    var isLibraryReady: Bool? = nil
+
+    /// True only when the main app confirmed the library finished loading AND at least one item has HeadBoard-safe HTTPS artwork.
+    var isDisplayReady: Bool {
+        guard isLibraryReady == true, !items.isEmpty else { return false }
+        let preferBackdrop = style == "carousel"
+        return items.contains { entry in
+            if preferBackdrop {
+                return TopShelfEntry.headBoardSafeImageURL(entry.backdropURL) != nil
+                    || TopShelfEntry.headBoardSafeImageURL(entry.artworkURL) != nil
+            }
+            return TopShelfEntry.headBoardSafeImageURL(entry.artworkURL) != nil
+        }
+    }
 }
 
 nonisolated enum SharedTopShelfStore {
@@ -3770,6 +3799,9 @@ nonisolated enum ProviderCredentialsStore {
         syncWithICloud: Bool = true,
         defaults: UserDefaults = .standard
     ) -> Bool {
+        #if DEBUG
+        guard !ProcessInfo.processInfo.arguments.contains("-UITestMode") else { return true }
+        #endif
         let clean = credentials.normalized
         guard clean.isComplete else {
             setICloudSyncEnabled(syncWithICloud, defaults: defaults)
@@ -3791,6 +3823,9 @@ nonisolated enum ProviderCredentialsStore {
     }
 
     static func clear(defaults: UserDefaults = .standard) {
+        #if DEBUG
+        guard !ProcessInfo.processInfo.arguments.contains("-UITestMode") else { return }
+        #endif
         if isICloudSyncEnabled(defaults: defaults) {
             NSUbiquitousKeyValueStore.default.removeObject(forKey: ubiquitousKey)
             NSUbiquitousKeyValueStore.default.synchronize()
@@ -4917,6 +4952,9 @@ nonisolated enum AppSettingsStore {
     }
 
     static func save(_ settings: AppSettings, markSharedModified: Bool = true, defaults: UserDefaults = .standard) {
+        #if DEBUG
+        guard !ProcessInfo.processInfo.arguments.contains("-UITestMode") else { return }
+        #endif
         guard let data = try? JSONEncoder().encode(settings) else { return }
         defaults.set(data, forKey: key)
         if markSharedModified {
@@ -5061,6 +5099,9 @@ nonisolated enum UserLibrarySyncMerger {
                     }
                     winner.episodePositions = mergedPositions
                 }
+                if !loser.completedEpisodeIDs.isEmpty {
+                    winner.completedEpisodeIDs.formUnion(loser.completedEpisodeIDs)
+                }
                 byID[entry.id] = winner
             } else {
                 byID[entry.id] = entry
@@ -5123,6 +5164,183 @@ final class StreamReconnectTimer {
     func cancel() {
         task?.cancel()
         task = nil
+    }
+}
+
+// MARK: - Live Stream Caching, Stall Watchdog & Preview Handoff Policies
+
+nonisolated enum LiveCachingPolicy {
+    static let presetOptionsMs: [Int] = [600, 1500, 3000, 5000]
+
+    /// Preserves the user's configured live jitter buffer across initial play, reconnects, failovers, and resets.
+    static func effectiveCachingMs(configuredMs: Int, isLowData: Bool) -> Int {
+        let base = configuredMs > 0 ? configuredMs : 1500
+        let clamped = min(max(base, 600), 10_000)
+        return isLowData ? min(clamped, 1000) : clamped
+    }
+}
+
+nonisolated enum PreviewHandoffPolicy {
+    static let maxRetirementWaitSeconds: Double = 1.5
+
+    /// On 1-connection (or unknown-limit) providers, wait for any in-flight off-main player retirement
+    /// to finish closing its socket before opening the next live stream.
+    static func shouldAwaitRetirementBeforePlay(reportedMaxConnections: Int?) -> Bool {
+        if let limit = reportedMaxConnections, limit >= 2 { return false }
+        return true
+    }
+}
+
+nonisolated struct LiveStreamStallWatchdog: Sendable {
+    struct StatsSample: Equatable, Sendable {
+        let displayedPictures: UInt64
+        let playedAudioBuffers: UInt64
+        let demuxReadBytes: UInt64
+    }
+
+    enum Status: Equatable, Sendable {
+        case paused
+        case starting
+        case healthy
+        case buffering(elapsedSeconds: Double)
+        case stalled
+    }
+
+    private struct MonotonicCounter: Sendable {
+        var baseline: UInt64?
+
+        mutating func reset() {
+            baseline = nil
+        }
+
+        /// Baselines on first read, rebaselines on drops (reset or uninitialized spike), and returns true only on strict increase.
+        mutating func record(_ value: UInt64) -> Bool {
+            guard let previous = baseline else {
+                baseline = value
+                return false
+            }
+            if value > previous {
+                baseline = value
+                return true
+            }
+            if value < previous {
+                baseline = value
+            }
+            return false
+        }
+    }
+
+    let startupTimeoutSeconds: Double
+    let stallTimeoutSeconds: Double
+    let recoveryConfirmationSeconds: Double
+
+    private(set) var hasRenderedOutput = false
+    private(set) var hasRenderedVideo = false
+    private(set) var hasRenderedAudio = false
+    private(set) var stalledSeconds: Double = 0
+    private(set) var healthyStreakSeconds: Double = 0
+    private var lastSampleUptime: Double?
+    private var needsRebaselineAfterPause = false
+    private var videoCounter = MonotonicCounter()
+    private var audioCounter = MonotonicCounter()
+    private var demuxCounter = MonotonicCounter()
+
+    var hasConfirmedRecovery: Bool {
+        hasRenderedOutput && healthyStreakSeconds >= recoveryConfirmationSeconds
+    }
+
+    init(
+        startupTimeoutSeconds: Double = 15.0,
+        stallTimeoutSeconds: Double = 10.0,
+        recoveryConfirmationSeconds: Double = 8.0
+    ) {
+        self.startupTimeoutSeconds = startupTimeoutSeconds
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.recoveryConfirmationSeconds = max(1.0, recoveryConfirmationSeconds)
+    }
+
+    mutating func reset() {
+        hasRenderedOutput = false
+        hasRenderedVideo = false
+        hasRenderedAudio = false
+        stalledSeconds = 0
+        healthyStreakSeconds = 0
+        lastSampleUptime = nil
+        needsRebaselineAfterPause = false
+        videoCounter.reset()
+        audioCounter.reset()
+        demuxCounter.reset()
+    }
+
+    mutating func recordSample(
+        uptimeSeconds: Double,
+        isUserPaused: Bool,
+        isBuffering: Bool,
+        stats: StatsSample?
+    ) -> Status {
+        if isUserPaused {
+            stalledSeconds = 0
+            healthyStreakSeconds = 0
+            needsRebaselineAfterPause = true
+            lastSampleUptime = uptimeSeconds
+            return .paused
+        }
+
+        if needsRebaselineAfterPause {
+            needsRebaselineAfterPause = false
+            videoCounter.reset()
+            audioCounter.reset()
+            demuxCounter.reset()
+            lastSampleUptime = uptimeSeconds
+            stalledSeconds = 0
+            healthyStreakSeconds = 0
+        }
+
+        let dt = lastSampleUptime.map { min(max(0, uptimeSeconds - $0), 2.0) } ?? 0
+        lastSampleUptime = uptimeSeconds
+
+        var renderedProgress = false
+        var demuxProgress = false
+
+        if let stats {
+            let videoAdvanced = videoCounter.record(stats.displayedPictures)
+            let audioAdvanced = audioCounter.record(stats.playedAudioBuffers)
+            demuxProgress = demuxCounter.record(stats.demuxReadBytes)
+
+            // Treat a positive displayed-picture count (after rebaseline/validation) as video-bearing
+            // so a frozen first frame cannot hide behind continuing audio buffers.
+            if videoAdvanced || (stats.displayedPictures > 0 && stats.displayedPictures < 1_000_000) {
+                hasRenderedVideo = true
+            }
+            if audioAdvanced { hasRenderedAudio = true }
+
+            if hasRenderedVideo {
+                // Once video frames have rendered, a frozen picture is a stall even if demux bytes or audio keep arriving.
+                renderedProgress = videoAdvanced
+            } else if hasRenderedAudio {
+                renderedProgress = audioAdvanced
+            } else {
+                renderedProgress = videoAdvanced || audioAdvanced
+            }
+        }
+
+        if renderedProgress {
+            hasRenderedOutput = true
+            stalledSeconds = 0
+            healthyStreakSeconds += dt
+            return .healthy
+        }
+
+        healthyStreakSeconds = 0
+        stalledSeconds += dt
+        let threshold = hasRenderedOutput ? stallTimeoutSeconds : startupTimeoutSeconds
+        if stalledSeconds >= threshold {
+            return .stalled
+        }
+        if isBuffering || (!hasRenderedOutput && demuxProgress) || (hasRenderedOutput && stalledSeconds >= 2.0) {
+            return .buffering(elapsedSeconds: stalledSeconds)
+        }
+        return hasRenderedOutput ? .healthy : .starting
     }
 }
 

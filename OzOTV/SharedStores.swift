@@ -100,12 +100,10 @@ final class IPTVStore {
     var epgLastSyncedAt: Date?
     var realLiveChannelCount: Int = 0
     var isLoadingXMLTV = false
-    #if os(tvOS)
     private var tvGuideOptionsByProvider: [String: TVGuideOptions] = [:]
     @ObservationIgnored private var tvGuideSourceSignature: String?
     private var tvGuideManualChannelIDs: [String: String] = [:]
     private var preferNativeEPGOverPublic = false
-    #endif
     @ObservationIgnored private var parsedEPGFeed = ParsedXMLTVFeed(programsByChannelID: [:], channels: [])
     @ObservationIgnored private var iptvOrgAliases: [String: String] = ChannelLogoCatalog.loadCachedAliasMap() ?? [:]
     @ObservationIgnored private var epgPackSignatureLoaded: String?
@@ -472,7 +470,6 @@ final class IPTVStore {
         liveLogoLoadTask = nil
         accountInfo = nil
         mediaInfoCache = [:]
-        MediaInfoDiskCache.clear()
         invalidateV2Caches()
 
         isLoading = false
@@ -495,6 +492,41 @@ final class IPTVStore {
         lastLibrarySyncDate = .now
         let total = demoItems.values.reduce(0) { $0 + $1.count }
         message = "Demo Mode · \(total) sample streams"
+    }
+
+    func loadUITestCatalog() {
+        catalogGeneration &+= 1
+        embeddedEPGURL = nil
+        clearSmartEPGData()
+        backgroundEnrichTask?.cancel()
+        mediaInfoSaveTask?.cancel()
+        mediaInfoLoadTask?.cancel()
+        liveLogoLoadTask?.cancel()
+        liveLogoLoadTask = nil
+        accountInfo = nil
+        mediaInfoCache = [:]
+        invalidateV2Caches()
+
+        isLoading = false
+        hasError = false
+        isDemoMode = true
+        loadedAccountKey = "uitest"
+        let testItems: [LibrarySection: [StreamItem]] = [
+            .live: UITestCatalog.liveItems,
+            .movies: UITestCatalog.movieItems,
+            .series: UITestCatalog.seriesItems
+        ]
+        let testCategories: [LibrarySection: [ProviderCategory]] = [
+            .live: UITestCatalog.liveCategories,
+            .movies: UITestCatalog.movieCategories,
+            .series: UITestCatalog.seriesCategories
+        ]
+        items = testItems
+        categories = testCategories
+        categoryPreviews = testItems.mapValues { CategoryPreviewBuilder.build(from: $0) }
+        lastLibrarySyncDate = .now
+        let total = testItems.values.reduce(0) { $0 + $1.count }
+        message = "\(UITestCatalog.providerName) · \(total) streams"
     }
 
     func connect(
@@ -736,14 +768,11 @@ final class IPTVStore {
         cachedPrimaryEPGIndex = []
         cachedVODMovieLookup = [:]
         cachedVODLookupStamp = nil
-        #if os(tvOS)
         tvGuideSourceSignature = nil
         tvGuideManualChannelIDs = [:]
         preferNativeEPGOverPublic = false
-        #endif
     }
 
-    #if os(tvOS)
     func tvGuideOptions(for credentials: ProviderCredentials) -> TVGuideOptions {
         guard credentials.isComplete else { return TVGuideOptions() }
         let id = SavedProviderProfile.profileID(for: credentials)
@@ -774,7 +803,6 @@ final class IPTVStore {
             }
         }
     }
-    #endif
 
     private func guideWindowPlan(manualMatches: [String: String]) -> (offsets: [String: Set<Int>], ids: Set<String>) {
         var offsets: [String: Set<Int>] = [:]
@@ -827,6 +855,7 @@ final class IPTVStore {
         preferNativeEPGOverPublic = !clean.isM3U && clean.xmltvURL.isEmpty
         let preserveSourcePriority = true
         #else
+        guard isTVGuideEnabled(for: clean) else { return }
         let liveCats = categories[.live] ?? []
         let liveSample = Array((items[.live] ?? []).prefix(250))
 
@@ -1436,7 +1465,7 @@ final class IPTVStore {
     }
 
     func fetchSeriesDetails(seriesID: String, server: String, username: String, password: String) async throws -> SeriesDetails {
-        if isDemoMode, let demo = DemoCatalog.seriesDetails(for: seriesID) {
+        if isDemoMode, let demo = UITestCatalog.seriesDetails(for: seriesID) ?? DemoCatalog.seriesDetails(for: seriesID) {
             return demo
         }
         guard let base = URL(string: server) else { throw URLError(.badURL) }
@@ -1483,16 +1512,6 @@ final class IPTVStore {
         }
         return nil
     }
-
-    #if os(tvOS)
-    @discardableResult
-    func verifyMultiViewAccount(for credentials: ProviderCredentials, refresh: Bool = false) async -> XtreamAccountInfo? {
-        guard !isDemoMode, !credentials.isM3U, hasCatalog(for: credentials),
-              let url = URL(string: credentials.normalized.server) else { return nil }
-        if !refresh, let accountInfo { return accountInfo }
-        return await fetchAccountInfo(base: url, username: credentials.username, password: credentials.password)
-    }
-    #endif
 
     private func applyOffset(_ programs: [EPGProgram], for item: StreamItem?) -> [EPGProgram] {
         let delta = item.map { effectiveEPGOffsetMinutes(for: $0) } ?? providerEPGOffsetMinutes
@@ -1752,11 +1771,11 @@ final class IPTVStore {
             return cached
         }
         if isDemoMode {
-            if let demoMovie = DemoCatalog.movieDetails(for: item.id) {
+            if let demoMovie = UITestCatalog.movieDetails(for: item.id) ?? DemoCatalog.movieDetails(for: item.id) {
                 mediaInfoCache[cacheKey] = demoMovie
                 return demoMovie
             }
-            if section == .series, let meta = (seriesDetails ?? DemoCatalog.seriesDetails(for: item.id))?.info {
+            if section == .series, let meta = (seriesDetails ?? UITestCatalog.seriesDetails(for: item.id) ?? DemoCatalog.seriesDetails(for: item.id))?.info {
                 let info = MediaInfoDetails.fromSeriesMetadata(meta, fallbackTitle: item.name, fallbackArtwork: item.artwork)
                 mediaInfoCache[cacheKey] = info
                 return info
@@ -2516,6 +2535,14 @@ final class IPTVStore {
         return "\(secKey)|\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
     }
 
+    private func smartHubsCacheKey(
+        hiddenCategoryKeys: Set<String>,
+        kidsMode: Bool,
+        tasteProfile: TasteProfile
+    ) -> String {
+        "\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
+    }
+
     func smartHubs(
         hiddenCategoryKeys: Set<String>,
         kidsMode: Bool,
@@ -2524,7 +2551,7 @@ final class IPTVStore {
     ) -> [SmartHubMatch] {
         _ = discoveryRevision
         ensureV2CachesFresh()
-        let cacheKey = "\(kidsMode ? 1 : 0)|\(tasteCacheSignature(tasteProfile))|\(hiddenCategoryKeys.sorted().joined(separator: ","))"
+        let cacheKey = smartHubsCacheKey(hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
         if let cached = smartHubsCache[cacheKey] {
             return cached
         }
@@ -2545,7 +2572,9 @@ final class IPTVStore {
             let itemsSnap = items
             let catsSnap = categories
             let epoch = discoveryEpoch
+            let slowDelay = UITestLaunchConfig.slowDiscover
             Task { [weak self] in
+                if slowDelay { try? await Task.sleep(for: .milliseconds(1200)) }
                 let built = await Task.detached(priority: .userInitiated) {
                     SmartHubCatalog.buildMatches(
                         items: itemsSnap,
@@ -2582,7 +2611,9 @@ final class IPTVStore {
             let itemsSnap = items
             let catsSnap = categories
             let epoch = discoveryEpoch
+            let slowDelay = UITestLaunchConfig.slowDiscover
             Task { [weak self] in
+                if slowDelay { try? await Task.sleep(for: .milliseconds(1200)) }
                 let built = await Task.detached(priority: .userInitiated) {
                     OzStorefrontEngine.buildTopTen(
                         sections: sections,
@@ -2620,7 +2651,9 @@ final class IPTVStore {
             let itemsSnap = items
             let catsSnap = categories
             let epoch = discoveryEpoch
+            let slowDelay = UITestLaunchConfig.slowDiscover
             Task { [weak self] in
+                if slowDelay { try? await Task.sleep(for: .milliseconds(1200)) }
                 let built = await Task.detached(priority: .userInitiated) {
                     OzStorefrontEngine.buildEditorialShelves(
                         sections: sections,
@@ -2649,19 +2682,26 @@ final class IPTVStore {
         _ = discoveryRevision
         ensureV2CachesFresh()
         if isLoading { return true }
-        guard sections.contains(where: { !(items[$0] ?? []).isEmpty }) else { return false }
+        let hasVOD = sections.contains(where: { !(items[$0] ?? []).isEmpty })
+        let hasAnyItems = !items.values.allSatisfy(\.isEmpty)
         let tKey = topTenCacheKey(sections: sections, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
         let eKey = editorialCacheKey(sections: sections, hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
-        return topTenCache[tKey] == nil || editorialShelvesCache[eKey] == nil
+        let hKey = smartHubsCacheKey(hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        let vodLoading = hasVOD && (topTenCache[tKey] == nil || editorialShelvesCache[eKey] == nil)
+        let hubsLoading = hasAnyItems && smartHubsCache[hKey] == nil
+        return vodLoading || hubsLoading
     }
 
-    /// Warms Discover Top 10 off the main thread only when Smart Recommendations is enabled.
+    /// Warms Discover shelves off the main thread only when Smart Recommendations is enabled.
     func prewarmDiscovery(
         hiddenCategoryKeys: Set<String>,
         kidsMode: Bool,
         tasteProfile: TasteProfile
     ) {
+        guard !UITestLaunchConfig.slowDiscover else { return }
         _ = topTen(sections: [.movies, .series], hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        _ = smartHubs(hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
+        _ = editorialShelves(sections: [.movies, .series], hiddenCategoryKeys: hiddenCategoryKeys, kidsMode: kidsMode, tasteProfile: tasteProfile)
     }
 
     /// Cached "More Like This" lookup so Movie/Series Details don't re-scan the catalog on every focus tick.
@@ -2885,6 +2925,33 @@ final class UserLibraryStore {
     }
 
     init() {
+        if UITestLaunchConfig.isEnabled {
+            profiles = [UserProfile.mainDefault]
+            activeProfile = UserProfile.mainDefault
+            activeProviderScopeKey = "uitest"
+            watchHistory = UITestLaunchConfig.skipContinueWatching ? [] : UITestCatalog.seedWatchHistory
+            historyClearedAt = nil
+            deletedHistoryIDs = [:]
+            favourites = UITestCatalog.seedFavourites
+            favouritesUpdatedAt = .distantPast
+            watchLater = []
+            watchLaterUpdatedAt = .distantPast
+            lastPlayed = nil
+            hiddenCategoryKeys = []
+            hiddenCategoriesUpdatedAt = .distantPast
+            tasteProfile = .default
+            customChannelLists = []
+            customListsUpdatedAt = .distantPast
+            pinnedCategoryKeys = []
+            pinnedCategoriesUpdatedAt = .distantPast
+            lastChannelRecall = LastChannelRecall()
+            lastChannelRecallUpdatedAt = .distantPast
+            programReminders = []
+            knownSeriesEpisodeCounts = [:]
+            newEpisodeAlerts = []
+            newEpisodeAlertsUpdatedAt = .distantPast
+            return
+        }
         let defaults = UserDefaults.standard
         let loadedProfiles = UserProfileStore.loadProfiles(defaults: defaults)
         let savedActiveID = UserProfileStore.activeProfileID(defaults: defaults)
@@ -4224,13 +4291,15 @@ final class UserLibraryStore {
             saveHistory(syncCloud: shouldSyncTopShelf || didComplete)
         } else {
             pendingCheckpointHistory = nextHistory
-            ProviderScopeStorage.saveHistory(
-                nextHistory,
-                clearedAt: historyClearedAt,
-                deletedIDs: deletedHistoryIDs,
-                profilePrefix: activeProfile.storagePrefix,
-                scopeKey: activeProviderScopeKey
-            )
+            if !UITestLaunchConfig.isEnabled {
+                ProviderScopeStorage.saveHistory(
+                    nextHistory,
+                    clearedAt: historyClearedAt,
+                    deletedIDs: deletedHistoryIDs,
+                    profilePrefix: activeProfile.storagePrefix,
+                    scopeKey: activeProviderScopeKey
+                )
+            }
             return
         }
 
@@ -4681,13 +4750,14 @@ final class UserLibraryStore {
             }
         }
 
-        // 3. Shared Settings (only apply if merged is newer than local sharedUpdatedAt)
+        // 3. Shared Settings (only apply if merged is newer than local sharedUpdatedAt; clamp future clocks)
         let localSettingsDate = AppSettingsStore.sharedUpdatedAt(defaults: defaults)
-        if merged.sharedSettings.updatedAt > localSettingsDate {
+        let clampedSettingsDate = min(merged.sharedSettings.updatedAt, Date.now)
+        if clampedSettingsDate > localSettingsDate {
             let updatedLocal = merged.sharedSettings.applying(to: currentSettings)
             currentSettings = updatedLocal
             AppSettingsStore.save(updatedLocal, markSharedModified: false, defaults: defaults)
-            AppSettingsStore.setSharedUpdatedAt(merged.sharedSettings.updatedAt, defaults: defaults)
+            AppSettingsStore.setSharedUpdatedAt(clampedSettingsDate, defaults: defaults)
         }
 
         // 4. EPG Config (overrides, channel offsets, regional packs)
@@ -4726,6 +4796,7 @@ final class UserLibraryStore {
         #if !os(tvOS)
         return
         #else
+        guard !UITestLaunchConfig.isEnabled else { return }
         if let store {
             cachedStore = store
             cachedLibraryItems = store.items
@@ -4740,6 +4811,24 @@ final class UserLibraryStore {
         let resolvedStore = store ?? cachedStore
         let activeSettings = cachedSettings
         let activeCredentials = cachedCredentials
+        let catalogReady = resolvedStore.map { store in
+            !store.isLoading
+                && store.lastLibrarySyncDate != nil
+                && store.items.values.contains(where: { !$0.isEmpty })
+        } ?? false
+        guard catalogReady else {
+            topShelfEnrichmentTask?.cancel()
+            // Never publish partial/broken cards while the library is still loading.
+            // Keep an already-ready snapshot for the same provider; otherwise clear so tvOS shows the static OzOTV logo.
+            let existing = SharedTopShelfStore.load()
+            let existingStillValid = existing?.isDisplayReady == true
+                && (activeProviderScopeKey.isEmpty || existing?.providerScopeKey == activeProviderScopeKey)
+            if !existingStillValid {
+                SharedTopShelfStore.clear()
+                TVTopShelfContentProvider.topShelfContentDidChange()
+            }
+            return
+        }
         let resolvedLang = (AppLanguage(rawValue: activeSettings.appLanguage) ?? .system).resolved()
         let restrictToFamilySafe = activeSettings.hasParentalPIN && activeSettings.maxMovieRating != "all"
 
@@ -4853,22 +4942,29 @@ final class UserLibraryStore {
                 return (entries: entries, targets: result.targets, backupMovies: result.backupMovies)
             }.value
 
-            // Gate Keychain publication on @MainActor generation + scope so an old provider task can never resurrect stale Top Shelf items
+            // Gate Keychain publication on @MainActor generation + scope + readiness so an old or loading task never publishes broken cards
             guard !Task.isCancelled, let self,
                   self.topShelfGeneration == expectedTopShelfGen,
-                  self.activeProviderScopeKey == snapshotScopeKey else { return }
-            SharedTopShelfStore.save(
-                TopShelfSnapshot(
-                    items: curated.entries,
-                    updatedAt: Date(),
-                    style: style,
-                    languageCode: resolvedLang.rawValue,
-                    isKidsProfile: snapshotIsKids,
-                    showSmartRecommendations: snapshotShowSmartRecs,
-                    showTVGuide: snapshotShowTVGuide,
-                    providerScopeKey: snapshotScopeKey
-                )
+                  self.activeProviderScopeKey == snapshotScopeKey,
+                  resolvedStore?.isLoading != true else { return }
+            let pass1Snapshot = TopShelfSnapshot(
+                items: curated.entries,
+                updatedAt: Date(),
+                style: style,
+                languageCode: resolvedLang.rawValue,
+                isKidsProfile: snapshotIsKids,
+                showSmartRecommendations: snapshotShowSmartRecs,
+                showTVGuide: snapshotShowTVGuide,
+                providerScopeKey: snapshotScopeKey,
+                isLibraryReady: true
             )
+            if pass1Snapshot.isDisplayReady {
+                SharedTopShelfStore.save(pass1Snapshot)
+                TVTopShelfContentProvider.topShelfContentDidChange()
+            } else if curated.targets.isEmpty {
+                SharedTopShelfStore.clear()
+                TVTopShelfContentProvider.topShelfContentDidChange()
+            }
             // Persist rescued HTTPS artwork back onto lastPlayed so subsequent progress updates keep it immediately
             if var currentLast = self.lastPlayed,
                let enrichedLast = curated.entries.first(where: { $0.id == currentLast.id }) {
@@ -4886,7 +4982,6 @@ final class UserLibraryStore {
                     self.saveLastPlayed()
                 }
             }
-            TVTopShelfContentProvider.topShelfContentDidChange()
 
             guard let resolvedStore, (activeCredentials.isComplete || resolvedStore.isDemoMode), !curated.targets.isEmpty else { return }
             var enriched = curated.entries
@@ -4967,16 +5062,18 @@ final class UserLibraryStore {
                 }
             }
 
-            guard !Task.isCancelled, changed,
-                  self.topShelfGeneration == expectedTopShelfGen,
-                  self.activeProviderScopeKey == snapshotScopeKey else { return }
-            // Run final reachability pass so any newly fetched MediaInfo URLs are guaranteed 200/206 HTTPS images
-            let verifiedFinal = await TopShelfArtworkResolver.shared.enrichEntries(enriched).entries
             guard !Task.isCancelled,
                   self.topShelfGeneration == expectedTopShelfGen,
-                  self.activeProviderScopeKey == snapshotScopeKey else { return }
-            SharedTopShelfStore.save(
-                TopShelfSnapshot(
+                  self.activeProviderScopeKey == snapshotScopeKey,
+                  resolvedStore.isLoading == false else { return }
+            if changed || !pass1Snapshot.isDisplayReady {
+                // Run final reachability pass so any newly fetched MediaInfo URLs are guaranteed 200/206 HTTPS images
+                let verifiedFinal = await TopShelfArtworkResolver.shared.enrichEntries(enriched).entries
+                guard !Task.isCancelled,
+                      self.topShelfGeneration == expectedTopShelfGen,
+                      self.activeProviderScopeKey == snapshotScopeKey,
+                      resolvedStore.isLoading == false else { return }
+                let finalSnapshot = TopShelfSnapshot(
                     items: verifiedFinal,
                     updatedAt: Date(),
                     style: style,
@@ -4984,15 +5081,37 @@ final class UserLibraryStore {
                     isKidsProfile: snapshotIsKids,
                     showSmartRecommendations: snapshotShowSmartRecs,
                     showTVGuide: snapshotShowTVGuide,
-                    providerScopeKey: snapshotScopeKey
+                    providerScopeKey: snapshotScopeKey,
+                    isLibraryReady: true
                 )
-            )
-            TVTopShelfContentProvider.topShelfContentDidChange()
+                if finalSnapshot.isDisplayReady {
+                    SharedTopShelfStore.save(finalSnapshot)
+                } else {
+                    SharedTopShelfStore.clear()
+                }
+                TVTopShelfContentProvider.topShelfContentDidChange()
+            }
         }
         #endif
     }
 
+    func seedForUITest(skipHistory: Bool = false) {
+        activeProviderScopeKey = "uitest"
+        watchHistory = skipHistory ? [] : UITestCatalog.seedWatchHistory
+        favourites = UITestCatalog.seedFavourites
+        watchLater = []
+        hiddenCategoryKeys = []
+        pinnedCategoryKeys = []
+        newEpisodeAlerts = []
+        customChannelLists = []
+        lastChannelRecall = LastChannelRecall()
+        lastPlayed = nil
+        recommendations = .empty
+        tasteProfile = .default
+    }
+
     private func saveHistory(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         ProviderScopeStorage.saveHistory(
             watchHistory,
             clearedAt: historyClearedAt,
@@ -5016,6 +5135,7 @@ final class UserLibraryStore {
     }
 
     private func saveLastChannelRecall(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         Self.encode(lastChannelRecall, forKey: scopedKey(Self.lastChannelRecallKey), into: UserDefaults.standard)
         UserDefaults.standard.set(lastChannelRecallUpdatedAt, forKey: scopedKey(Self.lastChannelRecallUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
@@ -5029,6 +5149,7 @@ final class UserLibraryStore {
     }
 
     private func saveNewEpisodeAlerts(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         NewEpisodeRadarStore.saveAlerts(newEpisodeAlerts, profilePrefix: activeProfile.storagePrefix)
         UserDefaults.standard.set(newEpisodeAlertsUpdatedAt, forKey: scopedKey(Self.newEpisodeAlertsUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
@@ -5042,6 +5163,7 @@ final class UserLibraryStore {
     }
 
     private func saveFavourites(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         ProviderScopeStorage.saveFavourites(
             favourites,
             updatedAt: favouritesUpdatedAt,
@@ -5062,6 +5184,7 @@ final class UserLibraryStore {
     }
 
     private func saveWatchLater(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         Self.encode(watchLater, forKey: scopedKey(Self.watchLaterKey), into: UserDefaults.standard)
         UserDefaults.standard.set(watchLaterUpdatedAt, forKey: scopedKey(Self.watchLaterUpdatedAtKey))
         if syncCloud { syncMutationRevision &+= 1 }
@@ -5075,6 +5198,7 @@ final class UserLibraryStore {
     }
 
     private func saveHiddenCategories(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         let sorted = Array(hiddenCategoryKeys).sorted()
         UserDefaults.standard.set(sorted, forKey: scopedKey(Self.hiddenCategoriesKey))
         UserDefaults.standard.set(hiddenCategoriesUpdatedAt, forKey: scopedKey(Self.hiddenCategoriesUpdatedAtKey))
@@ -5089,10 +5213,12 @@ final class UserLibraryStore {
     }
 
     private func saveLastPlayed() {
+        guard !UITestLaunchConfig.isEnabled else { return }
         Self.encode(lastPlayed, forKey: scopedKey(Self.lastPlayedKey), into: UserDefaults.standard)
     }
 
     private func saveTasteProfile(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         Self.encode(tasteProfile, forKey: scopedKey(Self.tasteProfileKey), into: UserDefaults.standard)
         if syncCloud { syncMutationRevision &+= 1 }
         guard syncCloud, ProviderCredentialsStore.isICloudSyncEnabled() else { return }
@@ -5106,6 +5232,7 @@ final class UserLibraryStore {
     }
 
     private func saveCustomChannelLists(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         if syncCloud { customListsUpdatedAt = .now }
         Self.encode(customChannelLists, forKey: scopedKey(Self.customChannelListsKey), into: UserDefaults.standard)
         UserDefaults.standard.set(customListsUpdatedAt, forKey: scopedKey(Self.customChannelListsUpdatedAtKey))
@@ -5119,6 +5246,7 @@ final class UserLibraryStore {
     }
 
     private func savePinnedCategories(syncCloud: Bool = true) {
+        guard !UITestLaunchConfig.isEnabled else { return }
         if syncCloud { pinnedCategoriesUpdatedAt = .now }
         let sorted = Array(pinnedCategoryKeys).sorted()
         UserDefaults.standard.set(sorted, forKey: scopedKey(Self.pinnedCategoriesKey))
@@ -5258,7 +5386,17 @@ final class NearbyProviderSync {
         listener.service = NWListener.Service(name: UIDevice.current.name, type: Self.companionServiceType)
         listener.newConnectionHandler = { [weak self] connection in
             connection.start(queue: .main)
+            let completed = OnceFlag()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+                if completed.tryFire() {
+                    connection.cancel()
+                }
+            }
             Self.receiveFramedMessage(on: connection) { [weak self] data in
+                guard completed.tryFire() else {
+                    connection.cancel()
+                    return
+                }
                 Task { @MainActor [weak self] in
                     guard let self else {
                         connection.cancel()
@@ -5347,7 +5485,8 @@ final class NearbyProviderSync {
                         updatedAt: .now
                     )
                     status.needsInitialSetup = (self.activeSetupPairingCode != nil)
-                    status.syncAccountKey = self.syncAccountKey.isEmpty ? nil : self.syncAccountKey
+                    // Never expose syncAccountKey on unauthenticated status probes; matching devices already derive it locally.
+                    status.syncAccountKey = nil
                     if let reply = NearbySyncEnvelope.encode(.companionStatus(status)) {
                         connection.send(content: reply, isComplete: true, completion: .contentProcessed { _ in
                             connection.cancel()
@@ -5708,7 +5847,7 @@ final class NearbyProviderSync {
 
     func startSharing(credentials: ProviderCredentials) {
         stopSharing()
-        guard let payload = NearbySyncEnvelope.encode(.credentials(credentials.normalized)) else { return }
+        guard credentials.isComplete else { return }
         guard let listener = try? NWListener(using: .tcp) else {
             statusMessage = "Could not start local Wi-Fi sharing."
             return
@@ -5716,11 +5855,14 @@ final class NearbyProviderSync {
         listener.service = NWListener.Service(name: UIDevice.current.name, type: Self.serviceType)
         listener.newConnectionHandler = { [weak self] connection in
             connection.start(queue: .main)
-            // Receive in parallel with sending credentials so a Handoff sender is never hit with a premature cancel/RST
+            // Only accept incoming playback handoffs on the legacy sync service; never push plaintext provider credentials unauthenticated.
             let closed = OnceFlag()
             let closeOnce: @Sendable () -> Void = {
                 guard closed.tryFire() else { return }
                 connection.cancel()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                closeOnce()
             }
             connection.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, _ in
                 if let data, case let .handoff(handoff) = NearbySyncEnvelope.decode(from: data) {
@@ -5732,11 +5874,6 @@ final class NearbyProviderSync {
                     closeOnce()
                 }
             }
-            connection.send(content: payload, isComplete: true, completion: .contentProcessed { _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    closeOnce()
-                }
-            })
         }
         listener.stateUpdateHandler = { [weak self, weak listener] state in
             Task { @MainActor [weak self, weak listener] in
