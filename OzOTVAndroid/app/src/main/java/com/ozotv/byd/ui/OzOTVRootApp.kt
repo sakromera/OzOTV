@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChildCare
@@ -73,6 +74,7 @@ import com.ozotv.byd.ui.screens.PlayerScreen
 import com.ozotv.byd.ui.screens.ProfilesScreen
 import com.ozotv.byd.ui.screens.SearchScreen
 import com.ozotv.byd.ui.screens.SeriesDetailScreen
+import com.ozotv.byd.ui.screens.SettingsPinField
 import com.ozotv.byd.ui.screens.SetupAndSettingsScreen
 import com.ozotv.byd.ui.theme.LocalOzPalette
 import kotlinx.coroutines.delay
@@ -141,7 +143,8 @@ fun OzOTVRootApp(
             .background(palette.background)
             .safeDrawingPadding()
     ) {
-        val isWidescreen = state.isTvDevice || maxWidth >= 720.dp
+        val wideSettings = maxWidth >= 720.dp
+        val isWidescreen = state.isTvDevice || wideSettings
 
         if (isWidescreen) {
             Row(modifier = Modifier.fillMaxSize()) {
@@ -157,7 +160,7 @@ fun OzOTVRootApp(
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     BydTopStatusBar(state = state, viewModel = viewModel)
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        MainScreenContent(state = state, viewModel = viewModel)
+                        MainScreenContent(state, viewModel, wideSettings)
                     }
                 }
             }
@@ -166,7 +169,7 @@ fun OzOTVRootApp(
             Column(modifier = Modifier.fillMaxSize()) {
                 BydTopStatusBar(state = state, viewModel = viewModel, compact = true)
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    MainScreenContent(state = state, viewModel = viewModel)
+                    MainScreenContent(state, viewModel, wideSettings)
                 }
                 BydPortraitBottomBar(
                     activeTab = state.activeTab,
@@ -200,7 +203,8 @@ fun OzOTVRootApp(
 @Composable
 private fun MainScreenContent(
     state: OzOTVUiState,
-    viewModel: OzOTVViewModel
+    viewModel: OzOTVViewModel,
+    wideSettings: Boolean
 ) {
     when {
         state.selectedMovie != null -> MovieDetailScreen(state.selectedMovie, state, viewModel)
@@ -212,7 +216,45 @@ private fun MainScreenContent(
             NavTab.SERIES -> CatalogScreen(LibrarySection.SERIES, state, viewModel)
             NavTab.SEARCH -> SearchScreen(state, viewModel)
             NavTab.PROFILES -> ProfilesScreen(state, viewModel)
-            NavTab.SETTINGS -> SetupAndSettingsScreen(state, viewModel)
+            NavTab.SETTINGS -> SettingsRoute(state, viewModel, wideSettings)
+        }
+    }
+}
+
+@Composable
+private fun SettingsRoute(state: OzOTVUiState, viewModel: OzOTVViewModel, wide: Boolean) {
+    if (!state.activeProfile.isKids) {
+        SetupAndSettingsScreen(state, viewModel, wide)
+        return
+    }
+
+    val palette = LocalOzPalette.current
+    val adultProfile = state.profiles.firstOrNull { !it.isKids }
+    var pin by remember(state.activeProfile.id) { mutableStateOf("") }
+    var incorrectPin by remember(state.activeProfile.id) { mutableStateOf(false) }
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Settings are locked in Kids Mode", style = MaterialTheme.typography.headlineSmall)
+        if (adultProfile != null && viewModel.hasCustomParentalPin()) {
+            Text("Enter the Parental PIN to switch to ${adultProfile.name} and open Settings.")
+            SettingsPinField("Parental PIN", pin, incorrectPin, Modifier.width(240.dp)) {
+                pin = it
+                incorrectPin = false
+            }
+            if (incorrectPin) Text("Incorrect PIN.", color = palette.danger)
+            CarPrimaryButton(
+                text = "Unlock Settings",
+                enabled = pin.length == 4,
+                onClick = {
+                    incorrectPin = !(viewModel.verifyParentalPin(pin) && viewModel.switchProfile(adultProfile, pin))
+                    pin = ""
+                }
+            )
+        } else {
+            Text("Switch to an adult profile to manage settings.", color = palette.textSecondary)
+            CarSecondaryButton(text = "Go to Profiles", onClick = { viewModel.selectTab(NavTab.PROFILES) })
         }
     }
 }
@@ -307,6 +349,7 @@ private fun BydLeftNavigationRail(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(vertical = 16.dp, horizontal = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)

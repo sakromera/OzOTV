@@ -30,6 +30,7 @@ import com.ozotv.byd.model.PlaybackRequest
 import com.ozotv.byd.model.ProfileDataBundle
 import com.ozotv.byd.model.ProviderCategory
 import com.ozotv.byd.model.ProviderCatalogReconciler
+import com.ozotv.byd.model.ProviderCatalogReconciler.CatalogLookup
 import com.ozotv.byd.model.ProviderProfile
 import com.ozotv.byd.model.ProviderSourceType
 import com.ozotv.byd.model.ProviderSwitchSummary
@@ -41,9 +42,12 @@ import com.ozotv.byd.model.VehicleGear
 import com.ozotv.byd.model.VehiclePlaybackMode
 import com.ozotv.byd.model.WatchHistoryEntry
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -115,7 +119,9 @@ data class OzOTVUiState(
     val activePlayback: PlaybackRequest? = null,
     val shortEpgByStreamId: Map<String, List<EpgProgram>> = emptyMap(),
     val isSwitchingProvider: Boolean = false,
-    val providerSwitchSummary: ProviderSwitchSummary? = null
+    val providerSwitchSummary: ProviderSwitchSummary? = null,
+    /** False only while saved settings/profile are read at launch; mutating actions are ignored until then. */
+    val isHydrated: Boolean = true
 ) {
     val isCarModeEffective: Boolean
         get() = settings.carModeEnabled ?: isCarHardware
@@ -162,6 +168,13 @@ data class OzOTVUiState(
         return if (entry.isNearlyComplete) 0L else entry.positionMs
     }
 
+    /** True when the episode was finished, either directly or via any history entry of the same series. */
+    fun isEpisodeWatched(seriesId: String?, episodeId: String): Boolean {
+        if (watchHistoryByEntryId["${LibrarySection.SERIES.name}-$episodeId"]?.isEpisodeWatched(episodeId) == true) return true
+        if (seriesId.isNullOrBlank()) return false
+        return profileData.watchHistory.any { it.seriesId == seriesId && it.isEpisodeWatched(episodeId) }
+    }
+
     companion object {
         private val matureKeywords = listOf(
             "xxx", "adult", "18+", "porn", "erotic", "nsfw", "for adults", "onlyfans"
@@ -170,6 +183,23 @@ data class OzOTVUiState(
         fun isAdultOrMatureCategory(name: String): Boolean {
             val lower = name.lowercase()
             return matureKeywords.any { lower.contains(it) }
+        }
+
+        fun kidsAllowedCategoryIds(sectionCategories: List<ProviderCategory>): Set<String> =
+            sectionCategories.filterNot { isAdultOrMatureCategory(it.name) }.mapTo(HashSet()) { it.id }
+
+        /**
+         * Kids Mode admission. Uncategorised items fall back to title filtering; categorised items must belong to an
+         * explicit non-mature category so a failed category fetch never fails open.
+         */
+        fun isKidsSafeItem(
+            item: StreamItem,
+            sectionCategories: List<ProviderCategory>,
+            allowedCategoryIds: Set<String> = kidsAllowedCategoryIds(sectionCategories)
+        ): Boolean {
+            if (isAdultOrMatureCategory(item.name)) return false
+            val categoryId = item.categoryId?.takeIf { it.isNotBlank() } ?: return true
+            return categoryId in allowedCategoryIds
         }
     }
 }
@@ -182,6 +212,8 @@ private data class CatalogIndexes(
 
 class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     private val store = LocalStore(application)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val profileSaveDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val client = XtreamClient()
     private val _uiState = MutableStateFlow(OzOTVUiState())
     val uiState: StateFlow<OzOTVUiState> = _uiState.asStateFlow()
@@ -189,51 +221,118 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     private val _chargingTimerState = MutableStateFlow(ChargingTimerState())
     val chargingTimerState: StateFlow<ChargingTimerState> = _chargingTimerState.asStateFlow()
 
+    // All of the following are only read/written on the Main thread.
     private var libraryLoadJob: Job? = null
     private var playbackResolveJob: Job? = null
+    private var profileSwitchJob: Job? = null
     private var chargingTimerJob: Job? = null
+    private var pairingStartJob: Job? = null
     private var pairingServer: PhonePairingServer? = null
     private var lastSavedProgressKey: String? = null
     private var lastSavedProgressPosMs: Long = -1L
-    private var providerGeneration: Long = 0L
+    /** Bumped whenever a different provider's data is committed; async work must match it before publishing. */
+    private var providerRevision: Long = 0L
+    /** Bumped whenever the active profile (and its lists/indexes) is published. */
+    private var profileRevision: Long = 0L
+    /** Bumped on every in-memory edit of the active profile's lists (history, favourites, watch later). */
+    private var profileDataRevision: Long = 0L
+    /** Bumped whenever `items`/`categories` are published; keys the cached [CatalogLookup]. */
+    private var catalogRevision: Long = 0L
+    private var catalogLookupRevision: Long = -1L
+    private var catalogLookupDeferred: Deferred<CatalogLookup>? = null
     private var parkVerifiedAtMs: Long? = null
 
     init {
-        hydrateInitialState()
-        if (_uiState.value.isCarHardware) monitorVehicleGear()
-    }
-
-    private fun hydrateInitialState() {
-        val settings = store.loadSettings()
-        val providers = store.loadProviders(settings.activeProviderId)
-        val activeProvider = providers.firstOrNull { it.id == settings.activeProviderId } ?: providers.first()
-        val profiles = store.loadUserProfiles()
-        val activeProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.first()
-        // One-time migration for existing users: attach unscoped profile lists to the active provider without wiping preferences.
-        store.migrateLegacyProfileDataIfNeeded(activeProvider.accountKey, profiles.map { it.id })
-        val profileData = store.loadProfileData(activeProfile.id, activeProvider.accountKey)
-        val metered = detectMeteredNetwork()
         val tvDevice = detectTvDevice()
         val carHardware = detectCarHardware()
-        val carModeActive = settings.carModeEnabled ?: carHardware
-
+        // Until storage is read, present a Kids-flagged placeholder so no adult/admin surface is exposed.
         _uiState.value = OzOTVUiState(
             isTvDevice = tvDevice,
             isCarHardware = carHardware,
-            parkedConfirmed = carHardware || !carModeActive,
-            settings = settings.copy(activeProviderId = activeProvider.id, activeProfileId = activeProfile.id),
-            providers = providers,
-            activeProvider = activeProvider,
-            profiles = profiles,
-            activeProfile = activeProfile,
-            profileData = profileData,
-            watchHistoryByEntryId = profileData.watchHistory.associateBy { it.entryId },
-            favouriteIds = profileData.favourites.mapTo(HashSet()) { it.entryId },
-            watchLaterIds = profileData.watchLater.mapTo(HashSet()) { it.entryId },
-            isNetworkMetered = metered
+            activeProfile = UserProfile(id = HYDRATING_PROFILE_ID, name = "", isKids = true),
+            isLoading = true,
+            statusMessage = "Loading…",
+            isHydrated = false
         )
+        viewModelScope.launch { hydrateInitialState() }
+        if (carHardware) monitorVehicleGear()
+    }
 
-        loadLibrary(activeProvider, forceRefresh = false)
+    private class HydratedStorage(
+        val settings: AppSettings,
+        val providers: List<ProviderProfile>,
+        val activeProvider: ProviderProfile,
+        val profiles: List<UserProfile>,
+        val activeProfile: UserProfile,
+        val profileData: ProfileDataBundle,
+        val metered: Boolean
+    )
+
+    /** Reads JSON storage on IO so UI startup never blocks on disk, then publishes everything in one update. */
+    private suspend fun hydrateInitialState() {
+        val loaded = withContext(Dispatchers.IO) {
+            val settings = store.loadSettings()
+            val providers = store.loadProviders(settings.activeProviderId).ifEmpty { listOf(DemoCatalog.demoProvider) }
+            val activeProvider = providers.firstOrNull { it.id == settings.activeProviderId } ?: providers.first()
+            val profiles = store.loadUserProfiles().ifEmpty { LocalStore.defaultProfiles }
+            val activeProfile = profiles.firstOrNull { it.id == settings.activeProfileId } ?: profiles.first()
+            // One-time migration for existing users: attach unscoped profile lists to the active provider without wiping preferences.
+            store.migrateLegacyProfileDataIfNeeded(activeProvider.accountKey, profiles.map { it.id })
+            val profileData = ProviderCatalogReconciler.dedupeBundle(store.loadProfileData(activeProfile.id, activeProvider.accountKey))
+            HydratedStorage(settings, providers, activeProvider, profiles, activeProfile, profileData, detectMeteredNetwork())
+        }
+        val carHardware = _uiState.value.isCarHardware
+        val carModeActive = loaded.settings.carModeEnabled ?: carHardware
+        profileRevision += 1L
+        _uiState.update {
+            it.copy(
+                parkedConfirmed = carHardware || !carModeActive,
+                activeTab = startTabFor(loaded.settings.startScreen),
+                settings = loaded.settings.copy(activeProviderId = loaded.activeProvider.id, activeProfileId = loaded.activeProfile.id),
+                providers = loaded.providers,
+                activeProvider = loaded.activeProvider,
+                profiles = loaded.profiles,
+                activeProfile = loaded.activeProfile,
+                profileData = loaded.profileData,
+                watchHistoryByEntryId = loaded.profileData.watchHistory.associateBy { h -> h.entryId },
+                favouriteIds = loaded.profileData.favourites.mapTo(HashSet()) { f -> f.entryId },
+                watchLaterIds = loaded.profileData.watchLater.mapTo(HashSet()) { w -> w.entryId },
+                isNetworkMetered = loaded.metered,
+                isHydrated = true
+            )
+        }
+        loadLibrary(loaded.activeProvider, forceRefresh = false)
+    }
+
+    private val isHydrated: Boolean get() = _uiState.value.isHydrated
+
+    private fun startTabFor(code: String): NavTab = when (code.lowercase()) {
+        "live" -> NavTab.LIVE
+        "movies" -> NavTab.MOVIES
+        "series" -> NavTab.SERIES
+        else -> NavTab.LOUNGE
+    }
+
+    /** Must be called on Main in the same frame that published [items] into `_uiState`. */
+    private fun onCatalogPublished(items: Map<LibrarySection, List<StreamItem>>, prebuilt: CatalogLookup? = null) {
+        catalogRevision += 1L
+        catalogLookupRevision = catalogRevision
+        catalogLookupDeferred = if (prebuilt != null) {
+            CompletableDeferred(prebuilt)
+        } else {
+            viewModelScope.async(Dispatchers.Default) { ProviderCatalogReconciler.buildLookup(items) }
+        }
+    }
+
+    /** Cached per catalog revision and built off Main, so channel zapping never rebuilds 50k-item maps. */
+    private fun currentCatalogLookup(): Deferred<CatalogLookup> {
+        val existing = catalogLookupDeferred
+        if (existing != null && catalogLookupRevision == catalogRevision && !existing.isCancelled) return existing
+        val items = _uiState.value.items
+        val built = viewModelScope.async(Dispatchers.Default) { ProviderCatalogReconciler.buildLookup(items) }
+        catalogLookupRevision = catalogRevision
+        catalogLookupDeferred = built
+        return built
     }
 
     private fun monitorVehicleGear() {
@@ -362,10 +461,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             val filteredItems = if (!isKids) {
                 rawItems
             } else {
-                rawItems.filter { item ->
-                    val catOk = item.categoryId == null || allowedCatIds.isEmpty() || item.categoryId in allowedCatIds
-                    catOk && !OzOTVUiState.isAdultOrMatureCategory(item.name)
-                }
+                rawItems.filter { item -> OzOTVUiState.isKidsSafeItem(item, rawCats, allowedCatIds) }
             }
 
             val grouped = HashMap<String, MutableList<StreamItem>>()
@@ -382,8 +478,10 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadLibrary(provider: ProviderProfile = _uiState.value.activeProvider, forceRefresh: Boolean = false) {
-        if (_uiState.value.isSwitchingProvider) return
-        val expectedGen = providerGeneration
+        if (!isHydrated || _uiState.value.isSwitchingProvider) return
+        val expectedGen = providerRevision
+        // In-memory lists belong to the provider that was active before this call.
+        val inMemoryDataAccountKey = _uiState.value.activeProvider.accountKey
         libraryLoadJob?.cancel()
         libraryLoadJob = viewModelScope.launch {
             _uiState.update {
@@ -410,13 +508,14 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                         LibrarySection.MOVIES to cached.movieCategories,
                         LibrarySection.SERIES to cached.seriesCategories
                     )
-                    val cacheProfile = _uiState.value.activeProfile
-                    val indexes = buildCatalogIndexes(cachedItems, cachedCats, cacheProfile.isKids)
-                    if (providerGeneration != expectedGen) return@launch
-                    val finalIndexes = if (_uiState.value.activeProfile.isKids != cacheProfile.isKids) {
-                        buildCatalogIndexes(cachedItems, cachedCats, _uiState.value.activeProfile.isKids)
-                    } else indexes
-                    if (providerGeneration != expectedGen) return@launch
+                    var profileRev = profileRevision
+                    var finalIndexes = buildCatalogIndexes(cachedItems, cachedCats, _uiState.value.activeProfile.isKids)
+                    while (providerRevision == expectedGen && profileRevision != profileRev) {
+                        profileRev = profileRevision
+                        finalIndexes = buildCatalogIndexes(cachedItems, cachedCats, _uiState.value.activeProfile.isKids)
+                    }
+                    if (providerRevision != expectedGen) return@launch
+                    ensureActive()
                     val total = cached.live.size + cached.movies.size + cached.series.size
                     _uiState.update {
                         it.copy(
@@ -429,6 +528,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                             statusMessage = "Loaded $total cached titles"
                         )
                     }
+                    onCatalogPublished(cachedItems)
                     if (total > 0 && age < LocalStore.CACHE_MAX_AGE_MS) {
                         _uiState.update { it.copy(isLoading = false) }
                         return@launch
@@ -439,7 +539,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             // 2. Network / Demo fetch
             try {
                 val payload = client.loadLibrary(provider)
-                if (providerGeneration != expectedGen) return@launch
+                if (providerRevision != expectedGen) return@launch
                 val now = System.currentTimeMillis()
                 val total = payload.items.values.sumOf { it.size }
                 if (total > 0 && provider.sourceType != ProviderSourceType.DEMO) {
@@ -458,50 +558,60 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
-                if (providerGeneration != expectedGen) return@launch
-                var publishProfile = _uiState.value.activeProfile
-                var currentBundle = withContext(Dispatchers.IO) { store.loadProfileData(publishProfile.id, provider.accountKey) }
-                var reconciled = withContext(Dispatchers.Default) {
-                    ProviderCatalogReconciler.reconcileBundle(currentBundle, payload.items)
-                }
-                var indexes = buildCatalogIndexes(payload.items, payload.categories, publishProfile.isKids)
-                // Re-check if user switched profiles while building indexes
-                if (_uiState.value.activeProfile.id != publishProfile.id) {
-                    publishProfile = _uiState.value.activeProfile
-                    currentBundle = withContext(Dispatchers.IO) { store.loadProfileData(publishProfile.id, provider.accountKey) }
-                    reconciled = withContext(Dispatchers.Default) {
-                        ProviderCatalogReconciler.reconcileBundle(currentBundle, payload.items)
+                if (providerRevision != expectedGen) return@launch
+                val payloadLookup = withContext(Dispatchers.Default) { ProviderCatalogReconciler.buildLookup(payload.items) }
+                // Re-run until the profile we reconciled for is still the published one, so a slow refresh can never
+                // publish Profile A's lists or indexes under Profile B.
+                while (true) {
+                    val profileRev = profileRevision
+                    val dataRev = profileDataRevision
+                    val publishProfile = _uiState.value.activeProfile
+                    // Reconcile from the live in-memory lists when they belong to this provider, so edits made while
+                    // the refresh was in flight (e.g. Clear Watch History) are never resurrected from disk.
+                    val currentBundle = if (provider.accountKey == inMemoryDataAccountKey) {
+                        _uiState.value.profileData
+                    } else {
+                        withContext(Dispatchers.IO) { store.loadProfileData(publishProfile.id, provider.accountKey) }
                     }
-                    indexes = buildCatalogIndexes(payload.items, payload.categories, publishProfile.isKids)
-                }
-                if (providerGeneration != expectedGen) return@launch
-                if (reconciled.prunedCount > 0 || reconciled.bundle != currentBundle) {
-                    withContext(Dispatchers.IO + NonCancellable) {
-                        store.saveProfileData(publishProfile.id, provider.accountKey, reconciled.bundle)
+                    val reconciled = withContext(Dispatchers.Default) {
+                        ProviderCatalogReconciler.reconcileBundle(currentBundle, payload.items, payloadLookup)
                     }
-                }
-                _uiState.update {
-                    it.copy(
-                        items = payload.items,
-                        categories = payload.categories,
-                        visibleItems = indexes.visibleItems,
-                        visibleCategories = indexes.visibleCategories,
-                        visibleItemsByCategory = indexes.visibleItemsByCategory,
-                        profileData = reconciled.bundle,
-                        watchHistoryByEntryId = reconciled.bundle.watchHistory.associateBy { h -> h.entryId },
-                        favouriteIds = reconciled.bundle.favourites.mapTo(HashSet()) { f -> f.entryId },
-                        watchLaterIds = reconciled.bundle.watchLater.mapTo(HashSet()) { w -> w.entryId },
-                        accountInfo = payload.accountInfo,
-                        isLoading = false,
-                        errorMessage = null,
-                        lastSyncedAtMs = now,
-                        statusMessage = if (total > 0) "Connected · $total titles ready" else "Connected · no titles returned"
-                    )
+                    val indexes = buildCatalogIndexes(payload.items, payload.categories, publishProfile.isKids)
+                    if (providerRevision != expectedGen) return@launch
+                    if (profileRevision != profileRev || profileDataRevision != dataRev) continue
+                    if (reconciled.prunedCount > 0 || reconciled.bundle != currentBundle) {
+                        withContext(profileSaveDispatcher + NonCancellable) {
+                            store.saveProfileData(publishProfile.id, provider.accountKey, reconciled.bundle)
+                        }
+                    }
+                    ensureActive()
+                    if (providerRevision != expectedGen) return@launch
+                    if (profileRevision != profileRev || profileDataRevision != dataRev) continue
+                    _uiState.update {
+                        it.copy(
+                            items = payload.items,
+                            categories = payload.categories,
+                            visibleItems = indexes.visibleItems,
+                            visibleCategories = indexes.visibleCategories,
+                            visibleItemsByCategory = indexes.visibleItemsByCategory,
+                            profileData = reconciled.bundle,
+                            watchHistoryByEntryId = reconciled.bundle.watchHistory.associateBy { h -> h.entryId },
+                            favouriteIds = reconciled.bundle.favourites.mapTo(HashSet()) { f -> f.entryId },
+                            watchLaterIds = reconciled.bundle.watchLater.mapTo(HashSet()) { w -> w.entryId },
+                            accountInfo = payload.accountInfo,
+                            isLoading = false,
+                            errorMessage = null,
+                            lastSyncedAtMs = now,
+                            statusMessage = if (total > 0) "Connected · $total titles ready" else "Connected · no titles returned"
+                        )
+                    }
+                    onCatalogPublished(payload.items, payloadLookup)
+                    break
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                if (providerGeneration != expectedGen) return@launch
+                if (providerRevision != expectedGen) return@launch
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -651,10 +761,11 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Stage reconciliation in memory without mutating disk yet.
                 val allProfilesSnapshot = _uiState.value.profiles
+                val stagedLookup = withContext(Dispatchers.Default) { ProviderCatalogReconciler.buildLookup(stagedPayload.items) }
                 val reconciledByProfileId = withContext(Dispatchers.IO) {
                     allProfilesSnapshot.associate { prof ->
                         val loaded = store.loadProfileData(prof.id, effectiveTarget.accountKey)
-                        prof.id to ProviderCatalogReconciler.reconcileBundle(loaded, stagedPayload.items)
+                        prof.id to ProviderCatalogReconciler.reconcileBundle(loaded, stagedPayload.items, stagedLookup)
                     }
                 }
 
@@ -685,7 +796,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Non-cancellable atomic commit of disk state + generation bump + UI state publication
                 withContext(NonCancellable) {
-                    withContext(Dispatchers.IO) {
+                    withContext(profileSaveDispatcher) {
                         if (!skipParkingPrevious) {
                             store.saveProfileData(finalActiveProfile.id, previous.accountKey, latestState.profileData)
                         }
@@ -699,33 +810,42 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                         onCommittedIO?.invoke()
                     }
 
-                    providerGeneration += 1L
+                    providerRevision += 1L
                     playbackResolveJob?.cancel()
 
-                    // Re-verify active profile right after disk I/O so switching into Kids mode mid-write never publishes adult indexes or lists.
-                    val publishProfile = _uiState.value.activeProfile
-                    val publishReconciled = if (publishProfile.id == finalActiveProfile.id) {
-                        activeReconciled
-                    } else {
-                        reconciledByProfileId[publishProfile.id] ?: withContext(Dispatchers.IO) {
-                            ProviderCatalogReconciler.reconcileBundle(
-                                store.loadProfileData(publishProfile.id, effectiveTarget.accountKey),
-                                stagedPayload.items
-                            )
+                    // Re-verify the active profile right before publishing (no suspension between the check and the update),
+                    // so a profile switch during the commit never publishes another profile's lists or adult indexes.
+                    var profileRev: Long
+                    var publishProfile: UserProfile
+                    var publishReconciled: ProviderCatalogReconciler.ReconciledBundle
+                    var publishIndexes: CatalogIndexes
+                    do {
+                        profileRev = profileRevision
+                        publishProfile = _uiState.value.activeProfile
+                        val candidate = publishProfile
+                        publishReconciled = if (candidate.id == finalActiveProfile.id) {
+                            activeReconciled
+                        } else {
+                            reconciledByProfileId[candidate.id] ?: withContext(Dispatchers.IO) {
+                                ProviderCatalogReconciler.reconcileBundle(
+                                    store.loadProfileData(candidate.id, effectiveTarget.accountKey),
+                                    stagedPayload.items,
+                                    stagedLookup
+                                )
+                            }
                         }
-                    }
-                    val publishIndexes = if (publishProfile.isKids == commitProfile.isKids) {
-                        indexes
-                    } else {
-                        buildCatalogIndexes(stagedPayload.items, stagedPayload.categories, publishProfile.isKids)
-                    }
-                    val publishSettings = if (publishProfile.id == updatedSettings.activeProfileId) {
-                        updatedSettings
-                    } else {
-                        val synced = updatedSettings.copy(activeProfileId = publishProfile.id)
-                        withContext(Dispatchers.IO) { store.saveSettings(synced) }
-                        synced
-                    }
+                        publishIndexes = if (candidate.isKids == commitProfile.isKids) {
+                            indexes
+                        } else {
+                            buildCatalogIndexes(stagedPayload.items, stagedPayload.categories, candidate.isKids)
+                        }
+                    } while (profileRevision != profileRev)
+                    // Merge only the active ids into the LATEST settings so edits made during the switch (e.g. a PIN change) survive.
+                    val publishSettings = _uiState.value.settings.copy(
+                        activeProviderId = effectiveTarget.id,
+                        activeProfileId = publishProfile.id
+                    )
+                    if (publishSettings != updatedSettings) store.saveSettings(publishSettings)
 
                     val summary = if (showNotice && !isSameProvider) {
                         ProviderSwitchSummary(
@@ -767,6 +887,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                             providerSwitchSummary = summary
                         )
                     }
+                    onCatalogPublished(stagedPayload.items, stagedLookup)
                     onProviderSave?.invoke(null)
                 }
             } catch (ce: CancellationException) {
@@ -793,6 +914,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectProvider(provider: ProviderProfile) {
+        if (!isHydrated) return
         performTransactionalProviderSwitch(
             target = provider,
             forceRefresh = false,
@@ -804,7 +926,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     fun saveProvider(profile: ProviderProfile, original: ProviderProfile?, onResult: (String?) -> Unit) {
         val current = _uiState.value
         val issue = ProviderProfile.saveError(profile, original, current.providers)
-        if (issue != null || current.isSwitchingProvider) {
+        if (issue != null || current.isSwitchingProvider || !current.isHydrated) {
             onResult(issue ?: "Wait for the current connection to finish, then try again.")
             return
         }
@@ -832,7 +954,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeProvider(provider: ProviderProfile) {
-        if (provider.sourceType == ProviderSourceType.DEMO) return
+        if (!isHydrated || provider.sourceType == ProviderSourceType.DEMO) return
         val wasActive = _uiState.value.activeProvider.id == provider.id
         val remaining = _uiState.value.providers.filterNot { it.id == provider.id }
             .ifEmpty { listOf(DemoCatalog.demoProvider) }
@@ -864,19 +986,33 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     // --- Phone-to-BYD Wi-Fi QR Pairing ---
 
     fun startPhonePairing() {
-        if (pairingServer != null) return
-        viewModelScope.launch {
-            val server = PhonePairingServer { received ->
-                viewModelScope.launch(Dispatchers.Main) {
-                    stopPhonePairing()
-                    _uiState.update {
-                        it.copy(pairedProvider = received, pairingStatus = "Details received. Review them before saving.")
-                    }
+        if (pairingServer != null || pairingStartJob?.isActive == true) return
+        lateinit var server: PhonePairingServer
+        server = PhonePairingServer { received ->
+            viewModelScope.launch(Dispatchers.Main) {
+                if (pairingServer !== server) return@launch
+                stopPhonePairing()
+                _uiState.update {
+                    it.copy(pairedProvider = received, pairingStatus = "Details received. Review them before saving.")
                 }
             }
-            val url = withContext(Dispatchers.IO) { server.start() }
+        }
+        // Stored before suspending so stopPhonePairing()/onCleared() can always close it, even mid-startup.
+        pairingServer = server
+        pairingStartJob = viewModelScope.launch {
+            val url = try {
+                withContext(Dispatchers.IO) { server.start() }
+            } catch (ce: CancellationException) {
+                server.stop()
+                throw ce
+            }
+            if (pairingServer !== server) {
+                server.stop()
+                return@launch
+            }
             if (url == null) {
-                withContext(Dispatchers.IO) { server.stop() }
+                pairingServer = null
+                server.stop()
                 _uiState.update {
                     it.copy(
                         pairingUrl = null,
@@ -884,7 +1020,6 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } else {
-                pairingServer = server
                 _uiState.update {
                     it.copy(
                         pairingUrl = url,
@@ -900,57 +1035,108 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopPhonePairing() {
+        pairingStartJob?.cancel()
+        pairingStartJob = null
         val current = pairingServer
         pairingServer = null
-        if (current != null) {
-            viewModelScope.launch(Dispatchers.IO) { current.stop() }
-        }
+        // Synchronous and idempotent: closing the listening socket does not depend on viewModelScope being alive.
+        current?.stop()
         _uiState.update { it.copy(pairingUrl = null, pairingStatus = null) }
     }
 
     // --- Profiles & Parental Controls ---
 
+    /** True only for a real, user-chosen 4-digit PIN (blank or the placeholder "0000" never count). */
+    fun hasCustomParentalPin(): Boolean = isCustomPin(_uiState.value.settings.parentalPin)
+
+    /** Admin authorization: a blank/default PIN never authorizes. */
+    fun verifyParentalPin(candidate: String): Boolean {
+        val pin = _uiState.value.settings.parentalPin
+        return isCustomPin(pin) && candidate == pin
+    }
+
+    /**
+     * Sets, changes, or (with a blank [newPin]) clears the parental PIN. Requires [currentPin] when a custom PIN exists,
+     * rejects the placeholder "0000", and is always rejected from an active Kids profile.
+     */
+    fun updateParentalPin(currentPin: String, newPin: String): Boolean {
+        val state = _uiState.value
+        if (!state.isHydrated || state.activeProfile.isKids) return false
+        val existing = state.settings.parentalPin
+        if (isCustomPin(existing) && currentPin != existing) return false
+        val trimmed = newPin.trim()
+        val next = when {
+            trimmed.isEmpty() -> ""
+            isCustomPin(trimmed) -> trimmed
+            else -> return false
+        }
+        persistSettings(state.settings.copy(parentalPin = next))
+        return true
+    }
+
+    private fun isCustomPin(pin: String): Boolean =
+        pin.length == 4 && pin.all(Char::isDigit) && pin != AppSettings.DEFAULT_PARENTAL_PIN
+
+    /** Leaving Kids keeps the legacy rule (entered == stored PIN, incl. the default) so nobody gets locked in; a cleared PIN allows it. */
+    private fun canLeaveKids(enteredPin: String?): Boolean {
+        val pin = _uiState.value.settings.parentalPin
+        return pin.isEmpty() || enteredPin == pin
+    }
+
     fun switchProfile(profile: UserProfile, enteredPin: String? = null): Boolean {
+        if (!isHydrated) return false
         val current = _uiState.value.activeProfile
-        if (current.isKids && !profile.isKids) {
-            if (enteredPin != _uiState.value.settings.parentalPin) {
-                return false
-            }
+        if (current.isKids && !profile.isKids && !canLeaveKids(enteredPin)) {
+            return false
         }
-        val bundle = store.loadProfileData(profile.id, _uiState.value.activeProvider.accountKey)
-        val updatedSettings = _uiState.value.settings.copy(activeProfileId = profile.id)
-        store.saveSettings(updatedSettings)
-        val rawItems = _uiState.value.items
-        val rawCats = _uiState.value.categories
-        _uiState.update {
-            it.copy(
-                activeProfile = profile,
-                profileData = bundle,
-                watchHistoryByEntryId = bundle.watchHistory.associateBy { h -> h.entryId },
-                favouriteIds = bundle.favourites.mapTo(HashSet()) { f -> f.entryId },
-                watchLaterIds = bundle.watchLater.mapTo(HashSet()) { w -> w.entryId },
-                settings = updatedSettings,
-                selectedMovie = null,
-                selectedSeries = null
-            )
+        if (profile.isKids) {
+            playbackResolveJob?.cancel()
         }
-        val expectedGen = providerGeneration
-        viewModelScope.launch {
-            val indexes = buildCatalogIndexes(rawItems, rawCats, profile.isKids)
-            _uiState.update {
-                if (providerGeneration == expectedGen && it.activeProfile.id == profile.id) {
+        profileSwitchJob?.cancel()
+        profileSwitchJob = viewModelScope.launch {
+            // Profile, lists, and Kids-filtered indexes are published together in one update, and only if no provider,
+            // catalog, or other profile publish happened while they were being built.
+            while (true) {
+                val providerRev = providerRevision
+                val catalogRev = catalogRevision
+                val profileRev = profileRevision
+                val snapshot = _uiState.value
+                val accountKey = snapshot.activeProvider.accountKey
+                val bundle = withContext(Dispatchers.IO) {
+                    ProviderCatalogReconciler.dedupeBundle(store.loadProfileData(profile.id, accountKey))
+                }
+                val indexes = buildCatalogIndexes(snapshot.items, snapshot.categories, profile.isKids)
+                ensureActive()
+                if (providerRevision != providerRev || catalogRevision != catalogRev || profileRevision != profileRev ||
+                    _uiState.value.activeProvider.accountKey != accountKey
+                ) continue
+                profileRevision += 1L
+                val updatedSettings = _uiState.value.settings.copy(activeProfileId = profile.id)
+                _uiState.update {
                     it.copy(
+                        activeProfile = profile,
+                        profileData = bundle,
+                        watchHistoryByEntryId = bundle.watchHistory.associateBy { h -> h.entryId },
+                        favouriteIds = bundle.favourites.mapTo(HashSet()) { f -> f.entryId },
+                        watchLaterIds = bundle.watchLater.mapTo(HashSet()) { w -> w.entryId },
                         visibleItems = indexes.visibleItems,
                         visibleCategories = indexes.visibleCategories,
-                        visibleItemsByCategory = indexes.visibleItemsByCategory
+                        visibleItemsByCategory = indexes.visibleItemsByCategory,
+                        settings = updatedSettings,
+                        selectedMovie = null,
+                        selectedSeries = null,
+                        activePlayback = if (profile.isKids) null else it.activePlayback
                     )
-                } else it
+                }
+                store.saveSettings(updatedSettings)
+                break
             }
         }
         return true
     }
 
     fun addUserProfile(name: String, isKids: Boolean) {
+        if (!isHydrated) return
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return
         val palette = listOf(0xFF06B6D4L, 0xFF10B981L, 0xFFF59E0BL, 0xFFF43F5EL, 0xFF8B5CF6L)
@@ -969,7 +1155,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     // --- Details & EPG ---
 
     fun openMovieDetails(item: StreamItem) {
-        val expectedGen = providerGeneration
+        val expectedGen = providerRevision
         _uiState.update {
             it.copy(
                 selectedMovie = item,
@@ -981,7 +1167,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val details = runCatching { client.fetchMovieDetails(provider, item) }.getOrNull()
             _uiState.update {
-                if (providerGeneration == expectedGen && it.selectedMovie?.id == item.id) {
+                if (providerRevision == expectedGen && it.selectedMovie?.id == item.id) {
                     it.copy(selectedMovieDetails = details, isLoadingMovieDetails = false)
                 } else it
             }
@@ -993,7 +1179,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openSeriesDetails(item: StreamItem) {
-        val expectedGen = providerGeneration
+        val expectedGen = providerRevision
         _uiState.update {
             it.copy(
                 selectedSeries = item,
@@ -1005,7 +1191,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val details = runCatching { client.fetchSeriesDetails(provider, item) }.getOrNull()
             _uiState.update {
-                if (providerGeneration == expectedGen && it.selectedSeries?.id == item.id) {
+                if (providerRevision == expectedGen && it.selectedSeries?.id == item.id) {
                     it.copy(selectedSeriesDetails = details, isLoadingSeriesDetails = false)
                 } else it
             }
@@ -1021,12 +1207,12 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.shortEpgByStreamId.containsKey(streamId)) return
         val provider = _uiState.value.activeProvider
         if (provider.sourceType != ProviderSourceType.XTREAM) return
-        val expectedGen = providerGeneration
+        val expectedGen = providerRevision
         viewModelScope.launch {
             val programs = runCatching { client.fetchShortEpg(provider, item) }.getOrDefault(emptyList())
-            if (providerGeneration == expectedGen && programs.isNotEmpty()) {
+            if (providerRevision == expectedGen && programs.isNotEmpty()) {
                 _uiState.update {
-                    if (providerGeneration == expectedGen) {
+                    if (providerRevision == expectedGen) {
                         it.copy(shortEpgByStreamId = it.shortEpgByStreamId + (streamId to programs))
                     } else it
                 }
@@ -1047,16 +1233,40 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         startFromBeginning: Boolean = false,
         overrideStartPositionMs: Long? = null
     ) {
-        val expectedGen = providerGeneration
+        val expectedGen = providerRevision
+        val expectedProfileRev = profileRevision
+        val expectedCatalogRev = catalogRevision
         playbackResolveJob?.cancel()
+        val state = _uiState.value
+        val catalogLoaded = state.items.values.any { it.isNotEmpty() }
+        if (!catalogLoaded) return
+        val lookupDeferred = currentCatalogLookup()
         playbackResolveJob = viewModelScope.launch {
-            val state = _uiState.value
+            // Stale provider/profile → drop. Same provider/profile but refreshed catalog → re-resolve against the new one.
+            fun superseded(): Boolean {
+                if (providerRevision != expectedGen || profileRevision != expectedProfileRev) return true
+                if (catalogRevision != expectedCatalogRev) {
+                    startPlayback(
+                        section, item, forceFullQuality, seriesId, seriesName, seasonNumber,
+                        episodeQueue, startFromBeginning, overrideStartPositionMs
+                    )
+                    return true
+                }
+                return false
+            }
             val provider = state.activeProvider
             // Defense-in-depth: never let a stale/foreign provider item reach ExoPlayer/Media3.
             // Always resolve playback from the MATCHED live catalog item rather than the stale argument.
-            val catalogLoaded = state.items.values.any { it.isNotEmpty() }
-            if (!catalogLoaded) return@launch
-            val lookup = ProviderCatalogReconciler.buildLookup(state.items)
+            val lookup = lookupDeferred.await()
+            if (superseded()) return@launch
+            val isKids = state.activeProfile.isKids
+            fun kidsAllows(target: LibrarySection, candidate: StreamItem): Boolean =
+                !isKids || OzOTVUiState.isKidsSafeItem(candidate, state.categories[target].orEmpty())
+            if (!kidsAllows(section, item)) return@launch
+            if (section == LibrarySection.SERIES && !seriesId.isNullOrBlank()) {
+                val parentSeries = lookup.byId[LibrarySection.SERIES]?.get(seriesId)
+                if (isKids && (parentSeries == null || !kidsAllows(LibrarySection.SERIES, parentSeries))) return@launch
+            }
             val verifiedItem: StreamItem = if (section == LibrarySection.SERIES && !seriesId.isNullOrBlank()) {
                 val seriesExists = lookup.byId[LibrarySection.SERIES]?.containsKey(seriesId) == true
                 if (!seriesExists) return@launch
@@ -1070,6 +1280,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 ProviderCatalogReconciler.findInCatalog(section, item, lookup) ?: return@launch
             }
+            if (!kidsAllows(section, verifiedItem)) return@launch
             var chosenItem = verifiedItem
             var lowDataLabel: String? = null
             var usedSibling = false
@@ -1079,8 +1290,8 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                 val match = withContext(Dispatchers.Default) {
                     LowDataVariantMatcher.preferredLowDataVariant(verifiedItem, pool)
                 }
-                if (providerGeneration != expectedGen) return@launch
-                if (match != null) {
+                if (superseded()) return@launch
+                if (match != null && kidsAllows(section, match.variant)) {
                     chosenItem = match.variant
                     lowDataLabel = "Low Data · ${match.qualityLabel}"
                     usedSibling = true
@@ -1089,7 +1300,8 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            if (providerGeneration != expectedGen) return@launch
+            if (superseded()) return@launch
+            if (!kidsAllows(section, chosenItem)) return@launch
             val resolvedUrl = XtreamUrlResolver.resolvePlaybackUrl(chosenItem, section, provider) ?: return@launch
             val startMs = when {
                 overrideStartPositionMs != null -> overrideStartPositionMs.coerceAtLeast(0L)
@@ -1102,7 +1314,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             _uiState.update {
-                if (providerGeneration != expectedGen) return@update it
+                if (providerRevision != expectedGen || profileRevision != expectedProfileRev || catalogRevision != expectedCatalogRev) return@update it
                 it.copy(
                     activePlayback = PlaybackRequest(
                         section = section,
@@ -1137,6 +1349,7 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         durationMs: Long,
         forcePersist: Boolean = false
     ) {
+        if (!isHydrated) return
         if (request.section == LibrarySection.LIVE && positionMs < 3_000L) return
         if (request.section != LibrarySection.LIVE && positionMs < 5_000L) return
         val currentState = _uiState.value
@@ -1150,7 +1363,8 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
         lastSavedProgressKey = entryId
         lastSavedProgressPosMs = positionMs
 
-        val newEntry = WatchHistoryEntry(
+        val currentData = _uiState.value.profileData
+        val provisional = WatchHistoryEntry(
             entryId = entryId,
             section = request.section,
             item = request.item,
@@ -1161,21 +1375,34 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             seriesName = request.seriesName,
             seasonNumber = request.seasonNumber
         )
+        // Carry the series' finished-episode set forward on the newest entry so "Watched" survives per-episode history churn.
+        val seriesKey = request.seriesId?.takeIf { request.section == LibrarySection.SERIES && it.isNotBlank() }
+        val newEntry = if (seriesKey == null) provisional else {
+            val completed = HashSet<String>()
+            for (h in currentData.watchHistory) {
+                if (h.seriesId != seriesKey) continue
+                completed.addAll(h.completedEpisodeIds)
+                if (h.isNearlyComplete) completed.add(h.item.id)
+            }
+            if (provisional.isNearlyComplete) completed.add(request.item.id)
+            provisional.copy(completedEpisodeIds = completed)
+        }
         val profileId = _uiState.value.activeProfile.id
         val providerAccountKey = _uiState.value.activeProvider.accountKey
-        val currentData = _uiState.value.profileData
         val updatedHistory = (listOf(newEntry) + currentData.watchHistory.filterNot { it.entryId == entryId }).take(40)
         val updatedBundle = currentData.copy(watchHistory = updatedHistory)
+        profileDataRevision += 1L
         _uiState.update {
             it.copy(
                 profileData = updatedBundle,
                 watchHistoryByEntryId = updatedHistory.associateBy { h -> h.entryId }
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
+        viewModelScope.launch(profileSaveDispatcher) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
     }
 
     fun toggleFavourite(section: LibrarySection, item: StreamItem) {
+        if (!isHydrated) return
         val entryId = item.entryId(section)
         val profileId = _uiState.value.activeProfile.id
         val providerAccountKey = _uiState.value.activeProvider.accountKey
@@ -1187,16 +1414,18 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             listOf(SavedItemEntry(entryId = entryId, section = section, item = item)) + currentData.favourites
         }
         val updatedBundle = currentData.copy(favourites = updatedFavs)
+        profileDataRevision += 1L
         _uiState.update {
             it.copy(
                 profileData = updatedBundle,
                 favouriteIds = updatedFavs.mapTo(HashSet()) { f -> f.entryId }
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
+        viewModelScope.launch(profileSaveDispatcher) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
     }
 
     fun toggleWatchLater(section: LibrarySection, item: StreamItem) {
+        if (!isHydrated) return
         val entryId = item.entryId(section)
         val profileId = _uiState.value.activeProfile.id
         val providerAccountKey = _uiState.value.activeProvider.accountKey
@@ -1208,36 +1437,102 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             listOf(SavedItemEntry(entryId = entryId, section = section, item = item)) + currentData.watchLater
         }
         val updatedBundle = currentData.copy(watchLater = updatedList)
+        profileDataRevision += 1L
         _uiState.update {
             it.copy(
                 profileData = updatedBundle,
                 watchLaterIds = updatedList.mapTo(HashSet()) { w -> w.entryId }
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
+        viewModelScope.launch(profileSaveDispatcher) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
     }
 
     // --- Settings ---
 
-    fun setTheme(theme: OzAccentTheme) = updateSettings { it.copy(theme = theme) }
-    fun setLowDataMode(mode: LowDataMode) = updateSettings { it.copy(lowDataMode = mode) }
-    fun setAutoPlayNextEpisode(enabled: Boolean) = updateSettings { it.copy(autoPlayNextEpisode = enabled) }
-    fun setAutomaticDriveAudio(enabled: Boolean) = updateSettings { it.copy(automaticDriveAudio = enabled) }
+    fun setTheme(theme: OzAccentTheme) = editSettings { it.copy(theme = theme) }
+    fun setLowDataMode(mode: LowDataMode) = editSettings { it.copy(lowDataMode = mode) }
+    fun setAutoPlayNextEpisode(enabled: Boolean) = editSettings { it.copy(autoPlayNextEpisode = enabled) }
+    fun setAutomaticDriveAudio(enabled: Boolean) = editSettings { it.copy(automaticDriveAudio = enabled) }
     fun setCarModeEnabled(enabled: Boolean) {
-        updateSettings { it.copy(carModeEnabled = enabled) }
+        editSettings { it.copy(carModeEnabled = enabled) }
         if (!enabled) {
             _uiState.update { it.copy(parkedConfirmed = true, drivingAudioOnlyMode = false) }
         }
     }
+    // Legacy single-field setters keep their original behaviour (no Kids gate) for existing callers.
+    private fun editSettings(transform: (AppSettings) -> AppSettings) {
+        if (isHydrated) persistSettings(transform(_uiState.value.settings))
+    }
+
+    /** Legacy setter: only sets a first PIN (no custom PIN yet). Prefer [updateParentalPin]. */
     fun setParentalPin(pin: String) {
         val clean = pin.filter(Char::isDigit).take(4)
         if (clean.length == 4) {
-            updateSettings { it.copy(parentalPin = clean) }
+            updateParentalPin(currentPin = "", newPin = clean)
         }
     }
 
-    private fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_uiState.value.settings)
+    /**
+     * Public settings editor. Never changes the PIN or active provider/profile, normalises values, and is ignored
+     * from a Kids profile.
+     */
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val state = _uiState.value
+        if (!state.isHydrated || state.activeProfile.isKids) return
+        val current = state.settings
+        val updated = sanitize(transform(current)).copy(
+            parentalPin = current.parentalPin,
+            activeProviderId = current.activeProviderId,
+            activeProfileId = current.activeProfileId
+        )
+        applySettings(updated)
+    }
+
+    fun resetAllSettingsPreservingPin() {
+        val state = _uiState.value
+        if (!state.isHydrated || state.activeProfile.isKids) return
+        val current = state.settings
+        applySettings(
+            AppSettings(
+                parentalPin = current.parentalPin,
+                activeProviderId = current.activeProviderId,
+                activeProfileId = current.activeProfileId
+            )
+        )
+    }
+
+    fun clearWatchHistory() {
+        val state = _uiState.value
+        if (!state.isHydrated) return
+        val profileId = state.activeProfile.id
+        val providerAccountKey = state.activeProvider.accountKey
+        val updatedBundle = state.profileData.copy(watchHistory = emptyList())
+        profileDataRevision += 1L
+        lastSavedProgressKey = null
+        lastSavedProgressPosMs = -1L
+        _uiState.update { it.copy(profileData = updatedBundle, watchHistoryByEntryId = emptyMap()) }
+        viewModelScope.launch(profileSaveDispatcher) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
+    }
+
+    private fun sanitize(settings: AppSettings): AppSettings = settings.copy(
+        liveBufferMs = settings.liveBufferMs.coerceIn(250, 30_000),
+        skipStepSeconds = settings.skipStepSeconds.coerceIn(5, 600),
+        preferredAudioLanguage = settings.preferredAudioLanguage.trim().lowercase().ifEmpty { "system" },
+        preferredSubtitleLanguage = settings.preferredSubtitleLanguage.trim().lowercase().ifEmpty { "off" },
+        subtitleSize = settings.subtitleSize.lowercase().takeIf { it in SUBTITLE_SIZES } ?: "medium",
+        startScreen = settings.startScreen.lowercase().takeIf { it in START_SCREENS } ?: "home"
+    )
+
+    /** Persists settings and keeps car-mode-derived UI flags consistent. */
+    private fun applySettings(updated: AppSettings) {
+        val wasCarMode = _uiState.value.isCarModeEffective
+        persistSettings(updated)
+        if (wasCarMode && !_uiState.value.isCarModeEffective) {
+            _uiState.update { it.copy(parkedConfirmed = true, drivingAudioOnlyMode = false) }
+        }
+    }
+
+    private fun persistSettings(updated: AppSettings) {
         store.saveSettings(updated)
         _uiState.update { it.copy(settings = updated) }
     }
@@ -1265,12 +1560,16 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        super.onCleared()
-        chargingTimerJob?.cancel()
+        // viewModelScope is already cancelled here, so pairing teardown must stay synchronous.
         stopPhonePairing()
+        chargingTimerJob?.cancel()
+        super.onCleared()
     }
 
     private companion object {
         const val PARK_LEASE_MS = 750L
+        const val HYDRATING_PROFILE_ID = "profile-hydrating"
+        val SUBTITLE_SIZES = setOf("small", "medium", "large")
+        val START_SCREENS = setOf("home", "live", "movies", "series")
     }
 }

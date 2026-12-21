@@ -97,7 +97,8 @@ class LocalStore(private val context: Context) {
     }
 
     fun saveProfileData(profileId: String, providerAccountKey: String, data: ProfileDataBundle) {
-        prefs.edit().putString(scopedProfileDataKey(profileId, providerAccountKey), json.encodeToString(data)).apply()
+        val encoded = runCatching { json.encodeToString(data) }.getOrNull() ?: return
+        prefs.edit().putString(scopedProfileDataKey(profileId, providerAccountKey), encoded).apply()
     }
 
     /**

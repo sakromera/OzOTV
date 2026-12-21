@@ -214,13 +214,17 @@ data class WatchHistoryEntry(
     val updatedAtMs: Long = System.currentTimeMillis(),
     val seriesId: String? = null,
     val seriesName: String? = null,
-    val seasonNumber: Int? = null
+    val seasonNumber: Int? = null,
+    val completedEpisodeIds: Set<String> = emptySet()
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
     val isNearlyComplete: Boolean
-        get() = durationMs > 0L && progressFraction >= 0.94f
+        get() = durationMs >= 60_000L && progressFraction >= 0.90f
+
+    fun isEpisodeWatched(episodeId: String): Boolean =
+        completedEpisodeIds.contains(episodeId) || (item.id == episodeId && isNearlyComplete)
 }
 
 @Serializable
@@ -277,8 +281,24 @@ data class AppSettings(
     val activeProviderId: String? = null,
     val activeProfileId: String = "profile-main",
     val carModeEnabled: Boolean? = null,
-    val automaticDriveAudio: Boolean = true
-)
+    val automaticDriveAudio: Boolean = true,
+    /** Live buffer presets: 600, 1500, 3000, 5000 ms. */
+    val liveBufferMs: Int = 1500,
+    val skipStepSeconds: Int = 30,
+    val defaultCategorySortAlpha: Boolean = false,
+    /** "system", "off", or an ISO 639-1 code such as "en", "ar", "fr", "es", "de", "tr". */
+    val preferredAudioLanguage: String = "system",
+    val preferredSubtitleLanguage: String = "off",
+    /** "small", "medium", or "large". */
+    val subtitleSize: String = "medium",
+    /** "home", "live", "movies", or "series". */
+    val startScreen: String = "home"
+) {
+    companion object {
+        const val DEFAULT_PARENTAL_PIN = "0000"
+        val LIVE_BUFFER_PRESETS_MS: List<Int> = listOf(600, 1500, 3000, 5000)
+    }
+}
 
 @Serializable
 data class ProfileDataBundle(
@@ -481,11 +501,12 @@ object ProviderCatalogReconciler {
 
     fun reconcileBundle(
         bundle: ProfileDataBundle,
-        catalog: Map<LibrarySection, List<StreamItem>>
+        catalog: Map<LibrarySection, List<StreamItem>>,
+        prebuiltLookup: CatalogLookup? = null
     ): ReconciledBundle {
         val hasCatalog = catalog.values.any { it.isNotEmpty() }
         if (!hasCatalog) return ReconciledBundle(bundle, 0)
-        val lookup = buildLookup(catalog)
+        val lookup = prebuiltLookup ?: buildLookup(catalog)
         var pruned = 0
 
         val keptFavs = ArrayList<SavedItemEntry>(bundle.favourites.size)
@@ -529,11 +550,55 @@ object ProviderCatalogReconciler {
 
         return ReconciledBundle(
             bundle = ProfileDataBundle(
-                watchHistory = keptHistory,
-                favourites = keptFavs,
-                watchLater = keptWatchLater
+                watchHistory = dedupeHistory(keptHistory),
+                favourites = dedupeSaved(keptFavs),
+                watchLater = dedupeSaved(keptWatchLater)
             ),
             prunedCount = pruned
         )
+    }
+
+    /** Removes duplicate entryIds (keeps the newest) so persisted lists never produce duplicate Compose keys. */
+    fun dedupeBundle(bundle: ProfileDataBundle): ProfileDataBundle {
+        val history = dedupeHistory(bundle.watchHistory)
+        val favourites = dedupeSaved(bundle.favourites)
+        val watchLater = dedupeSaved(bundle.watchLater)
+        return if (history.size == bundle.watchHistory.size && favourites.size == bundle.favourites.size &&
+            watchLater.size == bundle.watchLater.size
+        ) bundle else ProfileDataBundle(history, favourites, watchLater)
+    }
+
+    /** Collapses entries that reconcile to the same entryId (unique Compose keys), keeping the newest at the first slot. */
+    private fun dedupeHistory(entries: List<WatchHistoryEntry>): List<WatchHistoryEntry> {
+        val slotById = HashMap<String, Int>(entries.size * 2)
+        val out = ArrayList<WatchHistoryEntry>(entries.size)
+        for (entry in entries) {
+            val slot = slotById[entry.entryId]
+            if (slot == null) {
+                slotById[entry.entryId] = out.size
+                out.add(entry)
+            } else {
+                val existing = out[slot]
+                val newest = if (entry.updatedAtMs > existing.updatedAtMs) entry else existing
+                val completed = existing.completedEpisodeIds + entry.completedEpisodeIds
+                out[slot] = if (completed == newest.completedEpisodeIds) newest else newest.copy(completedEpisodeIds = completed)
+            }
+        }
+        return out
+    }
+
+    private fun dedupeSaved(entries: List<SavedItemEntry>): List<SavedItemEntry> {
+        val slotById = HashMap<String, Int>(entries.size * 2)
+        val out = ArrayList<SavedItemEntry>(entries.size)
+        for (entry in entries) {
+            val slot = slotById[entry.entryId]
+            if (slot == null) {
+                slotById[entry.entryId] = out.size
+                out.add(entry)
+            } else if (entry.savedAtMs > out[slot].savedAtMs) {
+                out[slot] = entry
+            }
+        }
+        return out
     }
 }

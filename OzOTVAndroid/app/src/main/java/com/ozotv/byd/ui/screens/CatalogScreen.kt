@@ -39,12 +39,18 @@ fun CatalogScreen(
     viewModel: OzOTVViewModel
 ) {
     val palette = LocalOzPalette.current
-    val categories = state.filteredCategories(section)
+    val rawCategories = state.filteredCategories(section)
+    val categories = remember(rawCategories, state.settings.defaultCategorySortAlpha) {
+        if (state.settings.defaultCategorySortAlpha) rawCategories.sortedBy { it.name.lowercase() } else rawCategories
+    }
     val allItems = state.filteredItems(section)
     var selectedCategoryId by remember(section, state.activeProvider.id) { mutableStateOf<String?>(null) }
 
     // O(1) category lookup from pre-computed ViewModel index.
-    val displayedItems = state.filteredItemsForCategory(section, selectedCategoryId)
+    val rawDisplayedItems = state.filteredItemsForCategory(section, selectedCategoryId)
+    val displayedItems = remember(rawDisplayedItems, state.settings.defaultCategorySortAlpha) {
+        if (state.settings.defaultCategorySortAlpha) rawDisplayedItems.sortedBy { it.name.lowercase() } else rawDisplayedItems
+    }
 
     Column(
         modifier = Modifier
@@ -121,6 +127,7 @@ fun CatalogScreen(
                         progressFraction = progress,
                         badge = when {
                             section == LibrarySection.LIVE -> "LIVE"
+                            history?.isNearlyComplete == true -> "WATCHED"
                             resumeMs > 0L -> "RESUME"
                             else -> null
                         },

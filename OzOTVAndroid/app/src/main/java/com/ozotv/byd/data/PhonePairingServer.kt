@@ -21,12 +21,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 class PhonePairingServer(
     private val onCredentialsReceived: (ProviderProfile) -> Unit
 ) {
-    private var serverSocket: ServerSocket? = null
+    private val lock = Any()
+    @Volatile private var serverSocket: ServerSocket? = null
     private var workerThread: Thread? = null
     private val clientPool = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "OzOTV-BYD-PairClient").apply { isDaemon = true }
     }
     private val running = AtomicBoolean(false)
+    private val stopped = AtomicBoolean(false)
+
+    val isStopped: Boolean get() = stopped.get()
 
     val pairingUrl: String?
         get() {
@@ -35,33 +39,48 @@ class PhonePairingServer(
             return "http://$ip:$port"
         }
 
+    /** Binds and starts accepting. Returns null if binding failed or [stop] was called (before or during startup). */
     fun start(): String? {
+        if (stopped.get()) return null
         if (running.get()) return pairingUrl
         val socket = runCatching { ServerSocket(8787) }
             .recoverCatching { ServerSocket(0) }
             .getOrNull() ?: return null
-        serverSocket = socket
-        running.set(true)
-
-        workerThread = Thread({
-            while (running.get() && !socket.isClosed) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                runCatching { clientPool.execute { handleClient(client) } }
-                    .onFailure { runCatching { client.close() } }
+        val worker = synchronized(lock) {
+            if (stopped.get() || running.get()) {
+                runCatching { socket.close() }
+                return if (stopped.get()) null else pairingUrl
             }
-        }, "OzOTV-BYD-Pairing").apply {
-            isDaemon = true
-            start()
+            serverSocket = socket
+            running.set(true)
+            Thread({
+                while (running.get() && !socket.isClosed) {
+                    val client = runCatching { socket.accept() }.getOrNull() ?: break
+                    if (!running.get()) {
+                        runCatching { client.close() }
+                        break
+                    }
+                    runCatching { clientPool.execute { handleClient(client) } }
+                        .onFailure { runCatching { client.close() } }
+                }
+            }, "OzOTV-BYD-Pairing").apply { isDaemon = true }.also { workerThread = it }
         }
-        return pairingUrl
+        worker.start()
+        return if (stopped.get()) null else pairingUrl
     }
 
+    /** Idempotent and thread-safe; closes the listening socket immediately, even mid-[start]. */
     fun stop() {
-        running.set(false)
-        runCatching { serverSocket?.close() }
+        if (!stopped.compareAndSet(false, true)) return
+        val socket = synchronized(lock) {
+            running.set(false)
+            val current = serverSocket
+            serverSocket = null
+            workerThread = null
+            current
+        }
+        runCatching { socket?.close() }
         runCatching { clientPool.shutdownNow() }
-        serverSocket = null
-        workerThread = null
     }
 
     private fun handleClient(socket: Socket) {
@@ -89,7 +108,7 @@ class PhonePairingServer(
                     val bodyBytes = readExactBytes(input, contentLength)
                     val body = String(bodyBytes, Charsets.UTF_8)
                     val profile = parseFormBody(body)
-                    if (profile != null && profile.isValid) {
+                    if (profile != null && profile.isValid && running.get()) {
                         onCredentialsReceived(profile)
                         sendHtml(client, 200, successHtml(escapeHtml(profile.name)))
                     } else {

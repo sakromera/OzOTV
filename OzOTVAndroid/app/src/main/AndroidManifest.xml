@@ -13,8 +13,8 @@
 
     <application
         android:name=".OzOTVBydApp"
-        android:allowBackup="true"
-        android:banner="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:banner="@drawable/tv_banner"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"

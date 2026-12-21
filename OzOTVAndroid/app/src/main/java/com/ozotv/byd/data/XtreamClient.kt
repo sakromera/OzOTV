@@ -16,6 +16,9 @@ import com.ozotv.byd.model.StreamItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -38,7 +41,8 @@ import java.util.concurrent.TimeUnit
 data class LoadedLibraryPayload(
     val items: Map<LibrarySection, List<StreamItem>>,
     val categories: Map<LibrarySection, List<ProviderCategory>>,
-    val accountInfo: AccountInfo? = null
+    val accountInfo: AccountInfo? = null,
+    val embeddedEpgUrl: String? = null
 )
 
 object XtreamUrlResolver {
@@ -123,7 +127,7 @@ class XtreamClient(
     }
 
     companion object {
-        const val USER_AGENT = "OzOTV/1.0 (Android)"
+        const val USER_AGENT = "OzOTV/2.0 (Android)"
 
         val sharedHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -131,6 +135,18 @@ class XtreamClient(
                 .readTimeout(45, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
+                .addNetworkInterceptor { chain ->
+                    val request = chain.request()
+                    val response = chain.proceed(request)
+                    if (request.isHttps && response.isRedirect) {
+                        val location = response.header("Location")?.trim()
+                        if (location != null && location.startsWith("http://", ignoreCase = true)) {
+                            response.close()
+                            throw IOException("Blocked insecure HTTPS-to-HTTP redirect")
+                        }
+                    }
+                    response
+                }
                 .build()
         }
     }
@@ -146,7 +162,7 @@ class XtreamClient(
         }
     }
 
-    private fun loadM3U(url: String): LoadedLibraryPayload {
+    private suspend fun loadM3U(url: String): LoadedLibraryPayload {
         val parsed = executeStream(url) { stream ->
             M3UParser.parse(stream.bufferedReader(Charsets.UTF_8))
         }
@@ -164,7 +180,8 @@ class XtreamClient(
                 LibrarySection.LIVE to parsed.liveCategories,
                 LibrarySection.MOVIES to parsed.movieCategories,
                 LibrarySection.SERIES to parsed.seriesCategories
-            )
+            ),
+            embeddedEpgUrl = parsed.embeddedEpgUrl
         )
     }
 
@@ -274,7 +291,7 @@ class XtreamClient(
             }
         }
 
-    private fun fetchAccountInfo(provider: ProviderProfile): AccountInfo? {
+    private suspend fun fetchAccountInfo(provider: ProviderProfile): AccountInfo? {
         val url = buildApiUrl(provider, action = null) ?: throw IOException("Invalid Xtream server URL")
         val root = json.parseToJsonElement(fetchText(url)).jsonObject
         val userInfo = root["user_info"] as? JsonObject ?: throw IOException("Invalid Xtream account response")
@@ -290,7 +307,7 @@ class XtreamClient(
         )
     }
 
-    private fun fetchCategoriesStreaming(provider: ProviderProfile, action: String): List<ProviderCategory> {
+    private suspend fun fetchCategoriesStreaming(provider: ProviderProfile, action: String): List<ProviderCategory> {
         val url = buildApiUrl(provider, action) ?: return emptyList()
         return runCatching {
             executeStream(url) { stream ->
@@ -327,7 +344,7 @@ class XtreamClient(
         }.getOrDefault(emptyList())
     }
 
-    private fun fetchStreamsStreaming(provider: ProviderProfile, action: String): List<StreamItem> {
+    private suspend fun fetchStreamsStreaming(provider: ProviderProfile, action: String): List<StreamItem> {
         val url = buildApiUrl(provider, action) ?: return emptyList()
         return executeStream(url) { stream ->
             val result = ArrayList<StreamItem>(256)
@@ -418,8 +435,8 @@ class XtreamClient(
                     }
                 }
                 "backdrop_path" -> backdrop = readFirstBackdrop(reader)
-                "rating" -> rating = reader.nextScalarAsString()?.toDoubleOrNull()?.takeIf { it > 0.0 }
-                "rating_5based" -> rating5 = reader.nextScalarAsString()?.toDoubleOrNull()?.takeIf { it > 0.0 }
+                "rating" -> rating = reader.nextScalarAsString()?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+                "rating_5based" -> rating5 = reader.nextScalarAsString()?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
                 "added", "last_modified" -> {
                     val v = reader.nextScalarAsString()?.toLongOrNull()
                     if (addedTs == null && v != null) addedTs = v
@@ -601,22 +618,30 @@ class XtreamClient(
         return builder.build().toString()
     }
 
-    private fun <T> executeStream(url: String, block: (InputStream) -> T): T {
+    private suspend fun <T> executeStream(url: String, block: (InputStream) -> T): T {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
             .get()
             .build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("HTTP ${resp.code}: ${resp.message}")
+        val call = httpClient.newCall(req)
+        val completionHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("HTTP ${resp.code}: ${resp.message}")
+                }
+                val body = resp.body ?: throw IOException("Empty response body")
+                return body.byteStream().use(block)
             }
-            val body = resp.body ?: throw IOException("Empty response body")
-            return body.byteStream().use(block)
+        } finally {
+            completionHandle.dispose()
         }
     }
 
-    private fun fetchText(url: String): String = executeStream(url) { stream ->
+    private suspend fun fetchText(url: String): String = executeStream(url) { stream ->
         stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
     }
 

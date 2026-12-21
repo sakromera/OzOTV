@@ -22,8 +22,8 @@ android {
         applicationId = "com.ozotv.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
         base.archivesName.set("OzOTV-Android-v$versionName")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -55,12 +55,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Use custom release keystore when provided, otherwise fall back to debug signing
-            // so sideloading on BYD DiLink works out of the box.
-            signingConfig = if (signingPropsFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            // Require release signing credentials by default so release APKs never silently fall back to debug signing.
+            // Pass -PallowDebugReleaseSigning=true explicitly for local BYD sideload builds without signing.properties.
+            signingConfig = when {
+                signingPropsFile.exists() -> signingConfigs.getByName("release")
+                project.findProperty("allowDebugReleaseSigning")?.toString()?.toBoolean() == true ->
+                    signingConfigs.getByName("debug")
+                else -> null
             }
         }
     }

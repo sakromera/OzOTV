@@ -342,6 +342,7 @@ fun SeriesDetailScreen(
             if (activeSeason != null) {
                 itemsIndexed(activeSeason.episodes, key = { idx, ep -> "ep-${ep.id}-$idx" }) { idx, ep ->
                     val history = state.historyEntry(LibrarySection.SERIES, ep)
+                    val isWatched = state.isEpisodeWatched(item.id, ep.id) || history?.isNearlyComplete == true
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -391,7 +392,7 @@ fun SeriesDetailScreen(
                                 ) {
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color(0xFF041017))
                                 }
-                                if (history != null && history.progressFraction > 0.02f) {
+                                if (history != null && !isWatched && history.progressFraction > 0.02f) {
                                     LinearProgressIndicator(
                                         progress = { history.progressFraction },
                                         modifier = Modifier
@@ -404,12 +405,31 @@ fun SeriesDetailScreen(
                                 }
                             }
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = "S${activeSeason.seasonNumber} · E${ep.episodeNumber ?: (idx + 1)}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = palette.accent,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "S${activeSeason.seasonNumber} · E${ep.episodeNumber ?: (idx + 1)}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.accent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (isWatched) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = Color(0xFF22C55E)
+                                        ) {
+                                            Text(
+                                                text = "WATCHED",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFF041017),
+                                                fontWeight = FontWeight.ExtraBold,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = ep.episodeTitle(idx + 1),
                                     style = MaterialTheme.typography.titleMedium,
@@ -417,7 +437,7 @@ fun SeriesDetailScreen(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (history != null && !history.isNearlyComplete) {
+                                if (history != null && !isWatched) {
                                     Text(
                                         text = "Resume at ${formatDurationSeconds(history.positionMs / 1000L)}",
                                         style = MaterialTheme.typography.bodyMedium,

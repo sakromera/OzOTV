@@ -16,7 +16,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>OzOTV uses your local network for iPhone QR setup and to transfer provider settings between your Apple TVs.</string>
+	<string>OzOTV uses your local network for iPhone QR setup, playback handoff, remote control, and syncing settings between your Apple devices.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_ozotv-sync._tcp</string>
