@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(OzOTVCore)
+@testable import OzOTVCore
+#endif
 
 enum DiscoveryCoverageTests {
     static func run() {
@@ -1040,6 +1043,30 @@ enum DiscoveryCoverageTests {
         precondition(!WatchHistory.continueWatching(from: syncedAfterManual.entries).contains(where: { $0.item.id == manualMovie.id }),
                      "Stale remote Continue Watching entry must NOT resurrect an Already Watched title into Up Next")
 
+        // Active unfinished series episode in merged history must heal a stale remote `watchedItemIDs` entry during sync
+        let activeSeriesEp = StreamItem(id: "ep-10", name: "Episode 10", streamID: "ep-10")
+        let unfinishedSeries = WatchHistoryEntry(
+            section: .series,
+            item: show,
+            episode: activeSeriesEp,
+            seasonNumber: "1",
+            positionSeconds: 900,
+            durationSeconds: 2700,
+            watchedAt: t2
+        )
+        var staleWatchedTaste = TasteProfile.default
+        staleWatchedTaste.watchedItemIDs = [unfinishedSeries.id]
+        staleWatchedTaste.updatedAt = t1
+        let localSnap = ProfileSyncSnapshot(taste: .default, watchHistory: [unfinishedSeries])
+        let remoteSnap = ProfileSyncSnapshot(taste: staleWatchedTaste, watchHistory: [])
+        let healedMerge = OzSyncMerger.merge(
+            local: OzSyncBundle(accountKey: "acc", deviceID: "iphone-1", deviceName: "iPhone", generatedAt: t2, profiles: [.mainDefault], profilesUpdatedAt: t2, deletedProfileIDs: [:], profileData: [UserProfile.defaultID: localSnap], sharedSettings: SyncedSharedSettings.from(.default, updatedAt: t0), epgConfig: SyncedEPGConfig(updatedAt: t0)),
+            remote: OzSyncBundle(accountKey: "acc", deviceID: "atv-1", deviceName: "Apple TV", generatedAt: t1, profiles: [.mainDefault], profilesUpdatedAt: t1, deletedProfileIDs: [:], profileData: [UserProfile.defaultID: remoteSnap], sharedSettings: SyncedSharedSettings.from(.default, updatedAt: t0), epgConfig: SyncedEPGConfig(updatedAt: t0))
+        )
+        let healedTaste = healedMerge.merged.profileData[UserProfile.defaultID]?.taste
+        precondition(healedTaste?.watchedItemIDs.contains(unfinishedSeries.id) == false,
+                     "Sync merge must heal stale watchedItemIDs for a series with an active unfinished episode")
+
         let alert = NewEpisodeAlert(seriesID: show.id, seriesName: show.name, knownEpisodeCount: 1, latestEpisodeCount: 2, detectedAt: t2)
         let movieWithSameID = WatchHistoryEntry(section: .movies, item: show, episode: nil, seasonNumber: nil, positionSeconds: 200, durationSeconds: 3000, watchedAt: t2)
         let staleUpNext = HomeUpNext(alerts: [alert], continueEntries: [], watchHistory: [movieWithSameID], findSeries: { _ in nil })
@@ -1051,13 +1078,31 @@ enum DiscoveryCoverageTests {
             watchHistory: [],
             findSeries: { $0 == show.id ? show : nil }
         )
-        precondition(catalogUpNext.newEpisodes.first?.series == show && catalogUpNext.continueEntries == [movieWithSameID],
+        precondition(catalogUpNext.current == resumeShow && catalogUpNext.newEpisodes.isEmpty && catalogUpNext.continueEntries == [movieWithSameID],
+                     "The series being watched keeps its first spot and resume card when it gains an episode.")
+        let olderShowUpNext = HomeUpNext(
+            alerts: [alert],
+            continueEntries: [movieWithSameID, resumeShow],
+            watchHistory: [],
+            findSeries: { $0 == show.id ? show : nil }
+        )
+        precondition(olderShowUpNext.current == movieWithSameID && olderShowUpNext.newEpisodes.first?.series == show && olderShowUpNext.continueEntries.isEmpty,
                      "A renderable series alert replaces only that series' resume card.")
+        var queuedShow = resumeShow
+        queuedShow.positionSeconds = 0
+        queuedShow.isQueuedNextEpisode = true
+        var queuedAlert = alert
+        queuedAlert.episodeID = ep1.id
+        let queuedUpNext = HomeUpNext(alerts: [queuedAlert], continueEntries: [queuedShow, movieWithSameID], watchHistory: [], findSeries: { _ in show })
+        precondition(queuedUpNext.current == movieWithSameID && queuedUpNext.newEpisodes.count == 1 && queuedUpNext.continueEntries.isEmpty,
+                     "A new episode of a finished series never takes the current title's spot.")
         let cachedUpNext = HomeUpNext(
-            alerts: [alert], continueEntries: [resumeShow], watchHistory: [movieWithSameID, resumeShow], findSeries: { _ in nil }
+            alerts: [alert], continueEntries: [], watchHistory: [movieWithSameID, resumeShow], findSeries: { _ in nil }
         )
         precondition(cachedUpNext.newEpisodes.first?.series == show && cachedUpNext.continueEntries.isEmpty,
                      "Series history can still render a valid alert while the catalog is loading.")
+
+        testNewEpisodesOfFinishedSeries()
 
         // 9. HandoffPlaybackPayload preserves optional parent seriesItem and decodes legacy payloads cleanly
         let handoffWithSeries = HandoffPlaybackPayload(
@@ -1277,5 +1322,185 @@ enum DiscoveryCoverageTests {
                      && decodedLegacySnap.recentLive.value.recentChannelIDs.isEmpty
                      && decodedLegacySnap.newEpisodeAlerts.value.isEmpty,
                      "Legacy ProfileSyncSnapshot JSON must decode cleanly with empty defaults for new sync fields")
+    }
+
+    private static func testNewEpisodesOfFinishedSeries() {
+        let t0 = Date(timeIntervalSince1970: 1_790_000_000)
+        let t1 = t0.addingTimeInterval(3_600)
+        let t2 = t0.addingTimeInterval(7_200)
+        let show = StreamItem(id: "fin", name: "Finished Show", streamID: "fin")
+        let showID = "\(LibrarySection.series.id)-fin"
+        let e1 = StreamItem(id: "f-e1", name: "E1", episodeNumber: 1)
+        let e2 = StreamItem(id: "f-e2", name: "E2", episodeNumber: 2)
+        let e3 = StreamItem(id: "f-e3", name: "E3", episodeNumber: 3)
+        let s2e1 = StreamItem(id: "f-s2e1", name: "S2E1", episodeNumber: 1)
+        let grown = SeriesDetails(info: nil, episodes: ["1": [e1, e2, e3], "2": [s2e1]])
+        let all = grown.allEpisodes
+        let watching = WatchHistoryEntry(section: .movies, item: StreamItem(id: "mov", name: "Movie"), episode: nil, seasonNumber: nil, positionSeconds: 900, durationSeconds: 6_000, watchedAt: t2)
+
+        // Older app versions recorded only some episodes, so the new one must be found after the last one watched, not at E1.
+        let finished = WatchHistoryEntry(section: .series, item: show, episode: e3, seasonNumber: "1", positionSeconds: 2_600, durationSeconds: 2_700, watchedAt: t0, completedEpisodeIDs: ["f-e3"])
+        precondition(NewEpisodeRadarStore.review(entry: finished, isMarkedWatched: true, allEpisodes: all, knownCount: nil) == .finishedSeriesHasNew([s2e1]))
+        precondition(NewEpisodeRadarStore.review(entry: finished, isMarkedWatched: true, allEpisodes: [e1, e2, e3], knownCount: 3) == .upToDate)
+
+        let queued = WatchHistory.queueingNewEpisodes(in: [watching, finished], series: show, newEpisodes: [s2e1], allEpisodes: all, seasonForEpisode: { grown.seasonNumber(containing: $0.id) }, now: t2.addingTimeInterval(60))
+        let upNext = WatchHistory.continueWatching(from: queued)
+        precondition(upNext.map(\.id) == [watching.id, showID], "A new episode returns to Up Next behind the title being watched")
+        precondition(upNext[1].episode?.id == "f-s2e1" && upNext[1].seasonNumber == "2" && !upNext[1].isEpisodeWatched("f-s2e1"))
+        precondition(["f-e1", "f-e2", "f-e3"].allSatisfy(upNext[1].isEpisodeWatched), "Older episodes stay watched even if history never recorded them")
+
+        // A device still holding the finished copy, and its watched flag, must not undo it.
+        var staleTaste = TasteProfile.default
+        staleTaste.watchedItemIDs = [showID]
+        let merged = OzSyncMerger.mergeProfileSnapshot(
+            local: ProfileSyncSnapshot(taste: .default, watchHistory: queued),
+            remote: ProfileSyncSnapshot(taste: staleTaste, watchHistory: [finished])
+        )
+        precondition(WatchHistory.continueWatching(from: merged.watchHistory).map(\.id) == [watching.id, showID])
+        precondition(!merged.taste.watchedItemIDs.contains(showID))
+
+        // "Already Watched" covers exactly the episodes that existed then, wherever a later one is added.
+        var marked = WatchHistory.appendingAlreadyWatched(in: [], section: .series, item: show, now: t1)
+        precondition(NewEpisodeRadarStore.review(entry: marked[0], isMarkedWatched: true, allEpisodes: all, knownCount: 1) == .needsWatchedSnapshot)
+        let unrecorded = marked
+        marked[0].markedWatchedEpisodeIDs = ["f-e1", "f-e3", "f-s2e1"]
+        precondition(NewEpisodeRadarStore.review(entry: marked[0], isMarkedWatched: true, allEpisodes: all, knownCount: nil) == .finishedSeriesHasNew([e2]))
+        let syncedMark = UserLibrarySyncMerger.mergeHistory(local: unrecorded, localClearedAt: nil, remote: SyncedHistoryPayload(updatedAt: t1, clearedAt: nil, entries: marked))
+        precondition(syncedMark.entries[0].markedWatchedEpisodeIDs == marked[0].markedWatchedEpisodeIDs)
+        let requeuedMark = WatchHistory.queueingNewEpisodes(in: marked, series: show, newEpisodes: [e2], allEpisodes: all, now: t2)[0]
+        precondition(["f-e1", "f-e3", "f-s2e1"].allSatisfy(requeuedMark.isEpisodeWatched) && !requeuedMark.isEpisodeWatched("f-e2"))
+        precondition(requeuedMark.isContinueWatchingCandidate && requeuedMark.watchedAt > marked[0].watchedAt)
+
+        // Finished series that aged out of history have only a count, which must date from after they were marked watched.
+        let markedCheck = SeriesEpisodeCheck(attemptedAt: t2, wasMarkedWatched: true)
+        let earlierCheck = SeriesEpisodeCheck(attemptedAt: t0, wasMarkedWatched: false)
+        precondition(NewEpisodeRadarStore.review(entry: nil, isMarkedWatched: true, allEpisodes: all, knownCount: 3, check: markedCheck) == .finishedSeriesHasNew([s2e1]))
+        precondition(NewEpisodeRadarStore.review(entry: nil, isMarkedWatched: true, allEpisodes: all, knownCount: 3, check: earlierCheck) == .upToDate)
+
+        // The announcement follows the queued episode, including one added mid-list, and stops once it is started or removed.
+        func alert(_ episodeID: String?) -> NewEpisodeAlert {
+            NewEpisodeAlert(seriesID: "fin", seriesName: "F", knownEpisodeCount: 3, latestEpisodeCount: 4, detectedAt: t2, episodeID: episodeID)
+        }
+        precondition(NewEpisodeRadarStore.review(entry: requeuedMark, isMarkedWatched: false, allEpisodes: all, knownCount: 3, alert: alert("f-e2")) == .grew(count: 1, queuedEpisodeID: "f-e2"))
+        let queuedEntry = upNext[1]
+        var removed = queuedEntry
+        removed.hiddenFromContinueWatching = true
+        var started = queuedEntry
+        started.positionSeconds = 600
+        started.durationSeconds = 2_700
+        started.isQueuedNextEpisode = false
+        for entry in [removed, started] {
+            precondition(NewEpisodeRadarStore.review(entry: entry, isMarkedWatched: false, allEpisodes: all, knownCount: 3, alert: alert("f-s2e1")) == .upToDate)
+            precondition(alert("f-s2e1").isResolved(by: entry))
+        }
+
+        // A device that hasn't counted the episodes yet must not announce ones removed elsewhere, only later additions.
+        let removedElsewhere = WatchHistory.hidingFromContinueWatching(in: [queuedEntry], id: showID, episodeCount: 5)[0]
+        let s2e2 = StreamItem(id: "f-s2e2", name: "S2E2", episodeNumber: 2)
+        let s2e3 = StreamItem(id: "f-s2e3", name: "S2E3", episodeNumber: 3)
+        precondition(NewEpisodeRadarStore.review(entry: mergedEntry(queuedEntry, removedElsewhere), isMarkedWatched: false, allEpisodes: all + [s2e2], knownCount: 3) == .upToDate)
+        precondition(NewEpisodeRadarStore.review(entry: removedElsewhere, isMarkedWatched: false, allEpisodes: all + [s2e2, s2e3], knownCount: 3) == .grew(count: 1, queuedEpisodeID: nil))
+
+        // Partway through an older episode its resume card shows instead; an abandoned start leaves the announcement up.
+        var olderEpisode = queuedEntry
+        olderEpisode.episode = e1
+        olderEpisode.isQueuedNextEpisode = false
+        olderEpisode.positionSeconds = 4
+        precondition(alert("f-s2e1").isVisible(with: olderEpisode))
+        olderEpisode.positionSeconds = 600
+        precondition(!alert("f-s2e1").isVisible(with: olderEpisode) && !alert("f-s2e1").isResolved(by: olderEpisode))
+
+        func mergedEntry(_ local: WatchHistoryEntry, _ remote: WatchHistoryEntry) -> WatchHistoryEntry {
+            UserLibrarySyncMerger.mergeHistory(local: [local], localClearedAt: nil, remote: SyncedHistoryPayload(updatedAt: t2, clearedAt: nil, entries: [remote])).entries[0]
+        }
+
+        // Two devices finding different series keep both; one already played is not brought back by the other's newer list.
+        let other = NewEpisodeAlert(seriesID: "other", seriesName: "O", knownEpisodeCount: 1, latestEpisodeCount: 2, detectedAt: t2)
+        func mergedAlerts(_ history: [WatchHistoryEntry]) -> [String] {
+            NewEpisodeRadarStore.mergeAlerts(local: [alert("f-s2e1")], localUpdatedAt: t1, remote: SyncedCollectionEnvelope(updatedAt: t2, value: [other]), history: history).value.map(\.seriesID)
+        }
+        precondition(mergedAlerts([queuedEntry]) == ["other", "fin"] && mergedAlerts([started]) == ["other"])
+        let keptPending = NewEpisodeRadarStore.mergeAlerts(local: [alert("f-s2e1")], localUpdatedAt: t1, remote: SyncedCollectionEnvelope(updatedAt: t2, value: [alert(nil)]), history: [queuedEntry])
+        precondition(keptPending.value.map(\.episodeID) == ["f-s2e1"], "A general alert must not replace an episode that is still pending")
+
+        // Whatever the user does after finishing beats another device's scan, even one that runs later, in any sync order.
+        let scannedLater = WatchHistory.queueingNewEpisodes(in: [watching, finished], series: show, newEpisodes: [s2e1], allEpisodes: all, now: t2.addingTimeInterval(86_400)).first { $0.id == showID }!
+        let start = WatchHistory.recordingStart(in: [queuedEntry], section: .series, item: show, episode: s2e1, seasonNumber: "2", now: t1)
+        let watched10 = WatchHistory.updatingProgress(in: start, section: .series, itemID: show.id, episodeID: "f-s2e1", positionSeconds: 600, durationSeconds: 2_700, now: t1.addingTimeInterval(600))[0]
+        let skippedAhead = WatchHistory.recordingStart(in: [watched10], section: .series, item: show, episode: s2e2, seasonNumber: "2", now: t1.addingTimeInterval(700))[0]
+        let finishedNew = WatchHistory.updatingProgress(in: start, section: .series, itemID: show.id, episodeID: "f-s2e1", positionSeconds: 2_600, durationSeconds: 2_700, nextEpisode: s2e2, nextSeasonNumber: "2", now: t1.addingTimeInterval(2_600))
+        let removedNext = WatchHistory.hidingFromContinueWatching(in: finishedNew, id: showID)[0]
+        let removedPartway = WatchHistory.hidingFromContinueWatching(in: [watched10], id: showID)[0]
+        let playedAfterRemoval = WatchHistory.recordingStart(in: [removedElsewhere], section: .series, item: show, episode: s2e1, seasonNumber: "2", now: t1)[0]
+        let unmarked = WatchHistory.settingEpisodeWatched(in: [queuedEntry], series: show, episode: s2e1, seasonNumber: "2", watched: false, allEpisodes: all, now: t1)[0]
+        func settled(_ copies: [WatchHistoryEntry], _ check: (WatchHistoryEntry) -> Bool) -> Bool {
+            let orders = copies.count == 2
+                ? [[0, 1], [1, 0]]
+                : [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+            return orders.allSatisfy { order in
+                let result = order.dropFirst().reduce(copies[order[0]]) { mergedEntry($0, copies[$1]) }
+                return check(result) && mergedEntry(result, result) == result
+            }
+        }
+        precondition(settled([scannedLater, removedElsewhere]) { $0.hiddenFromContinueWatching && $0.removedAtEpisodeCount == 5 })
+        precondition(settled([scannedLater, watched10, removedPartway]) { $0.hiddenFromContinueWatching && $0.positionSeconds == 600 })
+        precondition(settled([scannedLater, removedNext]) { $0.hiddenFromContinueWatching && $0.episode?.id == "f-s2e2" })
+        precondition(settled([scannedLater, watched10]) { $0.positionSeconds == 600 && $0.isContinueWatchingCandidate })
+        precondition(settled([scannedLater, skippedAhead]) { $0.resumeSeconds(forEpisodeID: "f-s2e1") == 600 })
+        precondition(settled([scannedLater, removedElsewhere, playedAfterRemoval]) { !$0.hiddenFromContinueWatching })
+        precondition(settled([scannedLater, removedElsewhere, unmarked]) { !$0.hiddenFromContinueWatching })
+
+        // Two series queued by one scan keep one order, locally and after syncing.
+        let secondShow = StreamItem(id: "aaa", name: "Second Show")
+        let twoQueued = WatchHistory.queueingNewEpisodes(in: queued, series: secondShow, newEpisodes: [s2e1], allEpisodes: all, now: t2.addingTimeInterval(60))
+        let twoSynced = UserLibrarySyncMerger.mergeHistory(local: twoQueued, localClearedAt: nil, remote: SyncedHistoryPayload(updatedAt: t2, clearedAt: nil, entries: twoQueued.reversed()))
+        precondition(twoQueued.count == 3 && twoSynced.entries == twoQueued)
+
+        // After Clear History there is no entry left, but a late scan still must not outrank what the user did since.
+        func scanAfterClear(at date: Date) -> WatchHistoryEntry {
+            WatchHistory.queueingNewEpisodes(in: [], series: show, newEpisodes: [s2e1], allEpisodes: all, notBefore: t0, now: date)[0]
+        }
+        let playedSinceClear = WatchHistory.updatingProgress(
+            in: WatchHistory.recordingStart(in: [scanAfterClear(at: t1)], section: .series, item: show, episode: s2e1, seasonNumber: "2", now: t1),
+            section: .series, itemID: show.id, episodeID: "f-s2e1", positionSeconds: 600, durationSeconds: 2_700, now: t1.addingTimeInterval(600)
+        )[0]
+        precondition(scanAfterClear(at: t2).watchedAt > t0 && settled([scanAfterClear(at: t2), playedSinceClear]) { $0.positionSeconds == 600 })
+
+        // A series that aged out of history is queued near the front, so it isn't trimmed again before the user sees it.
+        let full = (0..<40).map { WatchHistoryEntry(section: .movies, item: StreamItem(id: "m\($0)", name: "M\($0)"), episode: nil, seasonNumber: nil, positionSeconds: 900, durationSeconds: 6_000, watchedAt: t2.addingTimeInterval(-60 * Double($0))) }
+        let refilled = WatchHistory.queueingNewEpisodes(in: full, series: show, newEpisodes: [s2e1], allEpisodes: all, now: t2.addingTimeInterval(60))
+        precondition(refilled[1].id == showID && refilled[1].watchedAt < full[39].watchedAt)
+        let refilledSync = UserLibrarySyncMerger.mergeHistory(local: refilled, localClearedAt: nil, remote: SyncedHistoryPayload(updatedAt: t2, clearedAt: nil, entries: full))
+        precondition(refilledSync.entries[1].id == showID)
+
+        // Replaying an old episode while a later one is queued: an early sync must not switch episodes and lose the position.
+        let replay = WatchHistory.recordingStart(in: [queuedEntry], section: .series, item: show, episode: e2, seasonNumber: "1", now: t2.addingTimeInterval(300))
+        let syncedReplay = mergedEntry(replay[0], queuedEntry)
+        precondition(syncedReplay.episode?.id == "f-e2" && !syncedReplay.isCompleted && mergedEntry(syncedReplay, syncedReplay) == syncedReplay)
+        let progressed = WatchHistory.updatingProgress(in: [syncedReplay], section: .series, itemID: show.id, episodeID: "f-e2", positionSeconds: 700, durationSeconds: 2_700, now: t2.addingTimeInterval(1_000))
+        precondition(WatchHistory.continueWatching(from: progressed).first?.positionSeconds == 700)
+
+        var counts = ["fin": 3]
+        var alerts: [NewEpisodeAlert] = []
+        precondition(NewEpisodeRadarStore.evaluate(seriesID: "fin", seriesName: "F", fetchedEpisodeCount: 4, queuedEpisodeID: "f-s2e1", knownCounts: &counts, alerts: &alerts) != nil)
+        precondition(NewEpisodeRadarStore.evaluate(seriesID: "fin", seriesName: "F", fetchedEpisodeCount: 4, queuedEpisodeID: "f-s2e1", knownCounts: &counts, alerts: &alerts) == nil && alerts.count == 1,
+                     "Rescanning must not re-announce, and re-sync, the same episodes")
+
+        // Repeated scans must reach every series, not just the most recent ones.
+        let ids = (1...20).map { "s\($0)" }
+        var checks: [String: SeriesEpisodeCheck] = [:]
+        for round in 0..<5 {
+            let batch = NewEpisodeRadarStore.scanBatch(candidateIDs: ids, checks: checks)
+            precondition(batch.count == 6 && batch.contains("s1") && batch.contains("s2"))
+            for id in batch { checks[id] = SeriesEpisodeCheck(attemptedAt: t0.addingTimeInterval(Double(round))) }
+        }
+        precondition(Set(checks.keys) == Set(ids))
+        // Even if the provider allows only one request per scan, every series is eventually reached.
+        var limited: [String: SeriesEpisodeCheck] = [:]
+        for round in 0..<60 {
+            let next = NewEpisodeRadarStore.scanBatch(candidateIDs: ids, checks: limited)[0]
+            limited[next] = SeriesEpisodeCheck(attemptedAt: t0.addingTimeInterval(Double(round)))
+        }
+        precondition(Set(limited.keys) == Set(ids))
     }
 }

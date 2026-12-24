@@ -84,6 +84,7 @@ final class OzOTVUITests: XCTestCase {
 
         let quickStart = button(ID.homeQuickStart)
         XCTAssertTrue(quickStart.waitForExistence(timeout: 5), "Home quick start button should be rendered.")
+        attachScreenshot(named: "tvOS-Home")
 
         // The splash fade and Home content loading must not steal focus afterwards.
         XCTAssertFalse(
@@ -144,6 +145,7 @@ final class OzOTVUITests: XCTestCase {
             liveCategory1.waitForExistence(timeout: 10),
             "Selecting the Live TV tab should open Live TV categories."
         )
+        attachScreenshot(named: "tvOS-Live")
         let screen = app.windows.firstMatch.frame
         for identifier in [ID.Nav.providers, ID.Nav.profiles] {
             let tab = button(identifier)
@@ -346,6 +348,13 @@ final class OzOTVUITests: XCTestCase {
         app.launchArguments = arguments
         app.launch()
         self.app = app
+    }
+
+    private func attachScreenshot(named name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func button(_ identifier: String) -> XCUIElement {

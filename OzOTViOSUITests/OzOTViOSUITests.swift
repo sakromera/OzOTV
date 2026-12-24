@@ -24,18 +24,23 @@ final class OzOTViOSUITests: XCTestCase {
         let tabBar = app.tabBars.firstMatch
         XCTAssertTrue(tabBar.waitForExistence(timeout: 20), "Tab bar should appear after launch")
         XCTAssertTrue(element("ios.home.screen").waitForExistence(timeout: 20), "Home screen marker should exist")
+        attachScreenshot(named: "iOS-Home")
 
         selectTab(.live)
         XCTAssertTrue(categoryCard("uitest-live-cat-01").waitForExistence(timeout: 10), "Live should list categories")
+        attachScreenshot(named: "iOS-Live")
 
         selectTab(.movies)
         XCTAssertTrue(categoryCard("uitest-movie-cat-01").waitForExistence(timeout: 10), "Movies should list categories")
+        attachScreenshot(named: "iOS-Movies")
 
         selectTab(.series)
         XCTAssertTrue(categoryCard("uitest-series-cat-01").waitForExistence(timeout: 10), "Series should list categories")
+        attachScreenshot(named: "iOS-Series")
 
         selectTab(.settings)
         XCTAssertTrue(app.navigationBars.firstMatch.waitForExistence(timeout: 10), "Settings should render a navigation bar")
+        attachScreenshot(named: "iOS-Settings")
 
         selectTab(.home)
         XCTAssertTrue(element("ios.home.screen").waitForExistence(timeout: 10), "Home screen should be restored")
@@ -66,6 +71,33 @@ final class OzOTViOSUITests: XCTestCase {
 
         swipeVertically(on: surface, up: false, startY: 0.4, distance: 110)
         XCTAssertTrue(surface.waitForNonExistence(timeout: 10), "Swiping down from inline should dismiss the player")
+    }
+
+    func testFinishedSeriesReturnsToUpNextUntilRemoved() {
+        app.terminate()
+        app.launchArguments = ["-UITestMode", "-UITestFinishedSeriesGainsEpisode"]
+        app.launch()
+
+        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS 'NEW' AND label CONTAINS 'Cat 02 Series 01'")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 20), "A finished series with a new episode should return to Up Next")
+        XCTAssertTrue(card.label.contains("EP 3"), "The card should name the new episode, got: \(card.label)")
+        attachScreenshot(named: "iOS-NewEpisode-Home")
+
+        scrollUntilHittable(card)
+        card.tap()
+        XCTAssertTrue(card.waitForNonExistence(timeout: 10), "Tapping the card should open the series page")
+        XCTAssertTrue(app.staticTexts["Episode 03"].waitForExistence(timeout: 10), "The series page should list the new episode")
+        attachScreenshot(named: "iOS-NewEpisode-Series")
+
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(card.waitForExistence(timeout: 10), "Opening the series page alone must not clear the new episode")
+
+        card.press(forDuration: 1.2)
+        let remove = app.buttons["Remove from Continue Watching"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5), "The card should offer a remove action")
+        remove.tap()
+        XCTAssertTrue(card.waitForNonExistence(timeout: 10), "Removing should clear the card")
+        attachScreenshot(named: "iOS-NewEpisode-Removed")
     }
 
     func testMoviePlayerOpenAndCloseButtonDismissal() {
@@ -126,6 +158,13 @@ final class OzOTViOSUITests: XCTestCase {
 
     private func element(_ identifier: String) -> XCUIElement {
         app.descendants(matching: .any)[identifier]
+    }
+
+    private func attachScreenshot(named name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func categoryCard(_ categoryID: String) -> XCUIElement {

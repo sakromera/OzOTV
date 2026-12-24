@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(OzOTVCore)
+@testable import OzOTVCore
+#endif
 
 enum PlaybackCoverageTests {
     static func run() async throws {

@@ -59,151 +59,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
-enum class NavTab(val title: String) {
-    LOUNGE("Home"),
-    LIVE("Live TV"),
-    MOVIES("Movies"),
-    SERIES("Series"),
-    SEARCH("Search"),
-    PROFILES("Profiles"),
-    SETTINGS("Settings")
-}
-
-/**
- * Isolated 1-second timer flow so charging countdown ticks only recompose tiny timer pills
- * and never re-render the catalog grids, hero, or video player.
- */
-data class ChargingTimerState(
-    val remainingSec: Long? = null,
-    val totalSec: Long? = null,
-    val completed: Boolean = false
-)
-
-data class OzOTVUiState(
-    val isTvDevice: Boolean = false,
-    val isCarHardware: Boolean = false,
-    val parkedConfirmed: Boolean = true,
-    val drivingAudioOnlyMode: Boolean = false,
-    val vehicleGear: VehicleGear = VehicleGear.UNKNOWN,
-    val activeTab: NavTab = NavTab.LOUNGE,
-    val settings: AppSettings = AppSettings(),
-    val providers: List<ProviderProfile> = listOf(DemoCatalog.demoProvider),
-    val activeProvider: ProviderProfile = DemoCatalog.demoProvider,
-    val profiles: List<UserProfile> = LocalStore.defaultProfiles,
-    val activeProfile: UserProfile = LocalStore.defaultProfiles.first(),
-    val profileData: ProfileDataBundle = ProfileDataBundle(),
-    val items: Map<LibrarySection, List<StreamItem>> = emptyMap(),
-    val categories: Map<LibrarySection, List<ProviderCategory>> = emptyMap(),
-    // Pre-computed O(1) indexes updated on Dispatchers.Default when catalog or profile changes.
-    val visibleItems: Map<LibrarySection, List<StreamItem>> = emptyMap(),
-    val visibleCategories: Map<LibrarySection, List<ProviderCategory>> = emptyMap(),
-    val visibleItemsByCategory: Map<LibrarySection, Map<String, List<StreamItem>>> = emptyMap(),
-    val watchHistoryByEntryId: Map<String, WatchHistoryEntry> = emptyMap(),
-    val favouriteIds: Set<String> = emptySet(),
-    val watchLaterIds: Set<String> = emptySet(),
-    val accountInfo: AccountInfo? = null,
-    val isLoading: Boolean = false,
-    val statusMessage: String? = null,
-    val errorMessage: String? = null,
-    val lastSyncedAtMs: Long? = null,
-    val isNetworkMetered: Boolean = false,
-    val pairingUrl: String? = null,
-    val pairingStatus: String? = null,
-    val pairedProvider: ProviderProfile? = null,
-    val selectedMovie: StreamItem? = null,
-    val selectedMovieDetails: MediaInfoDetails? = null,
-    val isLoadingMovieDetails: Boolean = false,
-    val selectedSeries: StreamItem? = null,
-    val selectedSeriesDetails: SeriesDetails? = null,
-    val isLoadingSeriesDetails: Boolean = false,
-    val activePlayback: PlaybackRequest? = null,
-    val shortEpgByStreamId: Map<String, List<EpgProgram>> = emptyMap(),
-    val isSwitchingProvider: Boolean = false,
-    val providerSwitchSummary: ProviderSwitchSummary? = null,
-    /** False only while saved settings/profile are read at launch; mutating actions are ignored until then. */
-    val isHydrated: Boolean = true
-) {
-    val isCarModeEffective: Boolean
-        get() = settings.carModeEnabled ?: isCarHardware
-
-    val isVideoParked: Boolean
-        get() = !isCarHardware || vehicleGear == VehicleGear.PARK
-
-    val vehiclePlaybackMode: VehiclePlaybackMode
-        get() = when {
-            !isVideoParked && !settings.automaticDriveAudio -> VehiclePlaybackMode.PAUSED
-            !isVideoParked || drivingAudioOnlyMode -> VehiclePlaybackMode.AUDIO_ONLY
-            else -> VehiclePlaybackMode.VIDEO
-        }
-
-    val isLowDataEffective: Boolean
-        get() = when (settings.lowDataMode) {
-            LowDataMode.OFF -> false
-            LowDataMode.ALWAYS_ON -> true
-            LowDataMode.AUTO -> isNetworkMetered
-        }
-
-    fun filteredCategories(section: LibrarySection): List<ProviderCategory> =
-        visibleCategories[section] ?: categories[section].orEmpty()
-
-    fun filteredItems(section: LibrarySection): List<StreamItem> =
-        visibleItems[section] ?: items[section].orEmpty()
-
-    fun filteredItemsForCategory(section: LibrarySection, categoryId: String?): List<StreamItem> {
-        if (categoryId == null) return filteredItems(section)
-        return visibleItemsByCategory[section]?.get(categoryId).orEmpty()
-    }
-
-    fun isFavourite(section: LibrarySection, item: StreamItem): Boolean =
-        item.entryId(section) in favouriteIds
-
-    fun isWatchLater(section: LibrarySection, item: StreamItem): Boolean =
-        item.entryId(section) in watchLaterIds
-
-    fun historyEntry(section: LibrarySection, item: StreamItem): WatchHistoryEntry? =
-        watchHistoryByEntryId[item.entryId(section)]
-
-    fun resumePositionMs(section: LibrarySection, item: StreamItem): Long {
-        val entry = watchHistoryByEntryId[item.entryId(section)] ?: return 0L
-        return if (entry.isNearlyComplete) 0L else entry.positionMs
-    }
-
-    /** True when the episode was finished, either directly or via any history entry of the same series. */
-    fun isEpisodeWatched(seriesId: String?, episodeId: String): Boolean {
-        if (watchHistoryByEntryId["${LibrarySection.SERIES.name}-$episodeId"]?.isEpisodeWatched(episodeId) == true) return true
-        if (seriesId.isNullOrBlank()) return false
-        return profileData.watchHistory.any { it.seriesId == seriesId && it.isEpisodeWatched(episodeId) }
-    }
-
-    companion object {
-        private val matureKeywords = listOf(
-            "xxx", "adult", "18+", "porn", "erotic", "nsfw", "for adults", "onlyfans"
-        )
-
-        fun isAdultOrMatureCategory(name: String): Boolean {
-            val lower = name.lowercase()
-            return matureKeywords.any { lower.contains(it) }
-        }
-
-        fun kidsAllowedCategoryIds(sectionCategories: List<ProviderCategory>): Set<String> =
-            sectionCategories.filterNot { isAdultOrMatureCategory(it.name) }.mapTo(HashSet()) { it.id }
-
-        /**
-         * Kids Mode admission. Uncategorised items fall back to title filtering; categorised items must belong to an
-         * explicit non-mature category so a failed category fetch never fails open.
-         */
-        fun isKidsSafeItem(
-            item: StreamItem,
-            sectionCategories: List<ProviderCategory>,
-            allowedCategoryIds: Set<String> = kidsAllowedCategoryIds(sectionCategories)
-        ): Boolean {
-            if (isAdultOrMatureCategory(item.name)) return false
-            val categoryId = item.categoryId?.takeIf { it.isNotBlank() } ?: return true
-            return categoryId in allowedCategoryIds
-        }
-    }
-}
-
 private data class CatalogIndexes(
     val visibleItems: Map<LibrarySection, List<StreamItem>>,
     val visibleCategories: Map<LibrarySection, List<ProviderCategory>>,
@@ -1396,6 +1251,99 @@ class OzOTVViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 profileData = updatedBundle,
                 watchHistoryByEntryId = updatedHistory.associateBy { h -> h.entryId }
+            )
+        }
+        viewModelScope.launch(profileSaveDispatcher) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }
+    }
+
+    /**
+     * Marks one or more episodes of a series as watched or unwatched while keeping
+     * per-series `completedEpisodeIds` consistent across existing history entries.
+     */
+    fun setEpisodesWatched(
+        seriesId: String,
+        seriesName: String,
+        seasonNumber: Int?,
+        episodes: List<StreamItem>,
+        watched: Boolean
+    ) {
+        if (!isHydrated || seriesId.isBlank() || episodes.isEmpty()) return
+        val targetIds = episodes.map { it.id }.toSet()
+        val currentState = _uiState.value
+        val profileId = currentState.activeProfile.id
+        val providerAccountKey = currentState.activeProvider.accountKey
+        val currentData = currentState.profileData
+
+        val completed = HashSet<String>()
+        for (h in currentData.watchHistory) {
+            if (h.seriesId != seriesId) continue
+            completed.addAll(h.completedEpisodeIds)
+            if (h.isNearlyComplete) completed.add(h.item.id)
+        }
+        if (watched) {
+            completed.addAll(targetIds)
+        } else {
+            completed.removeAll(targetIds)
+        }
+
+        val updatedHistory = ArrayList<WatchHistoryEntry>(currentData.watchHistory.size + 1)
+        var hasSeriesEntry = false
+        for (h in currentData.watchHistory) {
+            if (h.seriesId != seriesId) {
+                updatedHistory.add(h)
+                continue
+            }
+            if (!watched && h.item.id in targetIds && h.isNearlyComplete) {
+                // Drop completed record for the unmarked episode so isNearlyComplete won't keep it watched.
+                continue
+            }
+            if (watched && h.item.id in targetIds && !h.isNearlyComplete) {
+                // Clear partial progress on episodes the user just marked watched so they never linger in Continue Watching.
+                continue
+            }
+            hasSeriesEntry = true
+            updatedHistory.add(h.copy(completedEpisodeIds = completed))
+        }
+
+        if (watched && !hasSeriesEntry) {
+            val anchor = episodes.last()
+            val synthetic = WatchHistoryEntry(
+                entryId = anchor.entryId(LibrarySection.SERIES),
+                section = LibrarySection.SERIES,
+                item = anchor,
+                positionMs = 60_000L,
+                durationMs = 60_000L,
+                updatedAtMs = System.currentTimeMillis(),
+                seriesId = seriesId,
+                seriesName = seriesName,
+                seasonNumber = seasonNumber,
+                completedEpisodeIds = completed
+            )
+            updatedHistory.add(0, synthetic)
+        } else if (!watched && !hasSeriesEntry && completed.isNotEmpty()) {
+            val anchor = episodes.first()
+            val synthetic = WatchHistoryEntry(
+                entryId = anchor.entryId(LibrarySection.SERIES),
+                section = LibrarySection.SERIES,
+                item = anchor,
+                positionMs = 0L,
+                durationMs = 0L,
+                updatedAtMs = System.currentTimeMillis(),
+                seriesId = seriesId,
+                seriesName = seriesName,
+                seasonNumber = seasonNumber,
+                completedEpisodeIds = completed
+            )
+            updatedHistory.add(0, synthetic)
+        }
+
+        val trimmed = updatedHistory.take(40)
+        val updatedBundle = currentData.copy(watchHistory = trimmed)
+        profileDataRevision += 1L
+        _uiState.update {
+            it.copy(
+                profileData = updatedBundle,
+                watchHistoryByEntryId = trimmed.associateBy { h -> h.entryId }
             )
         }
         viewModelScope.launch(profileSaveDispatcher) { store.saveProfileData(profileId, providerAccountKey, updatedBundle) }

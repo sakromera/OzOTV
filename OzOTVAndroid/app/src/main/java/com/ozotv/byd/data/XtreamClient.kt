@@ -127,7 +127,7 @@ class XtreamClient(
     }
 
     companion object {
-        const val USER_AGENT = "OzOTV/2.0 (Android)"
+        const val USER_AGENT = "OzOTV/1.0 (Android)"
 
         val sharedHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()

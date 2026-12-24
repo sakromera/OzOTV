@@ -12,10 +12,10 @@ Prerequisites (one-time setup):
 
 Usage:
   python3 OzOTVAndroid/scripts/upload_play.py \
-    --aab OzOTVAndroid/app/build/outputs/bundle/release/OzOTV-Android-v2.0.0-release.aab \
+    --aab OzOTVAndroid/app/build/outputs/bundle/release/OzOTV-Android-v1.0.0-release.aab \
     --track internal \
     --status draft \
-    --notes "OzOTV v2.0.0 release"
+    --notes "OzOTV v1.0.0 release"
 """
 
 import argparse

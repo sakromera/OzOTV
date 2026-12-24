@@ -22,8 +22,8 @@ android {
         applicationId = "com.ozotv.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = 1
+        versionName = "1.0.0"
         base.archivesName.set("OzOTV-Android-v$versionName")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

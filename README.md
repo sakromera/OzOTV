@@ -103,6 +103,11 @@ bash Tests/run.sh
 bash Tests/run.sh --coverage
 ```
 
+The standard run uses an incremental SwiftPM build; the first run in a checkout
+builds the test harness, and later runs reuse it. UI-test DerivedData is
+persistent and isolated per checkout. See [CONTRIBUTING.md](./CONTRIBUTING.md)
+for the parallel-work and device-testing workflow.
+
 Coverage is reported for the shared Swift sources compiled by the suite. SwiftUI focus and gestures, real playback, notification delivery, and device-to-device networking still need simulator or device testing.
 
 ## OzOTV for Android (Phone, Tablet, Android TV & Car Infotainment)

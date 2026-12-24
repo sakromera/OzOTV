@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(OzOTVCore)
+@testable import OzOTVCore
+#endif
 
 // See README.md for the standalone unit test command.
 @main
@@ -133,6 +136,35 @@ enum LibrarySearchTests {
                      "Completed episode must stay marked Watched even after advancing to next episode.")
         precondition(!history[0].isEpisodeWatched(allEpisodes[1].id),
                      "Unstarted next episode must not be marked Watched.")
+
+        // Auto-playing into the queued next episode and exiting within the first 10s must keep the series in Continue Watching
+        history = WatchHistory.recordingStart(
+            in: history,
+            section: .series,
+            item: series[0],
+            episode: allEpisodes[1],
+            seasonNumber: "2",
+            now: t0.addingTimeInterval(42)
+        )
+        history = WatchHistory.updatingProgress(
+            in: history,
+            section: .series,
+            itemID: series[0].id,
+            episodeID: allEpisodes[1].id,
+            positionSeconds: 4,
+            durationSeconds: 2400,
+            now: t0.addingTimeInterval(44)
+        )
+        precondition(WatchHistory.continueWatching(from: history).contains(where: { $0.id == "Series-1" }),
+                     "Exiting a queued/auto-played next episode under 10s must keep the series in Top Resume & Up Next.")
+
+        // Restarting an in-progress episode and exiting under 10s must also keep the series on Home
+        var restartHistory = WatchHistory.recordingStart(in: [], section: .series, item: series[0], episode: allEpisodes[0], seasonNumber: "1", now: t0)
+        restartHistory = WatchHistory.updatingProgress(in: restartHistory, section: .series, itemID: series[0].id, episodeID: allEpisodes[0].id, positionSeconds: 120, durationSeconds: 2400, now: t0.addingTimeInterval(10))
+        restartHistory = WatchHistory.recordingStart(in: restartHistory, section: .series, item: series[0], episode: allEpisodes[0], seasonNumber: "1", now: t0.addingTimeInterval(20))
+        restartHistory = WatchHistory.updatingProgress(in: restartHistory, section: .series, itemID: series[0].id, episodeID: allEpisodes[0].id, positionSeconds: 4, durationSeconds: 2400, now: t0.addingTimeInterval(24))
+        precondition(WatchHistory.continueWatching(from: restartHistory).contains(where: { $0.id == "Series-1" }),
+                     "Restarting an in-progress episode and exiting under 10s must keep the series in Continue Watching.")
 
         // Completing a movie at >= 90% (skipped end credits) keeps it in Watch History as Watched and removes it from Continue Watching
         history = WatchHistory.updatingProgress(
@@ -1831,6 +1863,281 @@ enum LibrarySearchTests {
         precondition(summary.details.contains(where: { $0.contains("3 favourites and 2 watch history items") }))
         precondition(summary.details.contains(where: { $0.contains("Kept 1 saved item not currently available") }))
         precondition(summary.details.contains(where: { $0.contains("2 completed offline downloads") }))
+
+        // 11. Individual & bulk episode Watched/Unwatched + firstUnwatchedSeason (Option A)
+        let optSeries = StreamItem(id: "ser-opt-a", name: "The 100")
+        let s1e1 = StreamItem(id: "s1e1", name: "Pilot", episodeNumber: 1)
+        let s1e2 = StreamItem(id: "s1e2", name: "Earth Skills", episodeNumber: 2)
+        let s1e3 = StreamItem(id: "s1e3", name: "Earth Kills", episodeNumber: 3)
+        let s2e1 = StreamItem(id: "s2e1", name: "The 48", episodeNumber: 1)
+        let s2e2 = StreamItem(id: "s2e2", name: "Inclement Weather", episodeNumber: 2)
+        let optDetails = SeriesDetails(
+            info: nil,
+            episodes: ["1": [s1e1, s1e2, s1e3], "2": [s2e1, s2e2]]
+        )
+        let allOptEps = optDetails.allEpisodes
+        precondition(optDetails.firstUnwatchedSeason(for: nil) == "1")
+
+        // Marking E1 & E2 watched (catch-up) queues E3 as Up Next and keeps Season 1 active
+        var optHistory: [WatchHistoryEntry] = []
+        optHistory = WatchHistory.settingEpisodesWatched(
+            in: optHistory,
+            series: optSeries,
+            episodes: [s1e1, s1e2],
+            seasonNumber: "1",
+            watched: true,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }
+        )
+        precondition(optHistory.count == 1)
+        precondition(optHistory[0].isEpisodeWatched("s1e1") && optHistory[0].isEpisodeWatched("s1e2") && !optHistory[0].isEpisodeWatched("s1e3"))
+        precondition(optHistory[0].episode?.id == "s1e3" && optHistory[0].isQueuedNextEpisode == true, "Must advance Up Next to first unwatched episode after target")
+        precondition(optDetails.firstUnwatchedSeason(for: optHistory[0]) == "1")
+
+        // Marking entire Season 1 watched advances to Season 2 E1 and auto-selects Season 2
+        optHistory = WatchHistory.settingEpisodesWatched(
+            in: optHistory,
+            series: optSeries,
+            episodes: [s1e1, s1e2, s1e3],
+            seasonNumber: "1",
+            watched: true,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }
+        )
+        precondition(optHistory[0].isEpisodeWatched("s1e3") && optHistory[0].episode?.id == "s2e1" && optHistory[0].seasonNumber == "2")
+        precondition(optDetails.firstUnwatchedSeason(for: optHistory[0]) == "2")
+
+        // Marking an earlier episode watched while mid-way through a later episode preserves active mid-episode progress
+        optHistory = WatchHistory.recordingStart(
+            in: optHistory,
+            section: .series,
+            item: optSeries,
+            episode: s2e2,
+            seasonNumber: "2"
+        )
+        optHistory = WatchHistory.updatingProgress(
+            in: optHistory,
+            section: .series,
+            itemID: optSeries.id,
+            episodeID: s2e2.id,
+            positionSeconds: 900,
+            durationSeconds: 2600
+        )
+        optHistory = WatchHistory.settingEpisodeWatched(
+            in: optHistory,
+            series: optSeries,
+            episode: s2e1,
+            seasonNumber: "2",
+            watched: true,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }
+        )
+        precondition(optHistory[0].episode?.id == "s2e2" && optHistory[0].positionSeconds == 900, "Marking another episode watched must preserve active mid-episode progress")
+        precondition(optHistory[0].isEpisodeWatched("s2e1") && !optHistory[0].isEpisodeWatched("s2e2"))
+
+        // Unmarking a single episode on a manually-marked-watched series keeps all other episodes watched
+        optHistory = WatchHistory.settingEpisodesWatched(
+            in: optHistory,
+            series: optSeries,
+            episodes: [s2e1, s2e2],
+            seasonNumber: "2",
+            watched: true,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }
+        )
+        precondition(optHistory[0].isCompleted && optDetails.firstUnwatchedSeason(for: optHistory[0]) == "2")
+        optHistory = WatchHistory.settingEpisodeWatched(
+            in: optHistory,
+            series: optSeries,
+            episode: s1e2,
+            seasonNumber: "1",
+            watched: false,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }
+        )
+        precondition(!optHistory[0].isEpisodeWatched("s1e2") && optHistory[0].isEpisodeWatched("s1e1") && optHistory[0].isEpisodeWatched("s2e2"))
+        precondition(optHistory[0].episode?.id == "s1e2" && optHistory[0].isQueuedNextEpisode == true)
+        precondition(optDetails.firstUnwatchedSeason(for: optHistory[0]) == "1")
+
+        // Marking only the finale watched falls back to earliest earlier unwatched episode (stays in Up Next)
+        let finaleOnly = WatchHistory.settingEpisodeWatched(
+            in: [],
+            series: optSeries,
+            episode: s2e2,
+            seasonNumber: "2",
+            watched: true,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }
+        )
+        precondition(finaleOnly[0].isEpisodeWatched("s2e2") && !finaleOnly[0].isCompleted)
+        precondition(finaleOnly[0].episode?.id == "s1e1" && finaleOnly[0].isQueuedNextEpisode == true, "Marking only finale watched must keep earlier unwatched episodes in Up Next")
+
+        // nextUnwatchedEpisode skips episodes explicitly marked watched AND falls back to earlier unwatched before nil
+        precondition(WatchHistory.nextUnwatchedEpisode(after: "s1e1", in: allOptEps, entry: optHistory[0])?.id == "s1e2")
+        let skipE2Entry = WatchHistory.settingEpisodeWatched(
+            in: [],
+            series: optSeries,
+            episode: s1e2,
+            seasonNumber: "1",
+            watched: true,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }
+        )[0]
+        precondition(WatchHistory.nextUnwatchedEpisode(after: "s1e1", in: allOptEps, entry: skipE2Entry)?.id == "s1e3", "Auto-advance must skip already-watched E2 and pick E3")
+        let wrapFallbackEntry = WatchHistory.settingEpisodesWatched(
+            in: [],
+            series: optSeries,
+            episodes: [s1e1, s1e3, s2e2],
+            seasonNumber: "1",
+            watched: true,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }
+        )[0]
+        precondition(WatchHistory.nextUnwatchedEpisode(after: "s2e1", in: allOptEps, entry: wrapFallbackEntry)?.id == "s1e2", "Must fall back to earlier unwatched E2 when all episodes after S2E1 are already watched")
+
+        // Cross-device sync merge:
+        // (a) preserves explicit per-episode unmark tombstone even when active episode is different
+        // (b) preserves explicit unmark even if another device was active on a different episode later (LWW per-episode dates)
+        // (c) never drops Watched status when rewatching an already-watched episode
+        let syncT0 = Date(timeIntervalSince1970: 1_770_000_000)
+        let syncT1 = syncT0.addingTimeInterval(60)
+        let syncT2 = syncT0.addingTimeInterval(180)
+        let olderDevice = [
+            WatchHistoryEntry(
+                section: .series,
+                item: optSeries,
+                episode: s1e3,
+                seasonNumber: "1",
+                positionSeconds: 400,
+                durationSeconds: 2600,
+                watchedAt: syncT0,
+                episodePositions: ["s1e1": 1200],
+                completedEpisodeIDs: ["s1e1", "s1e2"],
+                episodeWatchedDates: ["s1e1": syncT0, "s1e2": syncT0]
+            )
+        ]
+        let newerUnmarked = WatchHistory.settingEpisodeWatched(
+            in: olderDevice,
+            series: optSeries,
+            episode: s1e1,
+            seasonNumber: "1",
+            watched: false,
+            allEpisodes: allOptEps,
+            seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) },
+            now: syncT1
+        )
+        let (mergedAfterUnmark, _, _) = UserLibrarySyncMerger.mergeHistory(
+            local: newerUnmarked,
+            localClearedAt: nil,
+            localDeletedAt: [:],
+            remote: SyncedHistoryPayload(updatedAt: syncT0, clearedAt: nil, entries: olderDevice, deletedEntryDates: [:])
+        )
+        precondition(!mergedAfterUnmark[0].isEpisodeWatched("s1e1"), "Sync merge must not resurrect an explicitly unmarked episode from an older device")
+        precondition(mergedAfterUnmark[0].isEpisodeWatched("s1e2"), "Unrelated watched episodes must survive sync merge")
+        precondition(mergedAfterUnmark[0].episodePositions["s1e1"] == nil, "Tombstone must suppress stale resume position from older device")
+
+        // (b) Device B starts E3 at T+180 (watchedAt > T+60) while carrying E1 completed at T+0 -> E1 must STAY unmarked
+        let deviceBLaterActivity = WatchHistory.recordingStart(
+            in: olderDevice,
+            section: .series,
+            item: optSeries,
+            episode: s2e1,
+            seasonNumber: "2",
+            now: syncT2
+        )
+        let (mergedLaterOtherEp, _, _) = UserLibrarySyncMerger.mergeHistory(
+            local: newerUnmarked,
+            localClearedAt: nil,
+            localDeletedAt: [:],
+            remote: SyncedHistoryPayload(updatedAt: syncT2, clearedAt: nil, entries: deviceBLaterActivity, deletedEntryDates: [:])
+        )
+        precondition(!mergedLaterOtherEp[0].isEpisodeWatched("s1e1"), "Activity on a different episode must not resurrect an episode explicitly unmarked later than its completion date")
+        precondition(mergedLaterOtherEp[0].isEpisodeWatched("s1e2"))
+
+        // (c) Rewatching an already-watched episode for 30s and syncing preserves its Watched status
+        var rewatchEntries = WatchHistory.recordingStart(in: olderDevice, section: .series, item: optSeries, episode: s1e1, seasonNumber: "1", now: syncT1)
+        rewatchEntries = WatchHistory.updatingProgress(in: rewatchEntries, section: .series, itemID: optSeries.id, episodeID: s1e1.id, positionSeconds: 30, durationSeconds: 2600, now: syncT1)
+        let (mergedRewatch, _, _) = UserLibrarySyncMerger.mergeHistory(
+            local: rewatchEntries,
+            localClearedAt: nil,
+            localDeletedAt: [:],
+            remote: SyncedHistoryPayload(updatedAt: syncT1, clearedAt: nil, entries: rewatchEntries, deletedEntryDates: [:])
+        )
+        precondition(mergedRewatch[0].isEpisodeWatched("s1e1"), "Rewatching a watched episode and syncing must preserve its Watched badge")
+
+        // (d) Legacy pre-upgrade entry (empty episodeWatchedDates) backfills its original watchedAt before bumping watchedAt
+        let legacyPreUpgrade = [
+            WatchHistoryEntry(
+                section: .series,
+                item: optSeries,
+                episode: s1e2,
+                seasonNumber: "1",
+                positionSeconds: 100,
+                durationSeconds: 2600,
+                watchedAt: syncT0,
+                completedEpisodeIDs: ["s1e1"]
+            )
+        ]
+        let legacyDeviceB = WatchHistory.recordingStart(in: legacyPreUpgrade, section: .series, item: optSeries, episode: s1e3, seasonNumber: "1", now: syncT2)
+        let legacyUnmarkA = WatchHistory.settingEpisodeWatched(in: legacyPreUpgrade, series: optSeries, episode: s1e1, seasonNumber: "1", watched: false, allEpisodes: allOptEps, seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }, now: syncT1)
+        let (mergedLegacy, _, _) = UserLibrarySyncMerger.mergeHistory(
+            local: legacyUnmarkA,
+            localClearedAt: nil,
+            localDeletedAt: [:],
+            remote: SyncedHistoryPayload(updatedAt: syncT2, clearedAt: nil, entries: legacyDeviceB, deletedEntryDates: [:])
+        )
+        precondition(!mergedLegacy[0].isEpisodeWatched("s1e1"), "Legacy pre-upgrade completion must backfill original watchedAt so a newer unmark wins")
+
+        // (e) Merging two devices that independently finished the two remaining episodes clears stale isQueuedNextEpisode
+        let twoEps = [s2e1, s2e2]
+        let devAMarkedE1 = WatchHistory.settingEpisodeWatched(in: [], series: optSeries, episode: s2e1, seasonNumber: "2", watched: true, allEpisodes: twoEps, seasonForEpisode: { _ in "2" }, now: syncT0)
+        let devBMarkedE2 = WatchHistory.settingEpisodeWatched(in: [], series: optSeries, episode: s2e2, seasonNumber: "2", watched: true, allEpisodes: twoEps, seasonForEpisode: { _ in "2" }, now: syncT1)
+        let (mergedBothDone, _, _) = UserLibrarySyncMerger.mergeHistory(
+            local: devBMarkedE2,
+            localClearedAt: nil,
+            localDeletedAt: [:],
+            remote: SyncedHistoryPayload(updatedAt: syncT0, clearedAt: nil, entries: devAMarkedE1, deletedEntryDates: [:])
+        )
+        precondition(mergedBothDone[0].isEpisodeWatched("s2e1") && mergedBothDone[0].isEpisodeWatched("s2e2"))
+        precondition(!mergedBothDone[0].isQueuedNextEpisode && mergedBothDone[0].isCompleted, "Fully watched series after merge must clear stale isQueuedNextEpisode")
+
+        // (f) Merging an older mid-episode checkpoint with a newer Watched mark does not resurrect cleared resume position
+        let olderCheckpoint = [
+            WatchHistoryEntry(
+                section: .series,
+                item: optSeries,
+                episode: s1e2,
+                seasonNumber: "1",
+                positionSeconds: 500,
+                durationSeconds: 2600,
+                watchedAt: syncT0,
+                episodePositions: ["s1e1": 600]
+            )
+        ]
+        let newerMarkedE1 = WatchHistory.settingEpisodeWatched(in: olderCheckpoint, series: optSeries, episode: s1e1, seasonNumber: "1", watched: true, allEpisodes: allOptEps, seasonForEpisode: { optDetails.seasonNumber(containing: $0.id) }, now: syncT1)
+        let (mergedClearedPos, _, _) = UserLibrarySyncMerger.mergeHistory(
+            local: newerMarkedE1,
+            localClearedAt: nil,
+            localDeletedAt: [:],
+            remote: SyncedHistoryPayload(updatedAt: syncT0, clearedAt: nil, entries: olderCheckpoint, deletedEntryDates: [:])
+        )
+        precondition(mergedClearedPos[0].episodePositions["s1e1"] == nil, "Newer Watched mark must suppress older saved resume checkpoint during sync")
+
+        // Top Shelf surfaces unfinished Continue Watching entries even if stale watchedItemIDs contains the series ID
+        var staleWatchedTaste = TasteProfile.default
+        staleWatchedTaste.watchedItemIDs = ["\(LibrarySection.series.id)-\(optSeries.id)"]
+        let tsStaleWatched = TopShelfCurator.curate(
+            lastPlayed: nil,
+            continueWatching: [finaleOnly[0]],
+            favourites: [],
+            watchLater: [],
+            libraryItems: [.series: [optSeries]],
+            categories: [:],
+            hiddenCategoryKeys: [],
+            playbackURLProvider: { _, _ in URL(string: "https://tv.example.com/series/ep.mp4") },
+            tasteProfile: staleWatchedTaste
+        )
+        precondition(tsStaleWatched.entries.contains(where: { $0.id == "\(LibrarySection.series.id)-\(optSeries.id)" && $0.group == "continue" }), "Top Shelf Continue Watching must match Home and ignore stale watchedItemIDs")
 
         print("Library search, history, continue watching, favourites, live edge, provider sync, EPG, up next, hidden categories, media info, parents guide, phone QR setup, settings, 6-language L10n, Top Shelf, library cache, chapters, scrubber, iCloud sync, reconnect, multi-provider, demo catalog, low data mode, recommendations, watch later, downloads, M3U/XMLTV, catch-up, TV guide, custom lists, profiles, handoff, diagnostics & OzOTV 3.0 Full Rogue: all checks passed.")
     }

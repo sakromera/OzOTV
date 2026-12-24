@@ -444,7 +444,10 @@ fun PlayerScreen(
                     val queue = request.episodeQueue
                     val currentIdx = queue.indexOfFirst { it.id == request.item.id }
                     if (currentIdx >= 0 && currentIdx + 1 < queue.size) {
-                        val nextEp = queue[currentIdx + 1]
+                        val currentUi = viewModel.uiState.value
+                        val nextEp = queue.subList(currentIdx + 1, queue.size).firstOrNull { ep ->
+                            !currentUi.isEpisodeWatched(request.seriesId, ep.id)
+                        } ?: return
                         viewModel.startPlayback(
                             section = LibrarySection.SERIES,
                             item = nextEp,

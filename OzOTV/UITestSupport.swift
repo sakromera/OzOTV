@@ -24,6 +24,10 @@ nonisolated enum UITestLaunchConfig {
     static var skipContinueWatching: Bool {
         isEnabled && ProcessInfo.processInfo.arguments.contains("-UITestNoHistory")
     }
+
+    static var finishedSeriesGainsEpisode: Bool {
+        isEnabled && ProcessInfo.processInfo.arguments.contains("-UITestFinishedSeriesGainsEpisode")
+    }
 }
 
 nonisolated enum UITestCatalog {
@@ -125,6 +129,23 @@ nonisolated enum UITestCatalog {
                 watchedAt: seedDate.addingTimeInterval(-60 * Double(index))
             )
         }
+    }
+
+    static let finishedSeries = seriesItems[8]
+
+    /// Watched through episode 2 back when that was the last one; the catalog now has 3 episodes.
+    static var seedFinishedSeriesEntry: WatchHistoryEntry {
+        let episodes = seriesDetails(for: finishedSeries.id)?.allEpisodes ?? []
+        return WatchHistoryEntry(
+            section: .series,
+            item: finishedSeries,
+            episode: episodes[1],
+            seasonNumber: "1",
+            positionSeconds: 2600,
+            durationSeconds: 2700,
+            watchedAt: seedDate.addingTimeInterval(-600),
+            completedEpisodeIDs: [episodes[0].id, episodes[1].id]
+        )
     }
 
     static var seedFavourites: [FavouriteEntry] {

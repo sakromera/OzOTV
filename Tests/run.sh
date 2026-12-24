@@ -13,10 +13,11 @@ esac
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/ozotv-tests.XXXXXXXX")
 trap 'rm -f "$test_dir/tests" "$test_dir/run.profraw" "$test_dir/run.profdata"; rmdir "$test_dir"' EXIT
 
-xcrun swiftc "${flags[@]}" "${sources[@]}" Tests/*.swift -o "$test_dir/tests" -lz
-LLVM_PROFILE_FILE="$test_dir/run.profraw" "$test_dir/tests"
-
 if [[ ${1:-} == --coverage ]]; then
+    xcrun swiftc "${flags[@]}" "${sources[@]}" Tests/*.swift -o "$test_dir/tests" -lz
+    LLVM_PROFILE_FILE="$test_dir/run.profraw" "$test_dir/tests"
     xcrun llvm-profdata merge -sparse "$test_dir/run.profraw" -o "$test_dir/run.profdata"
     xcrun llvm-cov report "$test_dir/tests" -instr-profile="$test_dir/run.profdata" "${sources[@]}"
+else
+    swift run --package-path "$PWD" OzOTVCoreTests
 fi

@@ -361,14 +361,15 @@ private struct IOSRootView: View {
                         downloadManager: downloadManager,
                         credentials: credentials,
                         appSettings: appSettings,
-                        onPlayEpisode: { episode, season, queue, override in
+                    onPlayEpisode: { episode, season, queue, seasonMap, override in
                             launchPlayback(
                                 section: .series,
                                 item: episode,
                                 parentSeries: route.series,
                                 seasonNumber: season,
                                 queue: queue,
-                                startOverride: override
+                            startOverride: override,
+                            episodeSeasonMap: seasonMap
                             )
                         },
                         onSelectPerson: { selectedInSightQuery = IOSInSightQuery(person: $0, excludingItemID: route.series.id) },
@@ -872,7 +873,7 @@ private struct IOSRootView: View {
                             downloadManager: downloadManager,
                             credentials: credentials,
                             appSettings: appSettings,
-                            onPlayEpisode: { episode, season, queue, override in
+                            onPlayEpisode: { episode, season, queue, seasonMap, override in
                                 quickDetailSelection = nil
                                 launchPlayback(
                                     section: .series,
@@ -880,7 +881,8 @@ private struct IOSRootView: View {
                                     parentSeries: picked.item,
                                     seasonNumber: season,
                                     queue: queue,
-                                    startOverride: override
+                                    startOverride: override,
+                                    episodeSeasonMap: seasonMap
                                 )
                             },
                             onSelectPerson: { person in
@@ -944,7 +946,7 @@ private struct IOSRootView: View {
                         downloadManager: downloadManager,
                         credentials: credentials,
                         appSettings: appSettings,
-                        onPlayEpisode: { episode, season, queue, override in
+                        onPlayEpisode: { episode, season, queue, seasonMap, override in
                             quickDetailSelection = nil
                             launchPlayback(
                                 section: .series,
@@ -952,7 +954,8 @@ private struct IOSRootView: View {
                                 parentSeries: route.series,
                                 seasonNumber: season,
                                 queue: queue,
-                                startOverride: override
+                                startOverride: override,
+                                episodeSeasonMap: seasonMap
                             )
                         },
                         onSelectPerson: { person in
@@ -1096,6 +1099,9 @@ private struct IOSRootView: View {
                         lowDataActive: isLowDataActive
                     )
                 }
+            }
+            if !isPreparingLaunchExperience {
+                userStore.scanNewEpisodesIfNeeded(store: store, credentials: credentials)
             }
             Task {
                 try? await Task.sleep(for: .seconds(1.5))
@@ -1794,6 +1800,9 @@ private struct IOSRootView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
+                    if let current = activity.current {
+                        upNextEntryCard(current)
+                    }
                     ForEach(activity.newEpisodes) { card in
                         let alert = card.alert
                         NavigationLink(value: IOSSeriesRoute(series: card.series)) {
@@ -1821,7 +1830,10 @@ private struct IOSRootView: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.white)
                                     .lineLimit(1)
-                                Text("\(alert.latestEpisodeCount) \(t("Episodes"))")
+                                let queued = alert.episodeID.flatMap { id in
+                                    userStore.historyEntry(for: alert.seriesID, in: .series).flatMap { $0.playableItem.id == id ? $0.subtitle : nil }
+                                }
+                                Text(queued ?? "\(alert.latestEpisodeCount) \(t("Episodes"))")
                                     .font(.caption2)
                                     .foregroundStyle(.green)
                                     .lineLimit(1)
@@ -1829,64 +1841,86 @@ private struct IOSRootView: View {
                             .frame(width: 210, alignment: .leading)
                         }
                         .buttonStyle(.plain)
-                    }
-
-                    ForEach(activity.continueEntries.prefix(12)) { entry in
-                        Button {
-                            playHistoryEntry(entry, startFromBeginning: false)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ZStack(alignment: .bottomLeading) {
-                                    let cwArt = store.bestArtworkURLs(for: entry.item, in: entry.section, preferBackdrop: true)
-                                    IOSArtworkImage(
-                                        url: entry.episode?.artwork ?? cwArt.first,
-                                        fallbackURLs: cwArt,
-                                        title: entry.item.name,
-                                        aspectRatio: 16 / 9
-                                    )
-                                    .frame(width: 210)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                                    if let progress = entry.progress, progress > 0.01 {
-                                        ProgressView(value: progress)
-                                            .tint(activeTheme.accent)
-                                            .padding(.horizontal, 8)
-                                            .padding(.bottom, 6)
-                                    }
-                                }
-                                Text(entry.item.name)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                Text(entry.subtitle)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 210, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
                         .contextMenu {
-                            Button {
-                                playHistoryEntry(entry, startFromBeginning: true)
-                            } label: {
-                                Label(t("Start Over"), systemImage: "arrow.counterclockwise")
-                            }
-                            Button {
-                                userStore.markAlreadyWatched(entry.item, in: entry.section, store: store, playbackURLProvider: resolvePlaybackURL)
-                                userStore.refreshRecommendations(store: store, settings: appSettings)
-                            } label: {
-                                Label(t("Already Watched"), systemImage: "checkmark.circle")
-                            }
                             Button(role: .destructive) {
-                                userStore.hideFromContinueWatching(entry, playbackURLProvider: resolvePlaybackURL)
+                                userStore.removeNewEpisodeFromUpNext(alert, playbackURLProvider: resolvePlaybackURL)
                             } label: {
                                 Label(t("Remove from Continue Watching"), systemImage: "eye.slash")
                             }
                         }
                     }
+
+                    ForEach(activity.continueEntries.prefix(11)) { entry in
+                        upNextEntryCard(entry)
+                    }
                 }
                 .padding(.horizontal)
+            }
+        }
+    }
+
+    private func upNextEntryCard(_ entry: WatchHistoryEntry) -> some View {
+        Button {
+            playHistoryEntry(entry, startFromBeginning: false)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack(alignment: .bottomLeading) {
+                    let cwArt = store.bestArtworkURLs(for: entry.item, in: entry.section, preferBackdrop: true)
+                    IOSArtworkImage(
+                        url: entry.episode?.artwork ?? cwArt.first,
+                        fallbackURLs: cwArt,
+                        title: entry.item.name,
+                        aspectRatio: 16 / 9
+                    )
+                    .frame(width: 210)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    if let progress = entry.progress, progress > 0.01 {
+                        ProgressView(value: progress)
+                            .tint(activeTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 6)
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if entry.section == .series, let alert = userStore.newEpisodeAlert(for: entry.item.id) {
+                        Text("+\(alert.newCount) \(t("NEW"))")
+                            .font(.caption2.weight(.heavy))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.green, in: Capsule())
+                            .padding(8)
+                    }
+                }
+                Text(entry.item.name)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(entry.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 210, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                playHistoryEntry(entry, startFromBeginning: true)
+            } label: {
+                Label(t("Start Over"), systemImage: "arrow.counterclockwise")
+            }
+            Button {
+                userStore.markAlreadyWatched(entry.item, in: entry.section, store: store, playbackURLProvider: resolvePlaybackURL)
+                userStore.refreshRecommendations(store: store, settings: appSettings)
+            } label: {
+                Label(t("Already Watched"), systemImage: "checkmark.circle")
+            }
+            Button(role: .destructive) {
+                userStore.hideFromContinueWatching(entry, playbackURLProvider: resolvePlaybackURL)
+            } label: {
+                Label(t("Remove from Continue Watching"), systemImage: "eye.slash")
             }
         }
     }
@@ -2460,13 +2494,20 @@ private struct IOSRootView: View {
                         .background(pageNavy.opacity(0.80), in: Capsule())
                         .padding(6)
                 } else if isWatched {
-                    Label(t("Watched"), systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 9, weight: .heavy, design: .rounded))
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Color.green.opacity(0.92), in: Capsule())
-                        .padding(6)
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(t("Watched"))
+                            .font(.system(size: 9, weight: .heavy, design: .rounded))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.green.opacity(0.92), in: Capsule())
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(6)
                 } else if isDL {
                     Image(systemName: "arrow.down.circle.fill")
                         .font(.caption.weight(.bold))
@@ -2542,14 +2583,15 @@ private struct IOSRootView: View {
                         downloadManager: downloadManager,
                         credentials: credentials,
                         appSettings: appSettings,
-                        onPlayEpisode: { episode, season, queue, override in
+                        onPlayEpisode: { episode, season, queue, seasonMap, override in
                             launchPlayback(
                                 section: .series,
                                 item: episode,
                                 parentSeries: route.series,
                                 seasonNumber: season,
                                 queue: queue,
-                                startOverride: override
+                                startOverride: override,
+                                episodeSeasonMap: seasonMap
                             )
                         },
                         onSelectPerson: { selectedInSightQuery = IOSInSightQuery(person: $0, excludingItemID: route.series.id) },
@@ -2957,7 +2999,7 @@ private struct IOSRootView: View {
                                     } else if fav.section == .movies {
                                         playSavedMovie(fav.item, startOverride: nil)
                                     } else if let saved = userStore.historyEntry(for: fav.item.id, in: .series), let ep = saved.episode {
-                                        launchPlayback(section: .series, item: ep, parentSeries: fav.item, seasonNumber: saved.seasonNumber, queue: [ep], startOverride: nil)
+                                        launchPlayback(section: .series, item: ep, parentSeries: fav.item, seasonNumber: saved.seasonNumber, queue: [ep], startOverride: nil, hasFullSeriesQueue: false)
                                     } else {
                                         selectedTab = .series
                                         seriesSearchText = fav.item.name
@@ -3256,16 +3298,23 @@ private struct IOSRootView: View {
 
     private func playDownloadedEntry(_ entry: DownloadedMediaItem) {
         if entry.section == .series {
-            let siblings = downloadManager.downloads
+            let siblingEntries = downloadManager.downloads
                 .filter { $0.section == .series && $0.parentSeries?.id == entry.parentSeries?.id }
-                .map(\.item)
+            let siblings = siblingEntries.map(\.item)
+            var seasonMap: [String: String] = [:]
+            for dl in siblingEntries {
+                if let s = dl.seasonNumber { seasonMap[dl.item.id] = s }
+            }
+            if let s = entry.seasonNumber { seasonMap[entry.item.id] = s }
             launchPlayback(
                 section: .series,
                 item: entry.item,
                 parentSeries: entry.parentSeries,
                 seasonNumber: entry.seasonNumber,
                 queue: siblings.isEmpty ? [entry.item] : siblings,
-                startOverride: nil
+                startOverride: nil,
+                hasFullSeriesQueue: false,
+                episodeSeasonMap: seasonMap
             )
         } else {
             playSavedMovie(entry.item, startOverride: nil)
@@ -3446,7 +3495,9 @@ private struct IOSRootView: View {
         parentSeries: StreamItem? = nil,
         seasonNumber: String? = nil,
         queue: [StreamItem],
-        startOverride: Double?
+        startOverride: Double?,
+        hasFullSeriesQueue: Bool = true,
+        episodeSeasonMap: [String: String] = [:]
     ) {
         activePlayback = IOSPlaybackSession(
             section: section,
@@ -3454,6 +3505,8 @@ private struct IOSRootView: View {
             parentSeries: parentSeries,
             seasonNumber: seasonNumber,
             queue: queue.isEmpty ? [item] : queue,
+            hasFullSeriesQueue: section != .series || (hasFullSeriesQueue && !queue.isEmpty),
+            episodeSeasonMap: episodeSeasonMap,
             startSecondsOverride: startOverride,
             originProviderScopeKey: userStore.activeProviderScopeKey
         )
@@ -3473,7 +3526,8 @@ private struct IOSRootView: View {
                 parentSeries: entry.item,
                 seasonNumber: entry.seasonNumber,
                 queue: [entry.playableItem],
-                startOverride: override
+                startOverride: override,
+                hasFullSeriesQueue: false
             )
         }
     }
@@ -3944,13 +3998,20 @@ private struct IOSCategoryItemsView: View {
                     .background(pageNavy.opacity(0.80), in: Capsule())
                     .padding(6)
             } else if isWatched {
-                Label(t("Watched"), systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 9, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.green.opacity(0.92), in: Capsule())
-                    .padding(6)
+                HStack(spacing: 3) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 9, weight: .bold))
+                    Text(t("Watched"))
+                        .font(.system(size: 9, weight: .heavy, design: .rounded))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .foregroundStyle(.black)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color.green.opacity(0.92), in: Capsule())
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(6)
             } else if isDL {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.caption.weight(.bold))

@@ -1,6 +1,8 @@
 name: UI Tests
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       platform:
@@ -14,11 +16,13 @@ on:
       - 'OzOTViOS/**'
       - 'OzOTVUITests/**'
       - 'OzOTViOSUITests/**'
+      - '.github/workflows/ui-tests.yml'
+      - 'Package.swift'
       - 'Tests/**'
       - 'OzOTV Project.xcodeproj/**'
 
 concurrency:
-  group: ui-tests-${{ github.ref }}
+  group: ui-tests-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 # `project.xcproj` (Xcode 27 JSON format) requires Xcode 27+ and tvOS 26 / iOS 18+ simulators.
@@ -31,6 +35,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .build
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift') }}-${{ github.sha }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift') }}-
       - run: bash Tests/run.sh
 
   tvos-ui-tests:
@@ -42,14 +52,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version
-      - run: bash Tests/run_ui.sh --tvos
+      - run: bash Tests/run_ui.sh --tvos --result-dir "/tmp/ozotv-xcresult-${{ github.run_id }}-${{ github.run_attempt }}-tvos" --derived-data-dir "$GITHUB_WORKSPACE/../.ozotv-derived-data-${{ github.repository_id }}-tvos"
       - name: Upload result bundle
-        if: failure()
+        id: upload-result-bundle
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: tvos-xcresult
-          path: /tmp/ozotv-xcresult
+          name: tvos-xcresult-${{ github.run_attempt }}
+          path: |
+            /tmp/ozotv-xcresult-${{ github.run_id }}-${{ github.run_attempt }}-tvos/OzOTV.xcresult
+            /tmp/ozotv-xcresult-${{ github.run_id }}-${{ github.run_attempt }}-tvos/OzOTV.log
           if-no-files-found: ignore
+      - name: Clean uploaded UI test artifacts
+        if: always() && steps.upload-result-bundle.outcome == 'success'
+        run: rm -rf -- "/tmp/ozotv-xcresult-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-tvos"
 
   ios-ui-tests:
     name: iOS UI tests
@@ -60,11 +76,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version
-      - run: bash Tests/run_ui.sh --ios
+      - run: bash Tests/run_ui.sh --ios --result-dir "/tmp/ozotv-xcresult-${{ github.run_id }}-${{ github.run_attempt }}-ios" --derived-data-dir "$GITHUB_WORKSPACE/../.ozotv-derived-data-${{ github.repository_id }}-ios"
       - name: Upload result bundle
-        if: failure()
+        id: upload-result-bundle
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ios-xcresult
-          path: /tmp/ozotv-xcresult
+          name: ios-xcresult-${{ github.run_attempt }}
+          path: |
+            /tmp/ozotv-xcresult-${{ github.run_id }}-${{ github.run_attempt }}-ios/OzOTViOS.xcresult
+            /tmp/ozotv-xcresult-${{ github.run_id }}-${{ github.run_attempt }}-ios/OzOTViOS.log
           if-no-files-found: ignore
+      - name: Clean uploaded UI test artifacts
+        if: always() && steps.upload-result-bundle.outcome == 'success'
+        run: rm -rf -- "/tmp/ozotv-xcresult-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-ios"

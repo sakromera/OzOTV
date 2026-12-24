@@ -2978,13 +2978,24 @@ nonisolated enum OzSyncMerger {
             remoteUpdatedAt: remote.recentLive.updatedAt,
             clearedAt: mergedHistory.clearedAt
         )
-        let alerts = UserLibrarySyncMerger.resolveLatest(
+        let alerts = NewEpisodeRadarStore.mergeAlerts(
             local: local.newEpisodeAlerts.value,
             localUpdatedAt: local.newEpisodeAlerts.updatedAt,
-            remote: remote.newEpisodeAlerts
+            remote: remote.newEpisodeAlerts,
+            history: mergedHistory.entries
         )
+        var mergedTaste = mergeTasteProfile(local: local.taste, remote: remote.taste)
+        // If a title is actively in Continue Watching after history merge, heal any stale `watchedItemIDs` entry from older devices.
+        let activeContinueIDs = Set(
+            WatchHistory.continueWatching(from: mergedHistory.entries)
+                .filter { !$0.manuallyMarkedWatched }
+                .map(\.id)
+        )
+        if !activeContinueIDs.isEmpty {
+            mergedTaste.watchedItemIDs.removeAll { activeContinueIDs.contains($0) }
+        }
         return ProfileSyncSnapshot(
-            taste: mergeTasteProfile(local: local.taste, remote: remote.taste),
+            taste: mergedTaste,
             watchHistory: mergedHistory.entries,
             historyClearedAt: mergedHistory.clearedAt,
             deletedHistoryIDs: mergedHistory.deletedEntryDates,
@@ -2994,7 +3005,7 @@ nonisolated enum OzSyncMerger {
             pinnedCategoryKeys: SyncedCollectionEnvelope(updatedAt: pinned.updatedAt, value: pinned.value),
             customChannelLists: SyncedCollectionEnvelope(updatedAt: lists.updatedAt, value: lists.value),
             recentLive: SyncedCollectionEnvelope(updatedAt: liveRecall.updatedAt, value: liveRecall.value),
-            newEpisodeAlerts: SyncedCollectionEnvelope(updatedAt: alerts.updatedAt, value: alerts.value)
+            newEpisodeAlerts: alerts
         )
     }
 

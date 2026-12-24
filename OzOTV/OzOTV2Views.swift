@@ -1917,13 +1917,20 @@ private struct TVFocusRevealPosterCard: View {
         .overlay(alignment: .topLeading) {
             let showWatched = section != .live && (isWatched || (progress ?? 0) >= WatchHistoryEntry.completionThreshold)
             if showWatched {
-                Label(L10n.t("Watched", language: lang), systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 15, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Color.green.opacity(0.92), in: Capsule())
-                    .padding(10)
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 14, weight: .bold))
+                    Text(L10n.t("Watched", language: lang))
+                        .font(.system(size: 15, weight: .heavy, design: .rounded))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .foregroundStyle(.black)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Color.green.opacity(0.92), in: Capsule())
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(10)
             } else if is4K {
                 Text("4K")
                     .font(.system(size: 15, weight: .heavy, design: .rounded))

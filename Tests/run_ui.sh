@@ -3,20 +3,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-    printf 'Usage: bash Tests/run_ui.sh [--tvos | --ios | --all] [--test <TestClass/testMethod>] [--result-dir <dir>]\n' >&2
+    printf 'Usage: bash Tests/run_ui.sh [--tvos | --ios | --all] [--test <TestClass/testMethod>] [--result-dir <dir>] [--derived-data-dir <dir>]\n' >&2
     exit 2
 }
 
 platform=""
 only_test=""
-result_dir=/tmp/ozotv-xcresult
+use_default_result_dir=1
+repo_scope=$(printf '%s' "$(pwd -P)" | shasum -a 256 | cut -c1-12)
+result_dir="/tmp/ozotv-xcresult-$repo_scope-$(date +%s)-$$"
+derived_data_dir="$PWD/.xcode-cache/DerivedData"
 while (($#)); do
     case "$1" in
         --tvos|--ios|--all)
             [[ -z $platform || $platform == "$1" ]] || usage
             platform=$1 ;;
         --test) (($# >= 2)) || usage; only_test=$2; shift ;;
-        --result-dir) (($# >= 2)) || usage; result_dir=$2; shift ;;
+        --result-dir) (($# >= 2)) || usage; result_dir=$2; use_default_result_dir=0; shift ;;
+        --derived-data-dir) (($# >= 2)) || usage; derived_data_dir=$2; shift ;;
         *) usage ;;
     esac
     shift
@@ -25,6 +29,27 @@ platform=${platform:---tvos}
 if [[ $platform == --all && -n $only_test ]]; then
     printf -- '--test cannot be combined with --all\n' >&2
     exit 2
+fi
+
+prune_old_results() {
+    local dir pid
+    while IFS= read -r dir; do
+        [[ -d $dir && $dir != "$result_dir" ]] || continue
+        if [[ -f "$dir/.in-progress" ]]; then
+            pid=""
+            IFS= read -r pid < "$dir/.in-progress" || true
+            if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+                continue
+            fi
+        fi
+        rm -rf -- "$dir"
+    done < <(printf '%s\n' /tmp/ozotv-xcresult-"$repo_scope"-* | sort -r | tail -n +6)
+}
+
+if ((use_default_result_dir)); then
+    mkdir -p "$result_dir"
+    printf '%s\n' "$$" > "$result_dir/.in-progress"
+    trap 'rm -f -- "$result_dir/.in-progress"; prune_old_results' EXIT
 fi
 
 # Prints the UDID of the best eligible simulator: a Booted one if any, else the first preferred model.
@@ -58,6 +83,7 @@ for pool in (booted, preferred, candidates):
 run_suite() {
     local scheme=$1 target=$2 runtime=$3 name_prefix=$4 preferred=$5 min_version=$6
     local udid bundle="$result_dir/$scheme.xcresult" log status
+    local derived_data="$derived_data_dir/$scheme"
     udid=$(find_simulator "$runtime" "$name_prefix" "$preferred" "$min_version")
     if [[ -z $udid ]]; then
         printf 'No available %s simulator found\n' "$name_prefix" >&2
@@ -78,6 +104,8 @@ run_suite() {
         -scheme "$scheme" \
         -configuration Debug \
         -destination "id=$udid" \
+        -derivedDataPath "$derived_data" \
+        -enableCodeCoverage NO \
         -only-testing:"$filter" \
         -resultBundlePath "$bundle" >"$log" 2>&1 || status=$?
 

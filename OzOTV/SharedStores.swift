@@ -2833,7 +2833,9 @@ final class UserLibraryStore {
     var isSwitchingProvider: Bool = false
 
     @ObservationIgnored private var knownSeriesEpisodeCounts: [String: Int]
+    @ObservationIgnored private var seriesEpisodeChecks: [String: SeriesEpisodeCheck] = [:]
     @ObservationIgnored private var newEpisodeScanTask: Task<Void, Never>?
+    @ObservationIgnored private var fetchEpisodesForReview: ((StreamItem) async -> SeriesDetails?)?
     @ObservationIgnored private var lastNewEpisodeScanByProfile: [String: Date] = [:]
     @ObservationIgnored private var historyClearedAt: Date?
     @ObservationIgnored private var deletedHistoryIDs: [String: Date]
@@ -2850,8 +2852,14 @@ final class UserLibraryStore {
     @ObservationIgnored private var spotlightGeneration: Int = 0
 
     var continueWatching: [WatchHistoryEntry] {
-        let hidden = tasteProfile.hiddenVODEntryIDs
-        return WatchHistory.continueWatching(from: watchHistory).filter { !hidden.contains($0.id) }
+        // Actively unfinished watch-history entries belong in Up Next even if an older/remote build recorded their ID
+        // in `watchedItemIDs`; only explicit dismissals/dislikes suppress them.
+        let suppressed = upNextSuppressedIDs
+        return WatchHistory.continueWatching(from: watchHistory).filter { !suppressed.contains($0.id) }
+    }
+
+    private var upNextSuppressedIDs: Set<String> {
+        Set(tasteProfile.dismissedItemIDs).union(tasteProfile.dislikedItemIDs)
     }
 
     private func takeHistoryForUpdate() -> [WatchHistoryEntry] {
@@ -2860,8 +2868,12 @@ final class UserLibraryStore {
     }
 
     var activeNewEpisodeAlerts: [NewEpisodeAlert] {
-        let hidden = tasteProfile.hiddenVODEntryIDs
-        return newEpisodeAlerts.filter { !hidden.contains("\(LibrarySection.series.id)-\($0.seriesID)") }
+        // A finished series still announces new episodes, so `watchedItemIDs` must not suppress them here.
+        let hidden = upNextSuppressedIDs
+        return newEpisodeAlerts.filter {
+            !hidden.contains("\(LibrarySection.series.id)-\($0.seriesID)")
+                && $0.isVisible(with: historyEntry(for: $0.seriesID, in: .series))
+        }
     }
 
     /// Unified Live Now list (Recently Played Live first, then Favourite Live, strictly deduplicated).
@@ -2948,6 +2960,7 @@ final class UserLibraryStore {
             lastChannelRecallUpdatedAt = .distantPast
             programReminders = []
             knownSeriesEpisodeCounts = [:]
+            seriesEpisodeChecks = [:]
             newEpisodeAlerts = []
             newEpisodeAlertsUpdatedAt = .distantPast
             return
@@ -3007,6 +3020,7 @@ final class UserLibraryStore {
         lastChannelRecallUpdatedAt = (defaults.object(forKey: p + Self.lastChannelRecallUpdatedAtKey) as? Date) ?? .distantPast
         programReminders = ProgramReminderStore.load(defaults: defaults)
         knownSeriesEpisodeCounts = NewEpisodeRadarStore.loadKnownCounts(profilePrefix: p, defaults: defaults)
+        seriesEpisodeChecks = NewEpisodeRadarStore.loadChecks(profilePrefix: p, defaults: defaults)
         newEpisodeAlerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
         newEpisodeAlertsUpdatedAt = (defaults.object(forKey: p + Self.newEpisodeAlertsUpdatedAtKey) as? Date) ?? .distantPast
         syncFromICloud()
@@ -3059,43 +3073,134 @@ final class UserLibraryStore {
     // MARK: New Episode Radar
 
     func newEpisodeAlert(for seriesID: String) -> NewEpisodeAlert? {
-        newEpisodeAlerts.first { $0.seriesID == seriesID }
+        newEpisodeAlerts.first { $0.seriesID == seriesID && $0.isVisible(with: historyEntry(for: seriesID, in: .series)) }
     }
 
-    func recordSeriesEpisodeCount(seriesID: String, seriesName: String, count: Int) {
-        guard count > 0 else { return }
-        let p = activeProfile.storagePrefix
-        let previousAlerts = newEpisodeAlerts
-        _ = NewEpisodeRadarStore.evaluate(
-            seriesID: seriesID,
-            seriesName: seriesName,
-            fetchedEpisodeCount: count,
-            knownCounts: &knownSeriesEpisodeCounts,
-            alerts: &newEpisodeAlerts
+    /// Compares a freshly loaded episode list with what this profile has seen. New episodes of a finished series go back
+    /// into Up Next; `isOpened` means the user is looking at the series page.
+    func reviewSeriesEpisodes(series: StreamItem, details: SeriesDetails, isOpened: Bool) {
+        let episodes = details.allEpisodes
+        guard !episodes.isEmpty else { return }
+        let entryID = "\(LibrarySection.series.id)-\(series.id)"
+        let history = pendingCheckpointHistory ?? watchHistory
+        let isSuppressed = upNextSuppressedIDs.contains(entryID)
+        // The watched flag can outlive "Remove from History" on another device; the removal wins.
+        let isMarkedWatched = tasteProfile.watchedItemIDs.contains(entryID) && deletedHistoryIDs[entryID] == nil
+        let review = NewEpisodeRadarStore.review(
+            entry: history.first { $0.id == entryID },
+            isMarkedWatched: isMarkedWatched,
+            allEpisodes: episodes,
+            knownCount: knownSeriesEpisodeCounts[series.id],
+            check: seriesEpisodeChecks[series.id],
+            alert: newEpisodeAlerts.first { $0.seriesID == series.id }
         )
+
+        var alerts = newEpisodeAlerts
+        func raiseAlert(newCount: Int, queuedEpisodeID: String?) {
+            knownSeriesEpisodeCounts[series.id] = episodes.count - newCount
+            _ = NewEpisodeRadarStore.evaluate(
+                seriesID: series.id,
+                seriesName: series.name,
+                fetchedEpisodeCount: episodes.count,
+                queuedEpisodeID: queuedEpisodeID,
+                knownCounts: &knownSeriesEpisodeCounts,
+                alerts: &alerts
+            )
+        }
+
+        switch review {
+        case .finishedSeriesHasNew(let newEpisodes) where !isSuppressed:
+            pendingCheckpointHistory = nil
+            watchHistory = WatchHistory.queueingNewEpisodes(
+                in: history,
+                series: series,
+                newEpisodes: newEpisodes,
+                allEpisodes: episodes,
+                isMarkedWatched: isMarkedWatched,
+                notBefore: [historyClearedAt, deletedHistoryIDs[entryID]].compactMap { $0 }.max(),
+                seasonForEpisode: { details.seasonNumber(containing: $0.id) }
+            )
+            deletedHistoryIDs.removeValue(forKey: entryID)
+            if tasteProfile.watchedItemIDs.contains(entryID) {
+                var updatedTaste = tasteProfile
+                updatedTaste.watchedItemIDs.removeAll { $0 == entryID }
+                updateTasteProfile(updatedTaste)
+            }
+            saveHistory(syncCloud: true)
+            raiseAlert(newCount: newEpisodes.count, queuedEpisodeID: newEpisodes.first?.id)
+        case .grew(let count, let queuedEpisodeID):
+            // An episode already announced stays the pending one when more arrive.
+            let entry = history.first { $0.id == entryID }
+            let pendingID = newEpisodeAlerts.first { $0.seriesID == series.id && !$0.isResolved(by: entry) }?.episodeID
+            raiseAlert(newCount: count, queuedEpisodeID: queuedEpisodeID ?? pendingID)
+        case .upToDate, .finishedSeriesHasNew, .needsWatchedSnapshot:
+            if review == .needsWatchedSnapshot, let index = history.firstIndex(where: { $0.id == entryID }) {
+                var updated = history
+                updated[index].markedWatchedEpisodeIDs = Set(episodes.map(\.id))
+                pendingCheckpointHistory = nil
+                watchHistory = updated
+                saveHistory(syncCloud: true)
+            }
+            if let known = knownSeriesEpisodeCounts[series.id], episodes.count > known {
+                alerts.removeAll { $0.seriesID == series.id }
+            }
+            knownSeriesEpisodeCounts[series.id] = max(knownSeriesEpisodeCounts[series.id] ?? 0, episodes.count)
+        }
+
+        if isOpened {
+            // A new episode waiting in Up Next stays announced until it is played, marked watched or removed.
+            let entry = historyEntry(for: series.id, in: .series)
+            let isPending = alerts.contains { $0.seriesID == series.id && $0.episodeID != nil && !$0.isResolved(by: entry) }
+            if !isPending {
+                alerts.removeAll { $0.seriesID == series.id }
+                knownSeriesEpisodeCounts[series.id] = max(knownSeriesEpisodeCounts[series.id] ?? 0, episodes.count)
+            }
+        }
+
+        let now = Date.now
+        seriesEpisodeChecks[series.id] = SeriesEpisodeCheck(attemptedAt: now, wasMarkedWatched: tasteProfile.watchedItemIDs.contains(entryID))
+        let p = activeProfile.storagePrefix
+        NewEpisodeRadarStore.saveChecks(seriesEpisodeChecks, profilePrefix: p)
         NewEpisodeRadarStore.saveKnownCounts(knownSeriesEpisodeCounts, profilePrefix: p)
-        if newEpisodeAlerts != previousAlerts {
-            newEpisodeAlertsUpdatedAt = .now
+        if alerts != newEpisodeAlerts {
+            newEpisodeAlerts = alerts
+            newEpisodeAlertsUpdatedAt = now
             saveNewEpisodeAlerts(syncCloud: true)
         }
     }
 
-    func acknowledgeSeriesEpisodes(seriesID: String, latestCount: Int) {
-        let p = activeProfile.storagePrefix
-        if latestCount > 0 {
-            knownSeriesEpisodeCounts[seriesID] = max(knownSeriesEpisodeCounts[seriesID] ?? 0, latestCount)
-            NewEpisodeRadarStore.saveKnownCounts(knownSeriesEpisodeCounts, profilePrefix: p)
-        }
-        let hadAlert = newEpisodeAlerts.contains(where: { $0.seriesID == seriesID })
+    private func clearNewEpisodeAlert(for seriesID: String) {
+        guard let alert = newEpisodeAlerts.first(where: { $0.seriesID == seriesID }) else { return }
+        // Remember these episodes as seen so the next scan doesn't announce them again.
+        knownSeriesEpisodeCounts[seriesID] = max(knownSeriesEpisodeCounts[seriesID] ?? 0, alert.latestEpisodeCount)
+        NewEpisodeRadarStore.saveKnownCounts(knownSeriesEpisodeCounts, profilePrefix: activeProfile.storagePrefix)
         newEpisodeAlerts.removeAll { $0.seriesID == seriesID }
-        if hadAlert {
-            newEpisodeAlertsUpdatedAt = .now
-            saveNewEpisodeAlerts(syncCloud: true)
+        newEpisodeAlertsUpdatedAt = .now
+        saveNewEpisodeAlerts(syncCloud: true)
+    }
+
+    func removeNewEpisodeFromUpNext(
+        _ alert: NewEpisodeAlert,
+        playbackURLProvider: (StreamItem, LibrarySection) -> URL?
+    ) {
+        if let entry = historyEntry(for: alert.seriesID, in: .series) {
+            hideFromContinueWatching(entry, playbackURLProvider: playbackURLProvider)
+        } else {
+            clearNewEpisodeAlert(for: alert.seriesID)
+            syncTopShelf(playbackURLProvider: playbackURLProvider)
         }
     }
 
     func scanNewEpisodesIfNeeded(store: IPTVStore, credentials: ProviderCredentials, excludingSeriesID: String? = nil) {
         guard credentials.isComplete, !credentials.isM3U, !store.isDemoMode else { return }
+        fetchEpisodesForReview = { series in
+            try? await store.fetchSeriesDetails(
+                seriesID: series.streamID ?? series.id,
+                server: credentials.server,
+                username: credentials.username,
+                password: credentials.password
+            )
+        }
         #if os(tvOS)
         let episodeScope = ProviderScopeKey.make(from: credentials)
         guard store.hasCatalog(for: credentials), ProviderEpisodeRequests.retryAt(for: episodeScope) == nil else { return }
@@ -3106,15 +3211,22 @@ final class UserLibraryStore {
             return
         }
         newEpisodeScanTask?.cancel()
+        let seriesPrefix = "\(LibrarySection.series.id)-"
+        let suppressed = upNextSuppressedIDs
         var candidates: [StreamItem] = []
         var seen: Set<String> = []
-        for h in watchHistory where h.section == .series {
-            if seen.insert(h.item.id).inserted { candidates.append(h.item) }
+        func addCandidate(_ item: StreamItem) {
+            guard item.id != excludingSeriesID, !suppressed.contains(seriesPrefix + item.id) else { return }
+            if seen.insert(item.id).inserted { candidates.append(item) }
         }
-        for f in favourites where f.section == .series {
-            if seen.insert(f.item.id).inserted { candidates.append(f.item) }
+        for h in watchHistory where h.section == .series { addCandidate(h.item) }
+        for f in favourites where f.section == .series { addCandidate(f.item) }
+        // Finished series can age out of the capped watch history but should still surface new episodes.
+        for id in tasteProfile.watchedItemIDs.reversed() where id.hasPrefix(seriesPrefix) && deletedHistoryIDs[id] == nil {
+            if let item = store.item(withID: String(id.dropFirst(seriesPrefix.count)), in: .series) { addCandidate(item) }
         }
-        let toCheck = Array(candidates.lazy.filter { $0.id != excludingSeriesID }.prefix(6))
+        let toCheck = NewEpisodeRadarStore.scanBatch(candidateIDs: candidates.map(\.id), checks: seriesEpisodeChecks)
+            .compactMap { id in candidates.first { $0.id == id } }
         guard !toCheck.isEmpty else { return }
         let scheduledAt = Date()
         lastNewEpisodeScanByProfile[expectedProfileID] = scheduledAt
@@ -3131,10 +3243,25 @@ final class UserLibraryStore {
             #endif
             // Delay slightly so cold-launch UI stays 100% uncontended
             try? await Task.sleep(for: .seconds(4))
+            let alertsBeforeScan = self?.newEpisodeAlerts
+            defer {
+                if !Task.isCancelled, let self, self.activeProfile.id == expectedProfileID {
+                    NewEpisodeRadarStore.saveChecks(self.seriesEpisodeChecks, profilePrefix: self.activeProfile.storagePrefix)
+                    if self.newEpisodeAlerts != alertsBeforeScan {
+                        self.syncTopShelf(playbackURLProvider: {
+                            store.playbackURL(for: $0, section: $1, server: credentials.server, username: credentials.username, password: credentials.password)
+                        })
+                    }
+                }
+            }
             for series in toCheck {
                 guard !Task.isCancelled else { return }
                 #if os(tvOS)
                 guard ProviderEpisodeRequests.retryAt(for: episodeScope) == nil else { return }
+                #endif
+                // Record the attempt up front so a series that keeps failing can't block the rotation.
+                self?.seriesEpisodeChecks[series.id, default: SeriesEpisodeCheck(attemptedAt: .now)].attemptedAt = .now
+                #if os(tvOS)
                 guard let current = store.catalogItem(matching: series, in: .series) else { continue }
                 #else
                 let current = series
@@ -3145,9 +3272,8 @@ final class UserLibraryStore {
                     username: credentials.username,
                     password: credentials.password
                 ) {
-                    let count = details.allEpisodes.count
                     guard !Task.isCancelled, let self, self.activeProfile.id == expectedProfileID else { return }
-                    self.recordSeriesEpisodeCount(seriesID: current.id, seriesName: current.name, count: count)
+                    self.reviewSeriesEpisodes(series: current, details: details, isOpened: false)
                 }
             }
         }
@@ -3195,6 +3321,7 @@ final class UserLibraryStore {
         lastChannelRecall = Self.decode(LastChannelRecall.self, forKey: p + Self.lastChannelRecallKey, from: defaults) ?? LastChannelRecall()
         lastChannelRecallUpdatedAt = (defaults.object(forKey: p + Self.lastChannelRecallUpdatedAtKey) as? Date) ?? .distantPast
         knownSeriesEpisodeCounts = NewEpisodeRadarStore.loadKnownCounts(profilePrefix: p, defaults: defaults)
+        seriesEpisodeChecks = NewEpisodeRadarStore.loadChecks(profilePrefix: p, defaults: defaults)
         newEpisodeAlerts = NewEpisodeRadarStore.loadAlerts(profilePrefix: p, defaults: defaults)
         newEpisodeAlertsUpdatedAt = (defaults.object(forKey: p + Self.newEpisodeAlertsUpdatedAtKey) as? Date) ?? .distantPast
         syncFromICloud()
@@ -3256,6 +3383,7 @@ final class UserLibraryStore {
 
         recommendationTask?.cancel()
         newEpisodeScanTask?.cancel()
+        fetchEpisodesForReview = nil
         topShelfEnrichmentTask?.cancel()
         topShelfGeneration &+= 1
         lastNewEpisodeScanByProfile = [:]
@@ -3411,6 +3539,7 @@ final class UserLibraryStore {
                 lastChannelRecall = clearedRecall
                 lastChannelRecallUpdatedAt = now
                 knownSeriesEpisodeCounts = [:]
+                seriesEpisodeChecks = [:]
                 newEpisodeAlerts = []
                 newEpisodeAlertsUpdatedAt = now
                 tasteProfile = cleanedTaste
@@ -3982,11 +4111,7 @@ final class UserLibraryStore {
             lastPlayed = nil
             UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
         }
-        if section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == item.id }) {
-            newEpisodeAlerts.removeAll { $0.seriesID == item.id }
-            newEpisodeAlertsUpdatedAt = .now
-            saveNewEpisodeAlerts(syncCloud: true)
-        }
+        if section == .series { clearNewEpisodeAlert(for: item.id) }
     }
 
     func markAlreadyWatched(
@@ -4015,6 +4140,7 @@ final class UserLibraryStore {
         // For Movies & Series, also mark as completed at the END of watch history so it leaves Continue Watching
         // without polluting the top of real watch history.
         if section == .movies || section == .series {
+            deletedHistoryIDs.removeValue(forKey: entryID)
             watchHistory = WatchHistory.appendingAlreadyWatched(
                 in: takeHistoryForUpdate(),
                 section: section,
@@ -4031,10 +4157,18 @@ final class UserLibraryStore {
                 lastPlayed = nil
                 UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
             }
-            if section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == item.id }) {
-                newEpisodeAlerts.removeAll { $0.seriesID == item.id }
-                newEpisodeAlertsUpdatedAt = .now
-                saveNewEpisodeAlerts(syncCloud: true)
+            if section == .series {
+                clearNewEpisodeAlert(for: item.id)
+                // Record which episodes "Already Watched" covers right away; if that fails, this series goes first in the next scan.
+                seriesEpisodeChecks.removeValue(forKey: item.id)
+                NewEpisodeRadarStore.saveChecks(seriesEpisodeChecks, profilePrefix: activeProfile.storagePrefix)
+                let profileID = activeProfile.id
+                let scopeKey = activeProviderScopeKey
+                Task { [weak self, fetchEpisodesForReview] in
+                    guard let details = await fetchEpisodesForReview?(item), let self,
+                          self.activeProfile.id == profileID, self.activeProviderScopeKey == scopeKey else { return }
+                    self.reviewSeriesEpisodes(series: item, details: details, isOpened: false)
+                }
             }
             syncTopShelf(playbackURLProvider: playbackURLProvider)
         }
@@ -4184,6 +4318,11 @@ final class UserLibraryStore {
                 seasonNumber: seasonNumber
             )
             saveHistory()
+            // Playing an older episode leaves the announced one pending.
+            let announcedID = newEpisodeAlerts.first { $0.seriesID == item.id }?.episodeID
+            if section == .series, announcedID == nil || announcedID == episode?.id {
+                clearNewEpisodeAlert(for: item.id)
+            }
         }
 
         let existingSnapshot = lastPlayed?.id == entryID ? lastPlayed?.snapshotJPEG : nil
@@ -4258,6 +4397,7 @@ final class UserLibraryStore {
         durationSeconds: Double,
         nextEpisode: StreamItem?,
         nextSeasonNumber: String?,
+        hasKnownSeriesQueue: Bool = true,
         playbackURL: URL?,
         shouldSyncTopShelf: Bool = false,
         expectedProviderScopeKey: String? = nil,
@@ -4269,11 +4409,12 @@ final class UserLibraryStore {
             return
         }
         let baseHistory = pendingCheckpointHistory ?? watchHistory
+        let activePlayableID = (episode ?? item).id
         let nextHistory = WatchHistory.updatingProgress(
             in: baseHistory,
             section: section,
             itemID: item.id,
-            episodeID: (episode ?? item).id,
+            episodeID: activePlayableID,
             positionSeconds: positionSeconds,
             durationSeconds: durationSeconds,
             nextEpisode: nextEpisode,
@@ -4282,13 +4423,22 @@ final class UserLibraryStore {
         let entryID = "\(section.id)-\(item.id)"
         let updatedEntry = nextHistory.first(where: { $0.id == entryID })
         let didComplete = updatedEntry?.isCompleted == true
+        let didAdvanceToNextEpisode = section == .series
+            && nextEpisode != nil
+            && updatedEntry?.playableItem.id == nextEpisode?.id
+            && updatedEntry?.playableItem.id != activePlayableID
+            && updatedEntry?.isQueuedNextEpisode == true
+        let shouldCommitObservable = shouldSyncTopShelf
+            || didComplete
+            || didAdvanceToNextEpisode
+            || !watchHistory.contains(where: { $0.id == entryID })
 
         // During active playback, write periodic checkpoints to UserDefaults quietly without mutating `@Observable watchHistory`
         // so `ContentView.currentPage` doesn't re-diff `PlayerView` every 10s. Commit to `@Observable` on pause/exit/completion.
-        if shouldSyncTopShelf || didComplete || !watchHistory.contains(where: { $0.id == entryID }) {
+        if shouldCommitObservable {
             pendingCheckpointHistory = nil
             watchHistory = nextHistory
-            saveHistory(syncCloud: shouldSyncTopShelf || didComplete)
+            saveHistory(syncCloud: shouldSyncTopShelf || didComplete || didAdvanceToNextEpisode)
         } else {
             pendingCheckpointHistory = nextHistory
             if !UITestLaunchConfig.isEnabled {
@@ -4309,8 +4459,8 @@ final class UserLibraryStore {
                 watchLaterUpdatedAt = .now
                 saveWatchLater(syncCloud: true)
             }
-            // Automatically mark finished movies (and finished series with no remaining episode) as watched so they hide everywhere
-            if section == .movies || (section == .series && nextEpisode == nil) {
+            // Automatically mark finished movies (and finished series with a known queue and no remaining episode) as watched
+            if section == .movies || (section == .series && hasKnownSeriesQueue && nextEpisode == nil) {
                 if !tasteProfile.watchedItemIDs.contains(entryID) {
                     var updatedTaste = tasteProfile
                     updatedTaste.watchedItemIDs.append(entryID)
@@ -4365,11 +4515,86 @@ final class UserLibraryStore {
         }
     }
 
+    func setEpisodeWatched(
+        series: StreamItem,
+        episode: StreamItem,
+        seasonNumber: String?,
+        watched: Bool,
+        allEpisodes: [StreamItem],
+        seasonForEpisode: (StreamItem) -> String? = { _ in nil },
+        playbackURLProvider: (StreamItem, LibrarySection) -> URL?
+    ) {
+        setEpisodesWatched(
+            series: series,
+            episodes: [episode],
+            seasonNumber: seasonNumber,
+            watched: watched,
+            allEpisodes: allEpisodes,
+            seasonForEpisode: seasonForEpisode,
+            playbackURLProvider: playbackURLProvider
+        )
+    }
+
+    func setEpisodesWatched(
+        series: StreamItem,
+        episodes: [StreamItem],
+        seasonNumber: String?,
+        watched: Bool,
+        allEpisodes: [StreamItem],
+        seasonForEpisode: (StreamItem) -> String? = { _ in nil },
+        playbackURLProvider: (StreamItem, LibrarySection) -> URL?
+    ) {
+        guard !episodes.isEmpty else { return }
+        let entryID = "\(LibrarySection.series.id)-\(series.id)"
+        deletedHistoryIDs.removeValue(forKey: entryID)
+        let nextHistory = WatchHistory.settingEpisodesWatched(
+            in: takeHistoryForUpdate(),
+            series: series,
+            episodes: episodes,
+            seasonNumber: seasonNumber,
+            watched: watched,
+            allEpisodes: allEpisodes,
+            seasonForEpisode: seasonForEpisode
+        )
+        watchHistory = nextHistory
+        if let updatedEntry = nextHistory.first(where: { $0.id == entryID }) {
+            let announcedID = newEpisodeAlerts.first { $0.seriesID == series.id }?.episodeID
+            if updatedEntry.isCompleted || announcedID.map(updatedEntry.isEpisodeWatched) == true {
+                clearNewEpisodeAlert(for: series.id)
+            }
+            if !updatedEntry.isCompleted {
+                if tasteProfile.watchedItemIDs.contains(entryID) || tasteProfile.dismissedItemIDs.contains(entryID) {
+                    var updatedTaste = tasteProfile
+                    updatedTaste.watchedItemIDs.removeAll { $0 == entryID }
+                    updatedTaste.dismissedItemIDs.removeAll { $0 == entryID }
+                    updateTasteProfile(updatedTaste)
+                }
+            } else if watched && !allEpisodes.isEmpty && allEpisodes.allSatisfy({ updatedEntry.isEpisodeWatched($0.id) }) {
+                if !tasteProfile.watchedItemIDs.contains(entryID) {
+                    var updatedTaste = tasteProfile
+                    updatedTaste.watchedItemIDs.append(entryID)
+                    if updatedTaste.watchedItemIDs.count > 1000 {
+                        updatedTaste.watchedItemIDs = Array(updatedTaste.watchedItemIDs.suffix(1000))
+                    }
+                    updateTasteProfile(updatedTaste)
+                }
+            }
+        }
+        saveHistory(syncCloud: true)
+        syncTopShelf(playbackURLProvider: playbackURLProvider)
+    }
+
     func hideFromContinueWatching(
         _ entry: WatchHistoryEntry,
         playbackURLProvider: (StreamItem, LibrarySection) -> URL?
     ) {
-        watchHistory = WatchHistory.hidingFromContinueWatching(in: takeHistoryForUpdate(), id: entry.id)
+        let announcedCount = newEpisodeAlerts.first { entry.section == .series && $0.seriesID == entry.item.id }?.latestEpisodeCount
+        watchHistory = WatchHistory.hidingFromContinueWatching(
+            in: takeHistoryForUpdate(),
+            id: entry.id,
+            episodeCount: announcedCount ?? (entry.section == .series ? knownSeriesEpisodeCounts[entry.item.id] : nil)
+        )
+        if entry.section == .series { clearNewEpisodeAlert(for: entry.item.id) }
         saveHistory()
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
@@ -4393,11 +4618,7 @@ final class UserLibraryStore {
             lastPlayed = nil
             UserDefaults.standard.removeObject(forKey: scopedKey(Self.lastPlayedKey))
         }
-        if entry.section == .series && newEpisodeAlerts.contains(where: { $0.seriesID == entry.item.id }) {
-            newEpisodeAlerts.removeAll { $0.seriesID == entry.item.id }
-            newEpisodeAlertsUpdatedAt = .now
-            saveNewEpisodeAlerts(syncCloud: true)
-        }
+        if entry.section == .series { clearNewEpisodeAlert(for: entry.item.id) }
         saveHistory(syncCloud: true)
         syncTopShelf(playbackURLProvider: playbackURLProvider)
     }
@@ -4555,12 +4776,13 @@ final class UserLibraryStore {
 
         if let data = cloud.data(forKey: providerCloudKey("icloud.newEpisodeAlerts.v1")),
            let remote = try? JSONDecoder().decode(SyncedCollectionEnvelope<[NewEpisodeAlert]>.self, from: data) {
-            let resolved = UserLibrarySyncMerger.resolveLatest(
+            let resolved = NewEpisodeRadarStore.mergeAlerts(
                 local: newEpisodeAlerts,
                 localUpdatedAt: newEpisodeAlertsUpdatedAt,
-                remote: remote
+                remote: remote,
+                history: watchHistory
             )
-            if resolved.tookRemote {
+            if resolved.value != newEpisodeAlerts || resolved.updatedAt != newEpisodeAlertsUpdatedAt {
                 newEpisodeAlerts = resolved.value
                 newEpisodeAlertsUpdatedAt = resolved.updatedAt
                 saveNewEpisodeAlerts(syncCloud: false)
@@ -5108,6 +5330,14 @@ final class UserLibraryStore {
         lastPlayed = nil
         recommendations = .empty
         tasteProfile = .default
+        guard UITestLaunchConfig.finishedSeriesGainsEpisode,
+              let details = UITestCatalog.seriesDetails(for: UITestCatalog.finishedSeries.id) else { return }
+        knownSeriesEpisodeCounts = [:]
+        seriesEpisodeChecks = [:]
+        let finished = UITestCatalog.seedFinishedSeriesEntry
+        watchHistory.append(finished)
+        tasteProfile.watchedItemIDs = [finished.id]
+        reviewSeriesEpisodes(series: UITestCatalog.finishedSeries, details: details, isOpened: false)
     }
 
     private func saveHistory(syncCloud: Bool = true) {

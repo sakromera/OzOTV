@@ -618,6 +618,40 @@ nonisolated struct SeriesDetails: Decodable, Sendable {
         seasons.flatMap { episodes[$0] ?? [] }
     }
 
+    var episodeSeasonMap: [String: String] {
+        var map: [String: String] = [:]
+        for (season, eps) in episodes {
+            for ep in eps { map[ep.id] = season }
+        }
+        return map
+    }
+
+    /// Picks the active history season if it still has unwatched episodes; otherwise the first season with unwatched episodes.
+    func firstUnwatchedSeason(for history: WatchHistoryEntry?) -> String? {
+        if let history {
+            if let ep = history.episode,
+               let epSeason = seasonNumber(containing: ep.id),
+               let eps = episodes[epSeason],
+               eps.contains(where: { !history.isEpisodeWatched($0.id) }) {
+                return epSeason
+            }
+            if let saved = history.seasonNumber,
+               let eps = episodes[saved],
+               eps.contains(where: { !history.isEpisodeWatched($0.id) }) {
+                return saved
+            }
+            if let nextUnwatched = seasons.first(where: { season in
+                (episodes[season] ?? []).contains(where: { !history.isEpisodeWatched($0.id) })
+            }) {
+                return nextUnwatched
+            }
+            if let saved = history.seasonNumber, seasons.contains(saved) {
+                return saved
+            }
+        }
+        return seasons.first
+    }
+
     func seasonNumber(containing episodeID: String) -> String? {
         seasons.first { season in
             (episodes[season] ?? []).contains { $0.id == episodeID }
@@ -1474,11 +1508,20 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
     var watchedAt: Date
     var episodePositions: [String: Double] = [:]
     var completedEpisodeIDs: Set<String> = []
+    var episodeWatchedDates: [String: Date] = [:]
+    var episodeWatchedTombstones: [String: Date] = [:]
     var manuallyMarkedWatched: Bool = false
+    /// Episodes that existed when the whole series was marked watched; anything else is new.
+    var markedWatchedEpisodeIDs: Set<String>? = nil
+    /// Episode count when the series was removed from Up Next, so other devices don't announce those episodes again.
+    var removedAtEpisodeCount: Int? = nil
+    /// When a scan put a new episode in Up Next. Only affects ordering: `watchedAt` stays the user's last activity, so
+    /// anything they really did to the series wins when devices sync.
+    var queuedAt: Date? = nil
     var isQueuedNextEpisode: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions, completedEpisodeIDs, manuallyMarkedWatched, isQueuedNextEpisode
+        case section, item, episode, seasonNumber, positionSeconds, durationSeconds, hiddenFromContinueWatching, watchedAt, episodePositions, completedEpisodeIDs, episodeWatchedDates, episodeWatchedTombstones, manuallyMarkedWatched, markedWatchedEpisodeIDs, removedAtEpisodeCount, queuedAt, isQueuedNextEpisode
     }
 
     init(
@@ -1492,6 +1535,8 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         watchedAt: Date,
         episodePositions: [String: Double] = [:],
         completedEpisodeIDs: Set<String> = [],
+        episodeWatchedDates: [String: Date] = [:],
+        episodeWatchedTombstones: [String: Date] = [:],
         manuallyMarkedWatched: Bool = false,
         isQueuedNextEpisode: Bool = false
     ) {
@@ -1505,6 +1550,8 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         self.watchedAt = watchedAt
         self.episodePositions = episodePositions
         self.completedEpisodeIDs = completedEpisodeIDs
+        self.episodeWatchedDates = episodeWatchedDates
+        self.episodeWatchedTombstones = episodeWatchedTombstones
         self.manuallyMarkedWatched = manuallyMarkedWatched
         self.isQueuedNextEpisode = isQueuedNextEpisode
     }
@@ -1521,12 +1568,23 @@ nonisolated struct WatchHistoryEntry: Identifiable, Codable, Hashable, Sendable 
         watchedAt = try c.decode(Date.self, forKey: .watchedAt)
         episodePositions = try c.decodeIfPresent([String: Double].self, forKey: .episodePositions) ?? [:]
         completedEpisodeIDs = try c.decodeIfPresent(Set<String>.self, forKey: .completedEpisodeIDs) ?? []
+        episodeWatchedDates = try c.decodeIfPresent([String: Date].self, forKey: .episodeWatchedDates) ?? [:]
+        episodeWatchedTombstones = try c.decodeIfPresent([String: Date].self, forKey: .episodeWatchedTombstones) ?? [:]
         manuallyMarkedWatched = try c.decodeIfPresent(Bool.self, forKey: .manuallyMarkedWatched) ?? false
+        markedWatchedEpisodeIDs = try c.decodeIfPresent(Set<String>.self, forKey: .markedWatchedEpisodeIDs)
+        removedAtEpisodeCount = try c.decodeIfPresent(Int.self, forKey: .removedAtEpisodeCount)
+        queuedAt = try c.decodeIfPresent(Date.self, forKey: .queuedAt)
         isQueuedNextEpisode = try c.decodeIfPresent(Bool.self, forKey: .isQueuedNextEpisode) ?? false
     }
 
     var id: String { "\(section.id)-\(item.id)" }
     var playableItem: StreamItem { episode ?? item }
+    var sortDate: Date { max(watchedAt, queuedAt ?? .distantPast) }
+
+    /// One scan can queue several series at the same moment; the ID keeps their order identical on every device.
+    func sortsBefore(_ other: WatchHistoryEntry) -> Bool {
+        sortDate == other.sortDate ? id < other.id : sortDate > other.sortDate
+    }
 
     var progress: Double? {
         guard durationSeconds > 0 else { return nil }
@@ -1641,11 +1699,20 @@ nonisolated enum WatchHistory {
 
         var episodeMap = existing?.episodePositions ?? [:]
         var completedEpisodes = existing?.completedEpisodeIDs ?? []
+        var watchedDates = existing?.episodeWatchedDates ?? [:]
+        var tombstones = existing?.episodeWatchedTombstones ?? [:]
+        if let existing {
+            for epID in completedEpisodes where watchedDates[epID] == nil {
+                watchedDates[epID] = existing.watchedAt
+            }
+        }
         if section == .series, let existing {
             let prevID = existing.playableItem.id
             if existing.isCompleted {
                 episodeMap.removeValue(forKey: prevID)
                 completedEpisodes.insert(prevID)
+                watchedDates[prevID] = watchedDates[prevID] ?? existing.watchedAt
+                tombstones.removeValue(forKey: prevID)
             } else if existing.positionSeconds >= 3 {
                 episodeMap[prevID] = existing.positionSeconds
             }
@@ -1673,6 +1740,14 @@ nonisolated enum WatchHistory {
             mergedItem = item
         }
 
+        let keepQueuedNext = section == .series
+            && episode != nil
+            && (existing?.isQueuedNextEpisode == true
+                || existing?.isContinueWatchingCandidate == true
+                || existing?.isCompleted == true
+                || !completedEpisodes.isEmpty
+                || (existing != nil && existing?.playableItem.id != targetPlayableID))
+
         let updatedEntry = WatchHistoryEntry(
             section: section,
             item: mergedItem,
@@ -1683,10 +1758,32 @@ nonisolated enum WatchHistory {
             hiddenFromContinueWatching: false,
             watchedAt: now,
             episodePositions: episodeMap,
-            completedEpisodeIDs: completedEpisodes
+            completedEpisodeIDs: completedEpisodes,
+            episodeWatchedDates: watchedDates,
+            episodeWatchedTombstones: tombstones,
+            isQueuedNextEpisode: keepQueuedNext
         )
         let remaining = entries.filter { $0.id != entryID }
         return Array(([updatedEntry] + remaining).prefix(maxEntries))
+    }
+
+    /// Returns the next unwatched episode after `currentID` in `queue`, falling back to the earliest earlier
+    /// unwatched episode before returning `nil` (so `nil` strictly means every other queued episode is watched).
+    static func nextUnwatchedEpisode(
+        after currentID: String,
+        in queue: [StreamItem],
+        entry: WatchHistoryEntry?,
+        allowWrap: Bool = true
+    ) -> StreamItem? {
+        guard let idx = queue.firstIndex(where: { $0.id == currentID }) else {
+            return nil
+        }
+        if idx + 1 < queue.count,
+           let after = queue[(idx + 1)...].first(where: { entry?.isEpisodeWatched($0.id) != true }) {
+            return after
+        }
+        guard allowWrap else { return nil }
+        return queue[..<idx].first { entry?.isEpisodeWatched($0.id) != true }
     }
 
     static func updatingProgress(
@@ -1709,25 +1806,33 @@ nonisolated enum WatchHistory {
 
         var updated = entries
         var entry = updated[index]
+        let previousWatchedAt = entry.watchedAt
+        for epID in entry.completedEpisodeIDs where entry.episodeWatchedDates[epID] == nil {
+            entry.episodeWatchedDates[epID] = previousWatchedAt
+        }
         let activeEpisodeID = entry.playableItem.id
         entry.positionSeconds = max(0, positionSeconds)
         if durationSeconds > 0 {
             entry.durationSeconds = durationSeconds
         }
         entry.watchedAt = now
-        entry.isQueuedNextEpisode = false
+        if entry.positionSeconds >= 10 {
+            entry.isQueuedNextEpisode = false
+        }
 
         if section == .series {
             if entry.isCompleted {
                 entry.episodePositions.removeValue(forKey: activeEpisodeID)
                 entry.completedEpisodeIDs.insert(activeEpisodeID)
+                entry.episodeWatchedDates[activeEpisodeID] = now
+                entry.episodeWatchedTombstones.removeValue(forKey: activeEpisodeID)
             } else if entry.positionSeconds >= 10 {
                 entry.episodePositions[activeEpisodeID] = entry.positionSeconds
                 entry.episodePositions = trimmedEpisodePositions(entry.episodePositions, keeping: activeEpisodeID)
             }
         }
 
-        if section == .series, entry.isCompleted, let nextEpisode {
+        if section == .series, entry.isCompleted, let nextEpisode, !entry.completedEpisodeIDs.contains(nextEpisode.id) {
             entry.episode = nextEpisode
             if let nextSeasonNumber {
                 entry.seasonNumber = nextSeasonNumber
@@ -1740,6 +1845,243 @@ nonisolated enum WatchHistory {
 
         updated[index] = entry
         return updated
+    }
+
+    static func settingEpisodeWatched(
+        in entries: [WatchHistoryEntry],
+        series: StreamItem,
+        episode: StreamItem,
+        seasonNumber: String? = nil,
+        watched: Bool,
+        allEpisodes: [StreamItem] = [],
+        seasonForEpisode: (StreamItem) -> String? = { _ in nil },
+        now: Date = Date()
+    ) -> [WatchHistoryEntry] {
+        settingEpisodesWatched(
+            in: entries,
+            series: series,
+            episodes: [episode],
+            seasonNumber: seasonNumber,
+            watched: watched,
+            allEpisodes: allEpisodes,
+            seasonForEpisode: seasonForEpisode,
+            now: now
+        )
+    }
+
+    static func settingEpisodesWatched(
+        in entries: [WatchHistoryEntry],
+        series: StreamItem,
+        episodes targetEpisodes: [StreamItem],
+        seasonNumber: String? = nil,
+        watched: Bool,
+        allEpisodes: [StreamItem] = [],
+        seasonForEpisode: (StreamItem) -> String? = { _ in nil },
+        now: Date = Date()
+    ) -> [WatchHistoryEntry] {
+        guard !targetEpisodes.isEmpty else { return entries }
+        let targetIDs = Set(targetEpisodes.map(\.id))
+        let entryID = "\(LibrarySection.series.id)-\(series.id)"
+        let existingIndex = entries.firstIndex(where: { $0.id == entryID })
+        let existing = existingIndex.map { entries[$0] }
+
+        if watched {
+            var episodeMap = existing?.episodePositions ?? [:]
+            var completed = existing?.completedEpisodeIDs ?? []
+            var watchedDates = existing?.episodeWatchedDates ?? [:]
+            var tombstones = existing?.episodeWatchedTombstones ?? [:]
+            if let existing {
+                for epID in completed where watchedDates[epID] == nil {
+                    watchedDates[epID] = existing.watchedAt
+                }
+            }
+            for id in targetIDs {
+                episodeMap.removeValue(forKey: id)
+                watchedDates[id] = now
+                tombstones.removeValue(forKey: id)
+            }
+            completed.formUnion(targetIDs)
+
+            // If user is actively mid-way through a different episode outside the marked set, preserve their resume position
+            if var current = existing,
+               !targetIDs.contains(current.playableItem.id),
+               current.positionSeconds >= 10,
+               !current.isCompleted {
+                current.episodePositions = episodeMap
+                current.completedEpisodeIDs = completed
+                current.episodeWatchedDates = watchedDates
+                current.episodeWatchedTombstones = tombstones
+                current.watchedAt = now
+                var updated = entries
+                updated[existingIndex!] = current
+                return updated
+            }
+
+            let lastTarget: StreamItem = {
+                if let lastIdx = allEpisodes.lastIndex(where: { targetIDs.contains($0.id) }) {
+                    return allEpisodes[lastIdx]
+                }
+                return targetEpisodes.last!
+            }()
+
+            let nextUnwatched: StreamItem? = {
+                if let idx = allEpisodes.firstIndex(where: { $0.id == lastTarget.id }),
+                   let after = allEpisodes[(idx + 1)...].first(where: { !completed.contains($0.id) }) {
+                    return after
+                }
+                return allEpisodes.first { !completed.contains($0.id) }
+            }()
+
+            let mergedSeries: StreamItem = {
+                var copy = series
+                if copy.artwork == nil, let art = existing?.item.artwork {
+                    copy.artwork = art
+                }
+                return copy
+            }()
+
+            let updatedEntry: WatchHistoryEntry
+            if let next = nextUnwatched {
+                let nextPos = episodeMap[next.id].flatMap { $0 >= 10 ? $0 : nil } ?? 0
+                updatedEntry = WatchHistoryEntry(
+                    section: .series,
+                    item: mergedSeries,
+                    episode: next,
+                    seasonNumber: seasonForEpisode(next) ?? seasonNumber ?? existing?.seasonNumber,
+                    positionSeconds: nextPos,
+                    durationSeconds: 0,
+                    hiddenFromContinueWatching: false,
+                    watchedAt: now,
+                    episodePositions: episodeMap,
+                    completedEpisodeIDs: completed,
+                    episodeWatchedDates: watchedDates,
+                    episodeWatchedTombstones: tombstones,
+                    manuallyMarkedWatched: false,
+                    isQueuedNextEpisode: true
+                )
+            } else {
+                updatedEntry = WatchHistoryEntry(
+                    section: .series,
+                    item: mergedSeries,
+                    episode: lastTarget,
+                    seasonNumber: seasonForEpisode(lastTarget) ?? seasonNumber ?? existing?.seasonNumber,
+                    positionSeconds: 3600,
+                    durationSeconds: 3600,
+                    hiddenFromContinueWatching: false,
+                    watchedAt: now,
+                    episodePositions: episodeMap,
+                    completedEpisodeIDs: completed,
+                    episodeWatchedDates: watchedDates,
+                    episodeWatchedTombstones: tombstones,
+                    manuallyMarkedWatched: false,
+                    isQueuedNextEpisode: false
+                )
+            }
+
+            let remaining = entries.filter { $0.id != entryID }
+            return Array(([updatedEntry] + remaining).prefix(maxEntries))
+        } else {
+            guard let existingIndex, var current = existing else { return entries }
+            let previousWatchedAt = current.watchedAt
+            var completed = current.completedEpisodeIDs
+            for epID in completed where current.episodeWatchedDates[epID] == nil {
+                current.episodeWatchedDates[epID] = previousWatchedAt
+            }
+            if current.manuallyMarkedWatched {
+                for ep in allEpisodes where !targetIDs.contains(ep.id) {
+                    completed.insert(ep.id)
+                    current.episodeWatchedDates[ep.id] = current.episodeWatchedDates[ep.id] ?? current.watchedAt
+                }
+                current.manuallyMarkedWatched = false
+            }
+            completed.subtract(targetIDs)
+            current.completedEpisodeIDs = completed
+            for id in targetIDs {
+                current.episodePositions.removeValue(forKey: id)
+                current.episodeWatchedDates.removeValue(forKey: id)
+                current.episodeWatchedTombstones[id] = now
+            }
+            current.watchedAt = now
+
+            if targetIDs.contains(current.playableItem.id) || current.isCompleted {
+                let firstTarget = allEpisodes.first(where: { targetIDs.contains($0.id) }) ?? targetEpisodes.first!
+                current.episode = firstTarget
+                current.seasonNumber = seasonForEpisode(firstTarget) ?? seasonNumber ?? current.seasonNumber
+                current.positionSeconds = 0
+                current.durationSeconds = 0
+                current.hiddenFromContinueWatching = false
+                current.isQueuedNextEpisode = true
+            }
+
+            var updated = entries
+            updated[existingIndex] = current
+            return updated
+        }
+    }
+
+    /// Puts the first of `newEpisodes` back in Up Next for a series the user had finished, keeping older episodes watched.
+    /// The entry lands just behind the most recent title so it never replaces what the user is currently watching.
+    static func queueingNewEpisodes(
+        in entries: [WatchHistoryEntry],
+        series: StreamItem,
+        newEpisodes: [StreamItem],
+        allEpisodes: [StreamItem],
+        isMarkedWatched: Bool = true,
+        notBefore: Date? = nil,
+        seasonForEpisode: (StreamItem) -> String? = { _ in nil },
+        now: Date = Date()
+    ) -> [WatchHistoryEntry] {
+        guard let first = newEpisodes.first else { return entries }
+        let entryID = "\(LibrarySection.series.id)-\(series.id)"
+        let existing = entries.first { $0.id == entryID }
+        let newIDs = Set(newEpisodes.map(\.id))
+
+        var completed = existing?.completedEpisodeIDs ?? []
+        if let existing, existing.isCompleted, !existing.manuallyMarkedWatched {
+            completed.insert(existing.playableItem.id)
+        }
+        if isMarkedWatched || existing == nil || existing?.manuallyMarkedWatched == true {
+            // The whole series counted as watched, so older episodes stay watched even if history never recorded them.
+            completed.formUnion(allEpisodes.map(\.id).filter { existing?.episodeWatchedTombstones[$0] == nil })
+        }
+        completed.subtract(newIDs)
+        var watchedDates = existing?.episodeWatchedDates ?? [:]
+        for id in completed where watchedDates[id] == nil {
+            watchedDates[id] = existing?.watchedAt ?? .distantPast
+        }
+
+        var remaining = entries.filter { $0.id != entryID }
+        // Just newer than the finished entry it came from, so it replaces that on every device but loses to anything the
+        // user does. A series that aged out of history was last watched before everything still in it.
+        let afterClear = notBefore?.addingTimeInterval(1)
+        let watchedAt: Date = if let existing {
+            max(existing.watchedAt.addingTimeInterval(1), afterClear ?? .distantPast)
+        } else {
+            afterClear ?? remaining.last { !$0.manuallyMarkedWatched }?.watchedAt.addingTimeInterval(-1) ?? now
+        }
+        let behindLatest = remaining.first { !$0.manuallyMarkedWatched }?.sortDate.addingTimeInterval(-1) ?? now
+
+        var item = series
+        if item.artwork == nil { item.artwork = existing?.item.artwork }
+        let positions = existing?.episodePositions ?? [:]
+        var queued = WatchHistoryEntry(
+            section: .series,
+            item: item,
+            episode: first,
+            seasonNumber: seasonForEpisode(first) ?? existing?.seasonNumber,
+            positionSeconds: positions[first.id].flatMap { $0 >= 10 ? $0 : nil } ?? 0,
+            durationSeconds: 0,
+            watchedAt: watchedAt,
+            episodePositions: positions,
+            completedEpisodeIDs: completed,
+            episodeWatchedDates: watchedDates,
+            episodeWatchedTombstones: existing?.episodeWatchedTombstones ?? [:],
+            isQueuedNextEpisode: true
+        )
+        queued.queuedAt = min(now, behindLatest)
+        let index = remaining.firstIndex { $0.manuallyMarkedWatched || queued.sortsBefore($0) } ?? remaining.endIndex
+        remaining.insert(queued, at: index)
+        return Array(remaining.prefix(max(maxEntries, entries.count)))
     }
 
     static func removing(in entries: [WatchHistoryEntry], id: String) -> [WatchHistoryEntry] {
@@ -1775,11 +2117,12 @@ nonisolated enum WatchHistory {
         return Array(remaining.prefix(limit))
     }
 
-    static func hidingFromContinueWatching(in entries: [WatchHistoryEntry], id: String) -> [WatchHistoryEntry] {
+    static func hidingFromContinueWatching(in entries: [WatchHistoryEntry], id: String, episodeCount: Int? = nil) -> [WatchHistoryEntry] {
         entries.map { entry in
             guard entry.id == id else { return entry }
             var copy = entry
             copy.hiddenFromContinueWatching = true
+            copy.removedAtEpisodeCount = episodeCount
             return copy
         }
     }
@@ -2407,6 +2750,7 @@ nonisolated enum TopShelfCurator {
         // Taste affinity: categories the user already watches, favourites, watch later, or seeded in onboarding
         var preferredCategoryKeys: Set<String> = Set(tasteProfile.seedCategoryKeys).union(tasteProfile.watchedCategoryKeys.keys)
         let dismissedSet = tasteProfile.hiddenVODEntryIDs
+        let continueSuppressedSet = Set(tasteProfile.dismissedItemIDs).union(tasteProfile.dislikedItemIDs)
         for entry in continueWatching {
             if let catID = entry.item.categoryID {
                 preferredCategoryKeys.insert("\(entry.section.id)-\(catID)")
@@ -2431,7 +2775,7 @@ nonisolated enum TopShelfCurator {
         let newEpBadge = L10n.t("NEW EPISODE", language: language)
         for hint in newEpisodeHints where entries.count < maxItems && addedContinue < continueLimit {
             let entryID = "\(LibrarySection.series.id)-\(hint.seriesID)"
-            guard !dismissedSet.contains(entryID) else { continue }
+            guard !continueSuppressedSet.contains(entryID) else { continue }
             guard let seriesItem = (libraryItems[.series] ?? []).first(where: { $0.id == hint.seriesID }) else { continue }
             guard seenContinueIDs.insert(entryID).inserted else { continue }
             seenIDs.insert(entryID)
@@ -2473,7 +2817,7 @@ nonisolated enum TopShelfCurator {
 
         // 1b. Up Next — Continue Watching (canonical synced Watch History order, independent of Live count)
         for entry in continueWatching where entries.count < maxItems && addedContinue < continueLimit {
-            guard !dismissedSet.contains(entry.id) else { continue }
+            guard !continueSuppressedSet.contains(entry.id) else { continue }
             guard seenContinueIDs.insert(entry.id).inserted else { continue }
             seenIDs.insert(entry.id)
             _ = reserveTitle(entry.item.name)
@@ -5091,16 +5435,90 @@ nonisolated enum UserLibrarySyncMerger {
                     || (entry.watchedAt == existing.watchedAt && entry.positionSeconds > existing.positionSeconds)
                 var winner = entryWins ? entry : existing
                 let loser = entryWins ? existing : entry
-                // Union per-episode resume positions so unfinished episodes watched on either device survive merge
-                if !loser.episodePositions.isEmpty {
-                    var mergedPositions = loser.episodePositions
-                    for (epID, pos) in winner.episodePositions {
-                        mergedPositions[epID] = pos
+                // Merge explicit per-episode unwatched tombstones (latest timestamp wins)
+                var mergedTombstones = loser.episodeWatchedTombstones
+                for (epID, ts) in winner.episodeWatchedTombstones {
+                    if let existingTS = mergedTombstones[epID] {
+                        mergedTombstones[epID] = max(existingTS, ts)
+                    } else {
+                        mergedTombstones[epID] = ts
                     }
-                    winner.episodePositions = mergedPositions
                 }
-                if !loser.completedEpisodeIDs.isEmpty {
-                    winner.completedEpisodeIDs.formUnion(loser.completedEpisodeIDs)
+
+                // LWW per-episode completion merge: compare each episode's completion timestamp against its unmark tombstone
+                var mergedCompleted: Set<String> = []
+                var mergedWatchedDates: [String: Date] = [:]
+                let candidateCompleted = winner.completedEpisodeIDs.union(loser.completedEpisodeIDs)
+                for epID in candidateCompleted {
+                    let wDate: Date? = winner.completedEpisodeIDs.contains(epID)
+                        ? (winner.episodeWatchedDates[epID] ?? winner.watchedAt)
+                        : nil
+                    let lDate: Date? = loser.completedEpisodeIDs.contains(epID)
+                        ? (loser.episodeWatchedDates[epID] ?? loser.watchedAt)
+                        : nil
+                    let latestWatched: Date = switch (wDate, lDate) {
+                    case let (a?, b?): max(a, b)
+                    case let (a?, nil): a
+                    case let (nil, b?): b
+                    case (nil, nil): .distantPast
+                    }
+                    if let tomb = mergedTombstones[epID], tomb >= latestWatched {
+                        continue
+                    }
+                    mergedCompleted.insert(epID)
+                    mergedWatchedDates[epID] = latestWatched
+                    mergedTombstones.removeValue(forKey: epID)
+                }
+                // Pointing at an episode this copy already knew was watched means the user is replaying it.
+                let isReplay = winner.completedEpisodeIDs.contains(winner.playableItem.id)
+                winner.completedEpisodeIDs = mergedCompleted
+                winner.episodeWatchedDates = mergedWatchedDates
+                winner.episodeWatchedTombstones = mergedTombstones
+
+                // Union per-episode resume positions while suppressing stale checkpoints superseded by a newer
+                // completion or explicit unmark timestamp (preserving newer rewatch checkpoints).
+                var mergedPositions: [String: Double] = [:]
+                for (epID, pos) in loser.episodePositions {
+                    if let tomb = mergedTombstones[epID], tomb >= loser.watchedAt { continue }
+                    if let done = mergedWatchedDates[epID], done >= loser.watchedAt { continue }
+                    mergedPositions[epID] = pos
+                }
+                for (epID, pos) in winner.episodePositions {
+                    if let tomb = mergedTombstones[epID], tomb > winner.watchedAt { continue }
+                    if let done = mergedWatchedDates[epID], done > winner.watchedAt { continue }
+                    mergedPositions[epID] = pos
+                }
+                winner.episodePositions = mergedPositions
+
+                // Revalidate queued next-episode pointer if the other copy shows that episode was already watched.
+                if winner.section == .series,
+                   winner.isQueuedNextEpisode,
+                   !isReplay,
+                   mergedCompleted.contains(winner.playableItem.id) {
+                    if loser.section == .series,
+                       !loser.isCompleted,
+                       !mergedCompleted.contains(loser.playableItem.id) {
+                        winner.episode = loser.episode
+                        winner.seasonNumber = loser.seasonNumber
+                        winner.positionSeconds = loser.positionSeconds
+                        winner.durationSeconds = loser.durationSeconds
+                        winner.isQueuedNextEpisode = loser.isQueuedNextEpisode
+                    } else {
+                        winner.isQueuedNextEpisode = false
+                        winner.positionSeconds = max(winner.positionSeconds, 3600)
+                        winner.durationSeconds = max(winner.durationSeconds, 3600)
+                    }
+                }
+                if winner.manuallyMarkedWatched, winner.markedWatchedEpisodeIDs == nil, loser.manuallyMarkedWatched {
+                    winner.markedWatchedEpisodeIDs = loser.markedWatchedEpisodeIDs
+                }
+                if winner.watchedAt == loser.watchedAt {
+                    winner.queuedAt = [winner.queuedAt, loser.queuedAt].compactMap { $0 }.max()
+                    // Hiding keeps `watchedAt`, so between otherwise equal copies the hidden one is the later change.
+                    if loser.hiddenFromContinueWatching {
+                        winner.hiddenFromContinueWatching = true
+                        winner.removedAtEpisodeCount = [winner.removedAtEpisodeCount, loser.removedAtEpisodeCount].compactMap { $0 }.max()
+                    }
                 }
                 byID[entry.id] = winner
             } else {
@@ -5113,7 +5531,7 @@ nonisolated enum UserLibrarySyncMerger {
                 if lhs.manuallyMarkedWatched != rhs.manuallyMarkedWatched {
                     return !lhs.manuallyMarkedWatched
                 }
-                return lhs.watchedAt > rhs.watchedAt
+                return lhs.sortsBefore(rhs)
             }
             .prefix(limit)
         return (Array(sorted), effectiveClear, mergedDeleted)

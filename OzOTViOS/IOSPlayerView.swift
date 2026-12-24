@@ -232,6 +232,8 @@ struct IOSPlaybackSession: Identifiable {
     let parentSeries: StreamItem?
     let seasonNumber: String?
     let queue: [StreamItem]
+    var hasFullSeriesQueue: Bool = true
+    var episodeSeasonMap: [String: String] = [:]
     let startSecondsOverride: Double?
     let originProviderScopeKey: String
 }
@@ -263,6 +265,10 @@ struct IOSPlayerView: View {
     @State private var liveStallWatchdog = LiveStreamStallWatchdog()
     @State private var userPaused = false
     @State private var currentItem: StreamItem
+    @State private var resolvedQueue: [StreamItem]
+    @State private var hasFullSeriesQueue: Bool
+    @State private var resolvedSeasonNumber: String?
+    @State private var episodeSeasonMap: [String: String]
     @State private var watchLayout = IOSWatchLayout.inline
     @State private var portraitFullscreenRequested = false
     @State private var orientationOverrideMask: UIInterfaceOrientationMask?
@@ -383,6 +389,10 @@ struct IOSPlayerView: View {
         self.onUpdatePreferredTrackLanguages = onUpdatePreferredTrackLanguages
         self.urlProvider = urlProvider
         _currentItem = State(initialValue: session.item)
+        _resolvedQueue = State(initialValue: session.queue)
+        _hasFullSeriesQueue = State(initialValue: session.hasFullSeriesQueue)
+        _resolvedSeasonNumber = State(initialValue: session.seasonNumber)
+        _episodeSeasonMap = State(initialValue: session.episodeSeasonMap)
         // Session-only adjustments always start from clean defaults; persistent preferences live in Settings.
         _aspectMode = State(initialValue: "default")
         _playbackSpeed = State(initialValue: 1.0)
@@ -402,7 +412,7 @@ struct IOSPlayerView: View {
     private var primaryEntity: StreamItem { session.parentSeries ?? currentItem }
     private var historyTitle: StreamItem { store.catalogItem(matching: primaryEntity, in: session.section) ?? primaryEntity }
     private var neighbors: (previous: StreamItem?, next: StreamItem?) {
-        PlaybackQueue.neighbors(of: currentItem, in: session.queue)
+        PlaybackQueue.neighbors(of: currentItem, in: resolvedQueue)
     }
     private var isFavourite: Bool {
         userStore.isFavourite(primaryEntity, in: session.section)
@@ -492,6 +502,29 @@ struct IOSPlayerView: View {
         .statusBarHidden(watchLayout.isFullscreen && (!showHUD || isScreenLocked))
         .persistentSystemOverlays(watchLayout.isFullscreen && (!showHUD || isScreenLocked) ? .hidden : .automatic)
         .defersSystemGestures(on: watchLayout.isFullscreen ? .vertical : [])
+        .task(id: session.id) {
+            guard session.section == .series, let parent = session.parentSeries else { return }
+            guard !hasFullSeriesQueue || episodeSeasonMap.isEmpty else { return }
+            let seriesID = parent.streamID ?? parent.id
+            guard let details = try? await store.fetchSeriesDetails(
+                seriesID: seriesID,
+                server: credentials.server,
+                username: credentials.username,
+                password: credentials.password
+            ), !Task.isCancelled else { return }
+            let map = details.episodeSeasonMap
+            if !map.isEmpty {
+                episodeSeasonMap.merge(map) { _, new in new }
+            }
+            let all = details.allEpisodes
+            if !all.isEmpty && !hasFullSeriesQueue && all.contains(where: { $0.id == currentItem.id }) {
+                resolvedQueue = all
+                hasFullSeriesQueue = true
+            }
+            if let season = episodeSeasonMap[currentItem.id] {
+                resolvedSeasonNumber = season
+            }
+        }
         .onAppear {
             isPlayerDismissed = false
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
@@ -1203,7 +1236,7 @@ struct IOSPlayerView: View {
                         .background(.white.opacity(0.14), in: Capsule())
                 }
 
-                if fullscreen && session.queue.count > 1 {
+                if fullscreen && resolvedQueue.count > 1 {
                     Button {
                         withAnimation(.easeOut(duration: 0.22)) {
                             isShelfExpanded.toggle()
@@ -1261,7 +1294,7 @@ struct IOSPlayerView: View {
                                 section: session.section,
                                 item: currentItem,
                                 parentSeries: session.parentSeries,
-                                seasonNumber: session.seasonNumber,
+                                seasonNumber: session.section == .series ? seasonNumber(for: currentItem.id) : session.seasonNumber,
                                 url: remote
                             )
                         }
@@ -1332,7 +1365,7 @@ struct IOSPlayerView: View {
                         Text(queueTitle)
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white.opacity(0.92))
-                        Text("\(session.queue.count)")
+                        Text("\(resolvedQueue.count)")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.55))
                         Image(systemName: "chevron.down")
@@ -1359,7 +1392,7 @@ struct IOSPlayerView: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 10) {
-                        ForEach(Array(session.queue.enumerated()), id: \.element.id) { index, item in
+                        ForEach(Array(resolvedQueue.enumerated()), id: \.element.id) { index, item in
                             let isCurrent = item.id == currentItem.id
                             let number = session.section == .series ? (item.episodeNumber ?? (index + 1)) : (index + 1)
                             let label = session.section == .series ? item.episodeTitle(fallbackNumber: number) : item.name
@@ -1511,10 +1544,10 @@ struct IOSPlayerView: View {
                     let schedule = EPGNowNext.resolve(from: liveEPG)
                     playbackDetails(programs: [schedule.current, schedule.next].compactMap { $0 })
                 }
-                if session.section == .series || (isLive && session.queue.count > 1) {
+                if session.section == .series || (isLive && resolvedQueue.count > 1) {
                     Text(queueTitle).font(.headline).accessibilityAddTraits(.isHeader)
-                    ForEach(session.queue.indices, id: \.self) { index in
-                        let item = session.queue[index]
+                    ForEach(resolvedQueue.indices, id: \.self) { index in
+                        let item = resolvedQueue[index]
                         let title = isLive ? item.name : item.episodeTitle(fallbackNumber: item.episodeNumber ?? index + 1)
                         let current = item.id == currentItem.id
                         Button {
@@ -2218,7 +2251,7 @@ struct IOSPlayerView: View {
             section: session.section,
             item: currentTitle,
             episode: session.section == .series ? item : nil,
-            seasonNumber: session.seasonNumber,
+            seasonNumber: session.section == .series ? seasonNumber(for: item.id) : session.seasonNumber,
             playbackURL: url,
             playbackURLProvider: { target, sec in
                 store.playbackURL(for: target, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
@@ -2834,7 +2867,12 @@ struct IOSPlayerView: View {
                    durationSeconds > 30,
                    appSettings.autoPlayNextEpisode,
                    session.section == .series,
-                   let nextEp = neighbors.next {
+                   let nextEp = WatchHistory.nextUnwatchedEpisode(
+                       after: currentItem.id,
+                       in: resolvedQueue,
+                       entry: userStore.historyEntry(for: historyTitle.id, in: .series),
+                       allowWrap: false
+                   ) {
                     switchItem(nextEp)
                 }
 
@@ -2866,17 +2904,34 @@ struct IOSPlayerView: View {
         selectedSubtitleIndex = subs.firstIndex(where: \.isSelected)
     }
 
+    private func seasonNumber(for episodeID: String) -> String? {
+        if let mapped = episodeSeasonMap[episodeID] { return mapped }
+        if episodeID == session.item.id {
+            return resolvedSeasonNumber ?? session.seasonNumber
+        }
+        return nil
+    }
+
     private func saveProgress(force: Bool) {
         guard !isLive, durationSeconds > 30, (force || currentSeconds > 2) else { return }
         lastProgressSaveAt = Date()
+        let nextAutoEpisode: StreamItem? = session.section == .series
+            ? WatchHistory.nextUnwatchedEpisode(
+                after: currentItem.id,
+                in: resolvedQueue,
+                entry: userStore.historyEntry(for: historyTitle.id, in: .series)
+            )
+            : neighbors.next
+        let nextSeason = nextAutoEpisode.flatMap { seasonNumber(for: $0.id) } ?? seasonNumber(for: currentItem.id)
         userStore.updatePlaybackProgress(
             section: session.section,
             item: historyTitle,
             episode: session.section == .series ? currentItem : nil,
             positionSeconds: currentSeconds,
             durationSeconds: durationSeconds,
-            nextEpisode: neighbors.next,
-            nextSeasonNumber: session.seasonNumber,
+            nextEpisode: nextAutoEpisode,
+            nextSeasonNumber: nextSeason,
+            hasKnownSeriesQueue: session.section != .series || hasFullSeriesQueue,
             playbackURL: urlProvider(currentItem),
             shouldSyncTopShelf: force,
             expectedProviderScopeKey: session.originProviderScopeKey,
@@ -2900,14 +2955,15 @@ struct IOSPlayerView: View {
     }
 
     private func makeHandoffPayload(url: URL) -> HandoffPlaybackPayload {
-        HandoffPlaybackPayload(
+        let resolvedSeason = session.section == .series ? seasonNumber(for: currentItem.id) : session.seasonNumber
+        return HandoffPlaybackPayload(
             item: currentItem,
             section: session.section,
             playbackURLString: url.absoluteString,
             positionSeconds: isLive ? 0 : currentSeconds,
             senderName: UIDevice.current.name,
             seriesTitle: session.parentSeries?.name,
-            seasonNumber: session.seasonNumber.flatMap(Int.init),
+            seasonNumber: resolvedSeason.flatMap(Int.init),
             episodeNumber: currentItem.episodeNumber,
             sentAt: .now,
             seriesItem: session.parentSeries
@@ -2989,7 +3045,8 @@ struct IOSPlayerView: View {
         let title = primaryEntity.name
         let imdb = mediaInfo?.imdbID
         let isEpisode = session.section == .series
-        let season = session.seasonNumber.flatMap(Int.init)
+        let resolvedSeason = isEpisode ? seasonNumber(for: currentItem.id) : session.seasonNumber
+        let season = resolvedSeason.flatMap(Int.init)
         let epNum = currentItem.episodeNumber
         Task.detached(priority: .utility) {
             await TraktScrobbler.scrobble(

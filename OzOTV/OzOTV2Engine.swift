@@ -534,9 +534,25 @@ nonisolated struct NewEpisodeAlert: Identifiable, Codable, Equatable, Hashable, 
     var knownEpisodeCount: Int
     var latestEpisodeCount: Int
     var detectedAt: Date
+    /// Set when this episode is queued in Up Next; the alert then stays until it is played, marked watched or removed.
+    var episodeID: String? = nil
 
     var id: String { seriesID }
     var newCount: Int { max(0, latestEpisodeCount - knownEpisodeCount) }
+
+    /// Whether the queued episode was played, marked watched or removed, possibly on another device.
+    func isResolved(by entry: WatchHistoryEntry?) -> Bool {
+        guard let episodeID else { return false }
+        guard let entry, !entry.hiddenFromContinueWatching, !entry.isEpisodeWatched(episodeID) else { return true }
+        return entry.playableItem.id == episodeID && entry.positionSeconds >= 10
+    }
+
+    /// Stays out of the way while the user is partway through another episode of the same series.
+    func isVisible(with entry: WatchHistoryEntry?) -> Bool {
+        guard let episodeID else { return true }
+        guard !isResolved(by: entry) else { return false }
+        return entry?.playableItem.id == episodeID || entry?.isContinueWatchingCandidate != true
+    }
 }
 
 nonisolated struct HomeUpNext {
@@ -546,9 +562,11 @@ nonisolated struct HomeUpNext {
         var id: String { alert.id }
     }
 
+    /// What the user is watching; stays first and resumable even when its own series gains an episode.
+    let current: WatchHistoryEntry?
     let newEpisodes: [NewEpisode]
     let continueEntries: [WatchHistoryEntry]
-    var isEmpty: Bool { newEpisodes.isEmpty && continueEntries.isEmpty }
+    var isEmpty: Bool { current == nil && newEpisodes.isEmpty && continueEntries.isEmpty }
 
     init(
         alerts: [NewEpisodeAlert],
@@ -556,21 +574,150 @@ nonisolated struct HomeUpNext {
         watchHistory: [WatchHistoryEntry],
         findSeries: (String) -> StreamItem?
     ) {
+        let announcedSeriesIDs = Set(alerts.filter { $0.episodeID != nil }.map(\.seriesID))
+        let current = continueEntries.first { $0.section != .series || !announcedSeriesIDs.contains($0.item.id) }
+        self.current = current
         newEpisodes = alerts.compactMap { alert in
+            if current?.section == .series, current?.item.id == alert.seriesID { return nil }
             let series = findSeries(alert.seriesID)
                 ?? watchHistory.first { $0.section == .series && $0.item.id == alert.seriesID }?.item
             return series.map { NewEpisode(alert: alert, series: $0) }
         }
         let featuredSeriesIDs = Set(newEpisodes.map(\.series.id))
         self.continueEntries = continueEntries.filter {
-            $0.section != .series || !featuredSeriesIDs.contains($0.item.id)
+            guard $0.id != current?.id else { return false }
+            return $0.section != .series || !featuredSeriesIDs.contains($0.item.id)
         }
     }
+}
+
+nonisolated struct SeriesEpisodeCheck: Codable, Equatable, Sendable {
+    var attemptedAt: Date
+    /// Whether the series already counted as watched when its known episode count was recorded.
+    var wasMarkedWatched: Bool?
 }
 
 nonisolated enum NewEpisodeRadarStore {
     private static let countsKey = "ozotv.seriesKnownEpCounts.v1"
     private static let alertsKey = "ozotv.newEpisodeAlerts.v1"
+    private static let checksKey = "ozotv.seriesEpisodeChecks.v1"
+
+    enum Review: Equatable {
+        /// A finished series gained these unwatched episodes.
+        case finishedSeriesHasNew([StreamItem])
+        /// An unfinished or favourited series has `count` episodes the user hasn't seen. `queuedEpisodeID` is set when
+        /// one of them is already next in Up Next.
+        case grew(count: Int, queuedEpisodeID: String?)
+        /// The series was marked watched as a whole, but which episodes that covered isn't recorded yet.
+        case needsWatchedSnapshot
+        case upToDate
+    }
+
+    static func review(
+        entry: WatchHistoryEntry?,
+        isMarkedWatched: Bool,
+        allEpisodes: [StreamItem],
+        knownCount: Int?,
+        check: SeriesEpisodeCheck? = nil,
+        alert: NewEpisodeAlert? = nil
+    ) -> Review {
+        // Removing a series from Up Next covers the episodes it had then, even if this device hasn't counted them yet.
+        let removedAt = entry.flatMap { $0.hiddenFromContinueWatching ? $0.removedAtEpisodeCount : nil }
+        let seenCount = [knownCount, removedAt].compactMap { $0 }.max()
+        let growth = seenCount.map { max(0, allEpisodes.count - $0) } ?? 0
+        let newest = Array(allEpisodes.suffix(growth))
+
+        guard let entry else {
+            guard growth > 0 else { return .upToDate }
+            guard isMarkedWatched else { return .grew(count: growth, queuedEpisodeID: nil) }
+            // With no history left, a count from before the series was marked (perhaps on another device) can't tell
+            // which episodes the user already covered.
+            return check?.wasMarkedWatched == true ? .finishedSeriesHasNew(newest) : .upToDate
+        }
+
+        if entry.manuallyMarkedWatched {
+            guard let covered = entry.markedWatchedEpisodeIDs, allEpisodes.contains(where: { covered.contains($0.id) }) else {
+                return .needsWatchedSnapshot
+            }
+            let added = allEpisodes.filter { !covered.contains($0.id) }
+            return added.isEmpty ? .upToDate : .finishedSeriesHasNew(added)
+        }
+
+        if entry.isCompleted, !entry.hiddenFromContinueWatching, isMarkedWatched || growth > 0 {
+            let unwatched = allEpisodes.filter { !entry.isEpisodeWatched($0.id) }
+            if let last = allEpisodes.firstIndex(where: { $0.id == entry.playableItem.id }) {
+                let later = allEpisodes[(last + 1)...].filter { !entry.isEpisodeWatched($0.id) }
+                if !later.isEmpty { return .finishedSeriesHasNew(later) }
+            }
+            // Added earlier in the list, such as a missing episode or a special. Skip if older history is incomplete.
+            if !unwatched.isEmpty, unwatched.count <= growth { return .finishedSeriesHasNew(unwatched) }
+        }
+
+        guard growth > 0 else { return .upToDate }
+        let current = entry.playableItem.id
+        let currentIsUnstarted = entry.isQueuedNextEpisode && entry.isContinueWatchingCandidate && entry.positionSeconds < 10
+        // Another device may have already started or finished some of the new episodes.
+        var unseen = newest.filter { !entry.isEpisodeWatched($0.id) && ($0.id != current || currentIsUnstarted) }.map(\.id)
+        if currentIsUnstarted, alert?.episodeID == current, !unseen.contains(current) {
+            unseen.append(current) // Announced earlier but not last in the list, e.g. a missing episode the provider added.
+        }
+        guard !unseen.isEmpty else { return .upToDate }
+        return .grew(count: unseen.count, queuedEpisodeID: unseen.contains(current) ? current : nil)
+    }
+
+    /// The newest list wins, plus queued episodes only the older list knew about. History decides which are still pending,
+    /// so an episode played or removed on one device can't be re-announced by another.
+    static func mergeAlerts(
+        local: [NewEpisodeAlert],
+        localUpdatedAt: Date,
+        remote: SyncedCollectionEnvelope<[NewEpisodeAlert]>,
+        history: [WatchHistoryEntry]
+    ) -> SyncedCollectionEnvelope<[NewEpisodeAlert]> {
+        let remoteIsNewer = remote.updatedAt > localUpdatedAt
+        var merged = remoteIsNewer ? remote.value : local
+        let listed = Set(merged.map(\.seriesID))
+        let olderQueued = (remoteIsNewer ? local : remote.value).filter { $0.episodeID != nil }
+        for index in merged.indices where merged[index].episodeID == nil {
+            guard let queued = olderQueued.first(where: { $0.seriesID == merged[index].seriesID }),
+                  !queued.isResolved(by: history.first { $0.section == .series && $0.item.id == queued.seriesID }) else { continue }
+            merged[index].episodeID = queued.episodeID
+        }
+        merged += olderQueued.filter { !listed.contains($0.seriesID) }
+        merged.removeAll { alert in
+            alert.isResolved(by: history.first { $0.section == .series && $0.item.id == alert.seriesID })
+        }
+        return SyncedCollectionEnvelope(updatedAt: max(localUpdatedAt, remote.updatedAt), value: merged)
+    }
+
+    /// Always includes the most recent series and rotates through the rest so older finished series get a turn.
+    /// Ordered by longest wait, so a batch cut short by a provider limit still moves the rotation forward.
+    static func scanBatch(
+        candidateIDs: [String],
+        checks: [String: SeriesEpisodeCheck],
+        limit: Int = 6,
+        alwaysRecent: Int = 2
+    ) -> [String] {
+        func longestWaitFirst(_ ids: [String]) -> [String] {
+            ids.enumerated().sorted { lhs, rhs in
+                let left = checks[lhs.element]?.attemptedAt ?? .distantPast
+                let right = checks[rhs.element]?.attemptedAt ?? .distantPast
+                return left == right ? lhs.offset < rhs.offset : left < right
+            }.map(\.element)
+        }
+        let recent = Array(candidateIDs.prefix(min(alwaysRecent, limit)))
+        let rotating = longestWaitFirst(Array(candidateIDs.dropFirst(recent.count)))
+        return longestWaitFirst(recent + rotating.prefix(limit - recent.count))
+    }
+
+    static func loadChecks(profilePrefix: String = "", defaults: UserDefaults = .standard) -> [String: SeriesEpisodeCheck] {
+        guard let data = defaults.data(forKey: profilePrefix + checksKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: SeriesEpisodeCheck].self, from: data)) ?? [:]
+    }
+
+    static func saveChecks(_ checks: [String: SeriesEpisodeCheck], profilePrefix: String = "", defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(checks) else { return }
+        defaults.set(data, forKey: profilePrefix + checksKey)
+    }
 
     static func loadKnownCounts(profilePrefix: String = "", defaults: UserDefaults = .standard) -> [String: Int] {
         guard let data = defaults.data(forKey: profilePrefix + countsKey),
@@ -601,24 +748,32 @@ nonisolated enum NewEpisodeRadarStore {
     static func clearAll(profilePrefix: String = "", defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: profilePrefix + countsKey)
         defaults.removeObject(forKey: profilePrefix + alertsKey)
+        defaults.removeObject(forKey: profilePrefix + checksKey)
     }
 
     static func evaluate(
         seriesID: String,
         seriesName: String,
         fetchedEpisodeCount: Int,
+        queuedEpisodeID: String? = nil,
         knownCounts: inout [String: Int],
         alerts: inout [NewEpisodeAlert]
     ) -> NewEpisodeAlert? {
         guard fetchedEpisodeCount > 0 else { return nil }
         if let previous = knownCounts[seriesID] {
             if fetchedEpisodeCount > previous {
+                if let existing = alerts.first(where: { $0.seriesID == seriesID }),
+                   existing.latestEpisodeCount == fetchedEpisodeCount,
+                   queuedEpisodeID == nil || existing.episodeID == queuedEpisodeID {
+                    return nil
+                }
                 let alert = NewEpisodeAlert(
                     seriesID: seriesID,
                     seriesName: seriesName,
                     knownEpisodeCount: previous,
                     latestEpisodeCount: fetchedEpisodeCount,
-                    detectedAt: .now
+                    detectedAt: .now,
+                    episodeID: queuedEpisodeID
                 )
                 alerts.removeAll { $0.seriesID == seriesID }
                 alerts.insert(alert, at: 0)

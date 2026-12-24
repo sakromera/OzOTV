@@ -551,13 +551,14 @@ struct IOSSeriesDetailView: View {
     let downloadManager: DownloadManager
     let credentials: ProviderCredentials
     let appSettings: AppSettings
-    let onPlayEpisode: (StreamItem, String, [StreamItem], Double?) -> Void
+    let onPlayEpisode: (StreamItem, String, [StreamItem], [String: String], Double?) -> Void
     var onSelectPerson: (InSightPerson) -> Void = { _ in }
     let onRequirePIN: (@escaping () -> Void) -> Void
 
     @State private var details: SeriesDetails?
     @State private var mediaInfo: MediaInfoDetails?
     @State private var selectedSeason: String = ""
+    @State private var showWatchedEpisodes = false
     @State private var isLoading = true
     @State private var errorMessage: String?
 
@@ -573,10 +574,11 @@ struct IOSSeriesDetailView: View {
     }
 
     private func attemptPlay(_ episode: StreamItem, season: String, queue: [StreamItem], override: Double?) {
+        let seasonMap = details?.episodeSeasonMap ?? [:]
         if isRestricted {
-            onRequirePIN { onPlayEpisode(episode, season, queue, override) }
+            onRequirePIN { onPlayEpisode(episode, season, queue, seasonMap, override) }
         } else {
-            onPlayEpisode(episode, season, queue, override)
+            onPlayEpisode(episode, season, queue, seasonMap, override)
         }
     }
 
@@ -720,183 +722,167 @@ struct IOSSeriesDetailView: View {
                 } else if let errorMessage {
                     Text(errorMessage).foregroundStyle(.orange).padding(.horizontal)
                 } else if !seasons.isEmpty {
+                    let indexedEpisodes = Array(episodesInSeason.enumerated())
+                    let watchedIndexed = indexedEpisodes.filter { savedEntry?.isEpisodeWatched($0.element.id) == true }
+                    let unwatchedIndexed = indexedEpisodes.filter { savedEntry?.isEpisodeWatched($0.element.id) != true }
+                    let watchedCount = watchedIndexed.count
+                    let allSeasonWatched = !episodesInSeason.isEmpty && unwatchedIndexed.isEmpty
+
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(seasons, id: \.self) { season in
+                                let epsInS = details?.episodes[season] ?? []
+                                let doneInS = epsInS.filter { savedEntry?.isEpisodeWatched($0.id) == true }.count
+                                let seasonDone = !epsInS.isEmpty && doneInS == epsInS.count
                                 Button {
                                     selectedSeason = season
+                                    showWatchedEpisodes = false
                                 } label: {
-                                    Text("\(t("Season")) \(season)")
-                                        .font(.subheadline.weight(.semibold))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 8)
-                                        .background(
-                                            selectedSeason == season ? theme.accent : Color.white.opacity(0.10),
-                                            in: Capsule()
-                                        )
-                                        .foregroundStyle(selectedSeason == season ? .black : .white)
+                                    HStack(spacing: 5) {
+                                        Text("\(t("Season")) \(season)")
+                                        if seasonDone {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(selectedSeason == season ? .black : .green)
+                                        } else if doneInS > 0 {
+                                            Text("\(doneInS)/\(epsInS.count)")
+                                                .font(.caption2.weight(.bold))
+                                                .monospacedDigit()
+                                                .opacity(0.8)
+                                        }
+                                    }
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        selectedSeason == season ? theme.accent : Color.white.opacity(0.10),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(selectedSeason == season ? .black : .white)
                                 }
                             }
                         }
                         .padding(.horizontal)
                     }
 
-                    LazyVStack(spacing: 12) {
-                        ForEach(Array(episodesInSeason.enumerated()), id: \.element.id) { epIdx, ep in
-                            let isCurrentSaved = savedEntry?.episode?.id == ep.id
-                            let isCompleted = savedEntry?.isEpisodeWatched(ep.id) == true
-                            let epDownloaded = downloadManager.downloadedItem(section: .series, itemID: ep.id)
-                            let epJob = downloadManager.activeJob(section: .series, itemID: ep.id)
+                    if !episodesInSeason.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 10) {
-                                Button {
-                                    attemptPlay(ep, season: selectedSeason, queue: details?.allEpisodes ?? episodesInSeason, override: nil)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        ZStack(alignment: .bottomLeading) {
-                                            IOSArtworkImage(
-                                                url: ep.artwork ?? series.backdrop ?? series.artwork,
-                                                fallbackURLs: [series.backdrop, series.artwork],
-                                                title: ep.name,
-                                                aspectRatio: 16 / 9
-                                            )
-                                            .frame(width: 132)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Text(
+                                    watchedCount > 0
+                                        ? L10n.format("{1} of {2} watched", watchedCount.formatted(), episodesInSeason.count.formatted(), language: lang)
+                                        : L10n.format("{1} episodes", episodesInSeason.count.formatted(), language: lang)
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(allSeasonWatched ? .green : .secondary)
 
-                                            LinearGradient(
-                                                colors: [.clear, .black.opacity(0.65)],
-                                                startPoint: .center,
-                                                endPoint: .bottom
-                                            )
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                HStack {
-                                                    Text("E\(ep.episodeNumber ?? (epIdx + 1))")
-                                                        .font(.system(size: 10, weight: .heavy))
-                                                        .foregroundStyle(.white)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(.black.opacity(0.75), in: Capsule())
-                                                    Spacer()
-                                                    if isCompleted {
-                                                        Image(systemName: "checkmark.circle.fill")
-                                                            .font(.caption)
-                                                            .foregroundStyle(.green)
-                                                    } else if epDownloaded != nil {
-                                                        Image(systemName: "arrow.down.circle.fill")
-                                                            .font(.caption)
-                                                            .foregroundStyle(.green)
-                                                    }
-                                                }
-                                                if isCurrentSaved, let prog = savedEntry?.progress, prog > 0.02, !isCompleted {
-                                                    ProgressView(value: prog)
-                                                        .tint(theme.accent)
-                                                }
-                                            }
-                                            .padding(6)
-                                        }
-                                        .frame(width: 132, height: 74)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(ep.episodeTitle(fallbackNumber: epIdx + 1))
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.white)
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
-                                            if isCompleted {
-                                                Label(t("Watched"), systemImage: "checkmark.circle.fill")
-                                                    .font(.caption2.weight(.bold))
-                                                    .foregroundStyle(.green)
-                                            } else if let epDownloaded {
-                                                Text("\(t("Offline")) · \(epDownloaded.formattedSize)")
-                                                    .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(.green)
-                                            } else if let epJob {
-                                                let msg: String = switch epJob.state {
-                                                case .queued: t("Queued")
-                                                case .downloading: "\(t("Downloading")) \(Int(epJob.progress * 100))%"
-                                                case .paused: "\(t("Paused")) · \(Int(epJob.progress * 100))%"
-                                                case .failed: t("Download Failed")
-                                                }
-                                                Text(msg)
-                                                    .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(epJob.state == .paused ? .orange : theme.accent)
-                                            } else if let secs = savedEntry?.resumeSeconds(forEpisodeID: ep.id), secs >= 10, !isCompleted {
-                                                Text("\(t("Resume")) · \(PlaybackClock.format(secs))")
-                                                    .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(theme.accent)
-                                            }
-                                        }
-                                        Spacer()
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
+                                Spacer()
 
                                 Button {
-                                    if let epDownloaded {
-                                        downloadManager.deleteDownload(id: epDownloaded.id)
-                                    } else if let epJob {
-                                        switch epJob.state {
-                                        case .failed:
-                                            downloadManager.retryDownload(id: epJob.id)
-                                        case .paused:
-                                            downloadManager.resumeDownload(id: epJob.id)
-                                        case .downloading, .queued:
-                                            downloadManager.pauseDownload(id: epJob.id)
+                                    userStore.setEpisodesWatched(
+                                        series: series,
+                                        episodes: episodesInSeason,
+                                        seasonNumber: selectedSeason,
+                                        watched: !allSeasonWatched,
+                                        allEpisodes: details?.allEpisodes ?? episodesInSeason,
+                                        seasonForEpisode: { details?.seasonNumber(containing: $0.id) },
+                                        playbackURLProvider: { item, sec in
+                                            store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
                                         }
-                                    } else {
-                                        let remote = store.playbackURL(for: ep, section: .series, server: credentials.server, username: credentials.username, password: credentials.password)
-                                        downloadManager.enqueueDownload(
-                                            section: .series,
-                                            item: ep,
-                                            parentSeries: series,
-                                            seasonNumber: selectedSeason,
-                                            url: remote
-                                        )
-                                    }
+                                    )
                                 } label: {
-                                    if epDownloaded != nil {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.title3)
-                                            .foregroundStyle(.green)
-                                    } else if let epJob {
-                                        if case .downloading = epJob.state {
-                                            ZStack {
-                                                Circle().stroke(.white.opacity(0.2), lineWidth: 2.5)
-                                                Circle()
-                                                    .trim(from: 0, to: max(0.05, epJob.progress))
-                                                    .stroke(theme.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                                                    .rotationEffect(.degrees(-90))
-                                                Image(systemName: "pause.fill")
-                                                    .font(.system(size: 8, weight: .bold))
-                                                    .foregroundStyle(.white)
-                                            }
-                                            .frame(width: 24, height: 24)
-                                        } else if epJob.state == .paused {
-                                            Image(systemName: "play.circle.fill")
-                                                .font(.title3)
-                                                .foregroundStyle(.orange)
-                                        } else {
-                                            Image(systemName: "arrow.clockwise.circle")
-                                                .font(.title3)
-                                                .foregroundStyle(.orange)
-                                        }
-                                    } else {
-                                        Image(systemName: "arrow.down.circle")
-                                            .font(.title3)
-                                            .foregroundStyle(.white.opacity(0.75))
-                                    }
+                                    Label(
+                                        t(allSeasonWatched ? "Mark Season Unwatched" : "Mark Season Watched"),
+                                        systemImage: allSeasonWatched ? "eye.slash" : "checkmark.circle"
+                                    )
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(allSeasonWatched ? .secondary : theme.accent)
                                 }
                                 .buttonStyle(.plain)
-                                .frame(width: 34, height: 34)
                             }
-                            .padding(10)
-                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+
+                            if watchedCount > 0 {
+                                GeometryReader { bar in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.white.opacity(0.12))
+                                        Capsule()
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: [.green, theme.accent],
+                                                    startPoint: .leading,
+                                                    endPoint: .trailing
+                                                )
+                                            )
+                                            .frame(width: max(6, bar.size.width * (Double(watchedCount) / Double(episodesInSeason.count))))
+                                    }
+                                }
+                                .frame(height: 4)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+
+                    if !unwatchedIndexed.isEmpty {
+                        if watchedCount > 0 {
+                            Text("\(t("Remaining")) (\(unwatchedIndexed.count))")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(theme.accent)
+                                .padding(.horizontal)
+                        }
+                        LazyVStack(spacing: 12) {
+                            ForEach(unwatchedIndexed, id: \.element.id) { epIdx, ep in
+                                iosEpisodeRow(ep: ep, epIdx: epIdx, dimmed: false)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+
+                    if !watchedIndexed.isEmpty {
+                        if !unwatchedIndexed.isEmpty {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showWatchedEpisodes.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                    Text("\(t("Watched Episodes")) (\(watchedIndexed.count))")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    Image(systemName: showWatchedEpisodes ? "chevron.up" : "chevron.down")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.green)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(Color.green.opacity(0.28), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal)
+
+                            if showWatchedEpisodes {
+                                LazyVStack(spacing: 12) {
+                                    ForEach(watchedIndexed, id: \.element.id) { epIdx, ep in
+                                        iosEpisodeRow(ep: ep, epIdx: epIdx, dimmed: true)
+                                    }
+                                }
+                                .padding(.horizontal)
+                            }
+                        } else {
+                            LazyVStack(spacing: 12) {
+                                ForEach(watchedIndexed, id: \.element.id) { epIdx, ep in
+                                    iosEpisodeRow(ep: ep, epIdx: epIdx, dimmed: false)
+                                }
+                            }
+                            .padding(.horizontal)
                         }
                     }
-                    .padding(.horizontal)
                 }
 
                 let creditedPeople = InSightEngine.extractPeople(from: mediaInfo)
@@ -994,12 +980,8 @@ struct IOSSeriesDetailView: View {
                 )
                 loadedDetails = loaded
                 details = loaded
-                userStore.acknowledgeSeriesEpisodes(seriesID: series.id, latestCount: loaded.allEpisodes.count)
-                if let savedSeason = savedEntry?.seasonNumber, loaded.seasons.contains(savedSeason) {
-                    selectedSeason = savedSeason
-                } else {
-                    selectedSeason = loaded.seasons.first ?? ""
-                }
+                userStore.reviewSeriesEpisodes(series: series, details: loaded, isOpened: true)
+                selectedSeason = loaded.firstUnwatchedSeason(for: savedEntry) ?? loaded.seasons.first ?? ""
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -1012,6 +994,223 @@ struct IOSSeriesDetailView: View {
                 username: credentials.username,
                 password: credentials.password
             )
+        }
+    }
+
+    @ViewBuilder
+    private func iosEpisodeRow(ep: StreamItem, epIdx: Int, dimmed: Bool) -> some View {
+        let isCurrentSaved = savedEntry?.episode?.id == ep.id
+        let isCompleted = savedEntry?.isEpisodeWatched(ep.id) == true
+        let epDownloaded = downloadManager.downloadedItem(section: .series, itemID: ep.id)
+        let epJob = downloadManager.activeJob(section: .series, itemID: ep.id)
+        HStack(spacing: 10) {
+            Button {
+                attemptPlay(ep, season: selectedSeason, queue: details?.allEpisodes ?? episodesInSeason, override: nil)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack(alignment: .bottomLeading) {
+                        IOSArtworkImage(
+                            url: ep.artwork ?? series.backdrop ?? series.artwork,
+                            fallbackURLs: [series.backdrop, series.artwork],
+                            title: ep.name,
+                            aspectRatio: 16 / 9
+                        )
+                        .frame(width: 132)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.65)],
+                            startPoint: .center,
+                            endPoint: .bottom
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("E\(ep.episodeNumber ?? (epIdx + 1))")
+                                    .font(.system(size: 10, weight: .heavy))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.black.opacity(0.75), in: Capsule())
+                                Spacer()
+                                if isCompleted {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                } else if epDownloaded != nil {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            if isCurrentSaved, let prog = savedEntry?.progress, prog > 0.02, !isCompleted {
+                                ProgressView(value: prog)
+                                    .tint(theme.accent)
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .frame(width: 132, height: 74)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(ep.episodeTitle(fallbackNumber: epIdx + 1))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        if isCompleted {
+                            Label(t("Watched"), systemImage: "checkmark.circle.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.green)
+                        } else if let epDownloaded {
+                            Text("\(t("Offline")) · \(epDownloaded.formattedSize)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                        } else if let epJob {
+                            let msg: String = switch epJob.state {
+                            case .queued: t("Queued")
+                            case .downloading: "\(t("Downloading")) \(Int(epJob.progress * 100))%"
+                            case .paused: "\(t("Paused")) · \(Int(epJob.progress * 100))%"
+                            case .failed: t("Download Failed")
+                            }
+                            Text(msg)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(epJob.state == .paused ? .orange : theme.accent)
+                        } else if let secs = savedEntry?.resumeSeconds(forEpisodeID: ep.id), secs >= 10, !isCompleted {
+                            Text("\(t("Resume")) · \(PlaybackClock.format(secs))")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(theme.accent)
+                        }
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                userStore.setEpisodeWatched(
+                    series: series,
+                    episode: ep,
+                    seasonNumber: selectedSeason,
+                    watched: !isCompleted,
+                    allEpisodes: details?.allEpisodes ?? episodesInSeason,
+                    seasonForEpisode: { details?.seasonNumber(containing: $0.id) },
+                    playbackURLProvider: { item, sec in
+                        store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                    }
+                )
+            } label: {
+                Image(systemName: isCompleted ? "checkmark.circle.fill" : "checkmark.circle")
+                    .font(.title3)
+                    .foregroundStyle(isCompleted ? .green : .white.opacity(0.65))
+            }
+            .buttonStyle(.plain)
+            .frame(width: 34, height: 34)
+            .accessibilityLabel(t(isCompleted ? "Mark as Unwatched" : "Mark as Watched"))
+
+            Button {
+                if let epDownloaded {
+                    downloadManager.deleteDownload(id: epDownloaded.id)
+                } else if let epJob {
+                    switch epJob.state {
+                    case .failed:
+                        downloadManager.retryDownload(id: epJob.id)
+                    case .paused:
+                        downloadManager.resumeDownload(id: epJob.id)
+                    case .downloading, .queued:
+                        downloadManager.pauseDownload(id: epJob.id)
+                    }
+                } else {
+                    let remote = store.playbackURL(for: ep, section: .series, server: credentials.server, username: credentials.username, password: credentials.password)
+                    downloadManager.enqueueDownload(
+                        section: .series,
+                        item: ep,
+                        parentSeries: series,
+                        seasonNumber: selectedSeason,
+                        url: remote
+                    )
+                }
+            } label: {
+                if epDownloaded != nil {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.green)
+                } else if let epJob {
+                    if case .downloading = epJob.state {
+                        ZStack {
+                            Circle().stroke(.white.opacity(0.2), lineWidth: 2.5)
+                            Circle()
+                                .trim(from: 0, to: max(0.05, epJob.progress))
+                                .stroke(theme.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                            Image(systemName: "pause.fill")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(width: 24, height: 24)
+                    } else if epJob.state == .paused {
+                        Image(systemName: "play.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.orange)
+                    } else {
+                        Image(systemName: "arrow.clockwise.circle")
+                            .font(.title3)
+                            .foregroundStyle(.orange)
+                    }
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.title3)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+            }
+            .buttonStyle(.plain)
+            .frame(width: 34, height: 34)
+        }
+        .padding(10)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+        .opacity(dimmed ? 0.72 : 1.0)
+        .contextMenu {
+            Button {
+                userStore.setEpisodeWatched(
+                    series: series,
+                    episode: ep,
+                    seasonNumber: selectedSeason,
+                    watched: !isCompleted,
+                    allEpisodes: details?.allEpisodes ?? episodesInSeason,
+                    seasonForEpisode: { details?.seasonNumber(containing: $0.id) },
+                    playbackURLProvider: { item, sec in
+                        store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                    }
+                )
+            } label: {
+                Label(
+                    t(isCompleted ? "Mark as Unwatched" : "Mark as Watched"),
+                    systemImage: isCompleted ? "eye.slash" : "checkmark.circle"
+                )
+            }
+            if epIdx > 0 {
+                let upToHere = Array(episodesInSeason.prefix(epIdx + 1))
+                if upToHere.contains(where: { savedEntry?.isEpisodeWatched($0.id) != true }) {
+                    Button {
+                        userStore.setEpisodesWatched(
+                            series: series,
+                            episodes: upToHere,
+                            seasonNumber: selectedSeason,
+                            watched: true,
+                            allEpisodes: details?.allEpisodes ?? episodesInSeason,
+                            seasonForEpisode: { details?.seasonNumber(containing: $0.id) },
+                            playbackURLProvider: { item, sec in
+                                store.playbackURL(for: item, section: sec, server: credentials.server, username: credentials.username, password: credentials.password)
+                            }
+                        )
+                    } label: {
+                        Label(t("Mark Episode & Previous as Watched"), systemImage: "checkmark.circle.badge.plus")
+                    }
+                }
+            }
         }
     }
 }
