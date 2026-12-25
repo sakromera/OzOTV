@@ -26,18 +26,19 @@ internal object PlaybackSourcePolicy {
     private fun isHlsUrl(url: String?): Boolean =
         url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.endsWith(".m3u8", ignoreCase = true) == true
 
-    data class Failure(val message: String, val retryable: Boolean)
+    /** [message] is an English key for translation. */
+    data class Failure(val message: String, val retryable: Boolean, val httpStatus: Int? = null)
 
     fun failure(httpStatus: Int?, invalidFormat: Boolean): Failure = when {
         httpStatus == 401 || httpStatus == 403 ->
-            Failure("The provider denied access to this stream (HTTP $httpStatus). Check your account or try another channel.", false)
+            Failure(/* l10n */ "The provider denied access to this stream. Check your account or try another channel.", false, httpStatus)
         httpStatus == 404 || httpStatus == 410 ->
-            Failure("This stream is no longer available from the provider (HTTP $httpStatus).", false)
+            Failure(/* l10n */ "This stream is no longer available from the provider.", false, httpStatus)
         httpStatus != null ->
-            Failure("The provider could not load this stream (HTTP $httpStatus).", httpStatus == 408 || httpStatus == 429 || httpStatus in 500..599)
+            Failure(/* l10n */ "The provider could not load this stream.", httpStatus == 408 || httpStatus == 429 || httpStatus in 500..599, httpStatus)
         invalidFormat ->
-            Failure("The provider response could not be played as video or live audio. Try another channel.", false)
+            Failure(/* l10n */ "The provider response could not be played as video or live audio. Try another channel.", false)
         else ->
-            Failure("Could not load the stream. Check the connection and try again.", true)
+            Failure(/* l10n */ "Could not load the stream. Check the connection and try again.", true)
     }
 }

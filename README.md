@@ -112,9 +112,11 @@ Coverage is reported for the shared Swift sources compiled by the suite. SwiftUI
 
 ## OzOTV for Android (Phone, Tablet, Android TV & Car Infotainment)
 
-`OzOTVAndroid/` is a native Kotlin + Jetpack Compose + Media3 (ExoPlayer) universal Android app (`minSdk 26`, `targetSdk 34`) supporting Android phones, tablets, Android TV / Google TV (`LEANBACK_LAUNCHER` + D-pad focus & remote controls), and car head units like BYD DiLink (auto-detecting Car Mode for Parked Safety Gate, Charging Stop Timer, and Audio-Only Drive Mode, configurable in Settings). It includes Xtream Codes & M3U playlist support, built-in legal Demo Streams, Phone QR Wi-Fi pairing, Family & Kids profiles with PIN protection, and Low Data Mode.
+`OzOTVAndroid/` is a native Kotlin + Jetpack Compose + Media3 (ExoPlayer) universal Android app (`minSdk 26`, `targetSdk 36`) supporting Android phones, tablets, Android TV / Google TV (`LEANBACK_LAUNCHER` + D-pad focus & remote controls), and car head units like BYD DiLink (auto-detecting Car Mode for Parked Safety Gate, Charging Stop Timer, and Audio-Only Drive Mode, configurable in Settings). It includes Xtream Codes & M3U playlist support, built-in legal Demo Streams, Phone QR Wi-Fi pairing, Family & Kids profiles with PIN protection, and Low Data Mode. It shares most features with the Apple apps: Up Next with new episodes, downloads, Discover, TV guide with catch-up and reminders, channel lists, subtitle search, Trakt, and six languages.
 
-- **BYD video safety:** Video and automatic Picture in Picture are available only in verified Park. DiLink 5 reports gear through a BYD-authorized read-only interface. Without that permission or a current gear reading, OzOTV keeps video off. **Automatic audio-only while driving** keeps audio playing; turning it off pauses playback instead.
+- **BYD video safety:** Video and automatic Picture in Picture are available only in verified Park. DiLink 5 reports gear through a BYD-authorized read-only interface. Where BYD withholds it, OzOTV asks the companion OzO Assist app, which answers only apps signed with OzOTV's release key. Without a gear reading from the last 0.75 seconds, OzOTV keeps video off. **Automatic audio-only while driving** keeps audio playing; turning it off pauses playback instead.
+- **Sync with iPhone and Apple TV:** The Android app exchanges profiles, Up Next, watched episodes, favourites, lists, and settings with Apple devices that have OzOTV open on the same Wi-Fi and use the same provider. It doesn't use iCloud. Wi-Fi sync, including between Apple devices, is encrypted with a key made from the provider sign-in. Devices running a version without this encryption don't sync over Wi-Fi with newer ones until they're updated. `OzOTVAndroid/scripts/check_sync_with_apple.sh` checks the format against the Apple code; run it after changing either side.
+- **Translations:** Android reuses the Apple translations. After adding text, add missing entries to `OzOTVAndroid/l10n/android_strings.json` and run `python3 OzOTVAndroid/scripts/generate_l10n.py`.
 - **Live playback:** If an unrecognized live response may be HLS, OzOTV tries it once with the HLS player. Provider refusals such as HTTP 403 are reported separately.
 
 ```bash
@@ -122,5 +124,5 @@ cd OzOTVAndroid
 ./gradlew testDebugUnitTest assembleRelease
 ```
 
-The signed APK is generated at `OzOTVAndroid/app/build/outputs/apk/release/OzOTV-Android-v1.0.0-release.apk`.
+The signed APK is generated at `OzOTVAndroid/app/build/outputs/apk/release/OzOTV-Android-v<version>-release.apk`.
 

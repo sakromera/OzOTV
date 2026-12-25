@@ -1,5 +1,6 @@
 package com.ozotv.byd
 
+import com.ozotv.byd.l10n.L10n
 import android.app.Application
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -8,6 +9,11 @@ import coil.memory.MemoryCache
 import com.ozotv.byd.data.XtreamClient
 
 class OzOTVBydApp : Application(), ImageLoaderFactory {
+    override fun onCreate() {
+        super.onCreate()
+        L10n.load(this)
+    }
+
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .okHttpClient {

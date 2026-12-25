@@ -1,5 +1,6 @@
 package com.ozotv.byd.ui.screens
 
+import com.ozotv.byd.l10n.tr
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -90,12 +91,12 @@ fun SearchScreen(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
             singleLine = true,
-            placeholder = { Text("Search channels, movies, series, or genres...") },
+            placeholder = { Text(tr("Search channels, movies, series, or genres...")) },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = palette.accent) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
                     IconButton(onClick = { query = "" }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = palette.textSecondary)
+                        Icon(Icons.Rounded.Close, contentDescription = tr("Clear"), tint = palette.textSecondary)
                     }
                 }
             },
@@ -112,9 +113,9 @@ fun SearchScreen(
         Spacer(Modifier.height(14.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            CarChip(label = "All Titles", selected = scope == null, onClick = { scope = null })
+            CarChip(label = tr("All Titles"), selected = scope == null, onClick = { scope = null })
             LibrarySection.entries.forEach { sec ->
-                CarChip(label = sec.label, selected = scope == sec, onClick = { scope = sec })
+                CarChip(label = tr(sec.label), selected = scope == sec, onClick = { scope = sec })
             }
         }
 
@@ -122,7 +123,7 @@ fun SearchScreen(
 
         if (results.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("No matching titles found for \"$query\"", style = MaterialTheme.typography.titleLarge, color = palette.textSecondary)
+                Text(tr("No matching titles found for “{1}”", query), style = MaterialTheme.typography.titleLarge, color = palette.textSecondary)
             }
         } else {
             LazyVerticalGrid(
@@ -137,7 +138,7 @@ fun SearchScreen(
                         item = item,
                         section = sec,
                         width = 240.dp,
-                        badge = sec.label.uppercase(),
+                        badge = tr(sec.label).uppercase(),
                         onClick = {
                             when (sec) {
                                 LibrarySection.LIVE -> viewModel.startPlayback(sec, item)

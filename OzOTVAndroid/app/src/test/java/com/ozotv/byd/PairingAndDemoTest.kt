@@ -94,6 +94,27 @@ class PairingAndDemoTest {
     }
 
     @Test
+    fun kidsNeverSeeUnsafeTitlesFromSyncedLists() {
+        val category = com.ozotv.byd.model.ProviderCategory("1", "Cartoons")
+        fun movie(id: String, name: String, categoryId: String) = com.ozotv.byd.model.StreamItem(id = id, name = name, categoryId = categoryId)
+        val movies = listOf(movie("1", "Fun", "1"), movie("2", "XXX Night", "1"), movie("3", "Elsewhere", "9"))
+        val section = com.ozotv.byd.model.LibrarySection.MOVIES
+        val adult = OzOTVUiState(
+            categories = mapOf(section to listOf(category)),
+            profileData = com.ozotv.byd.model.ProfileDataBundle(
+                favourites = movies.map { com.ozotv.byd.model.SavedItemEntry(it.entryId(section), section, it) },
+                watchHistory = movies.fold(emptyList<com.ozotv.byd.model.WatchHistoryEntry>()) { all, item -> com.ozotv.byd.model.WatchHistory.recordStart(all, section, item) }
+                    .map { it.copy(positionMs = 60_000L, durationMs = 600_000L) }
+            )
+        )
+        val kids = adult.copy(activeProfile = com.ozotv.byd.model.UserProfile("k", "Kid", isKids = true))
+        assertEquals(3, adult.visibleFavourites.size)
+        assertEquals(listOf("1"), kids.visibleFavourites.map { it.item.id })
+        assertEquals("1", kids.upNext().current?.item?.id)
+        assertTrue(kids.upNext().others.isEmpty())
+    }
+
+    @Test
     fun videoRequiresVerifiedParkAndDriveAudioCanBeTurnedOff() {
         val car = OzOTVUiState(isCarHardware = true, parkedConfirmed = true, settings = AppSettings(carModeEnabled = false))
         assertEquals(VehiclePlaybackMode.AUDIO_ONLY, car.vehiclePlaybackMode)
@@ -101,6 +122,9 @@ class PairingAndDemoTest {
         val parked = car.copy(vehicleGear = VehicleGear.fromDiLink5(1))
         assertEquals(VehiclePlaybackMode.VIDEO, parked.vehiclePlaybackMode)
         val drive = parked.copy(vehicleGear = VehicleGear.fromDiLink5(4))
+        assertEquals(VehicleGear.PARK, VehicleGear.fromAssist("P"))
+        for (gear in listOf("R", "N", "D")) assertEquals(VehicleGear.NOT_PARKED, VehicleGear.fromAssist(gear))
+        for (gear in listOf("UNKNOWN", "p", "", null)) assertEquals(VehicleGear.UNKNOWN, VehicleGear.fromAssist(gear))
         assertEquals(VehiclePlaybackMode.AUDIO_ONLY, drive.vehiclePlaybackMode)
         val audioOff = drive.copy(settings = drive.settings.copy(automaticDriveAudio = false))
         assertEquals(VehiclePlaybackMode.PAUSED, audioOff.vehiclePlaybackMode)

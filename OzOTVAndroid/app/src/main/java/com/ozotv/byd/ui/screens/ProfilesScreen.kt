@@ -1,5 +1,8 @@
 package com.ozotv.byd.ui.screens
 
+import com.ozotv.byd.l10n.LocalLanguage
+import com.ozotv.byd.l10n.L10n
+import com.ozotv.byd.l10n.tr
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -44,6 +47,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.ozotv.byd.model.UserProfile
+import com.ozotv.byd.sync.SyncBundle
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material3.IconButton
 import com.ozotv.byd.state.OzOTVUiState
 import com.ozotv.byd.state.OzOTVViewModel
 import com.ozotv.byd.ui.components.CarPrimaryButton
@@ -54,8 +60,10 @@ fun ProfilesScreen(
     state: OzOTVUiState,
     viewModel: OzOTVViewModel
 ) {
+    val language = LocalLanguage.current
     val palette = LocalOzPalette.current
     var pendingExitTarget by remember { mutableStateOf<UserProfile?>(null) }
+    var pendingDelete by remember { mutableStateOf<UserProfile?>(null) }
     var pinInput by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
     var newName by remember { mutableStateOf("") }
@@ -68,9 +76,9 @@ fun ProfilesScreen(
     ) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Family & Kids Profiles", style = MaterialTheme.typography.headlineMedium, color = palette.textPrimary)
+                Text(tr("Family & Kids Profiles"), style = MaterialTheme.typography.headlineMedium, color = palette.textPrimary)
                 Text(
-                    "Each profile keeps its own Continue Watching, Favourites, and Watch Later. Exiting Kids Mode requires your 4-digit Parental PIN (default: 0000).",
+                    tr("Each profile keeps its own Continue Watching, Favourites, and Watch Later. Exiting Kids Mode requires your 4-digit Parental PIN (default: 0000)."),
                     style = MaterialTheme.typography.bodyLarge,
                     color = palette.textSecondary
                 )
@@ -126,15 +134,20 @@ fun ProfilesScreen(
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Text(profile.name, style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
                                         Text(
-                                            text = if (profile.isKids) "Kids Mode · Filtered" else "Full Access",
+                                            text = if (profile.isKids) tr("Kids Mode · Filtered") else tr("Full Access"),
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = if (profile.isKids) palette.warning else palette.textSecondary
                                         )
                                     }
+                                    if (!isSelected && !state.activeProfile.isKids && profile.id != SyncBundle.MAIN_PROFILE) {
+                                        IconButton(onClick = { pendingDelete = profile }) {
+                                            Icon(Icons.Rounded.Delete, contentDescription = tr("Delete {1}", profile.name), tint = palette.textSecondary)
+                                        }
+                                    }
                                     if (isSelected) {
-                                        Icon(Icons.Rounded.CheckCircle, contentDescription = "Active", tint = palette.accent)
+                                        Icon(Icons.Rounded.CheckCircle, contentDescription = tr("Active"), tint = palette.accent)
                                     } else if (state.activeProfile.isKids && !profile.isKids) {
-                                        Icon(Icons.Rounded.Lock, contentDescription = "PIN protected", tint = palette.textSecondary)
+                                        Icon(Icons.Rounded.Lock, contentDescription = tr("PIN protected"), tint = palette.textSecondary)
                                     }
                                 }
                             }
@@ -159,11 +172,11 @@ fun ProfilesScreen(
                         modifier = Modifier.padding(22.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text("Add Passenger Profile", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
+                        Text(tr("Add Passenger Profile"), style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
                         OutlinedTextField(
                             value = newName,
                             onValueChange = { newName = it },
-                            label = { Text("Profile Name (e.g. Rear Seat Kids)") },
+                            label = { Text(tr("Profile Name (e.g. Rear Seat Kids)")) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -173,9 +186,9 @@ fun ProfilesScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column {
-                                Text("Kids Mode", style = MaterialTheme.typography.titleMedium)
+                                Text(tr("Kids Mode"), style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "Hide mature/adult categories & require PIN to switch out",
+                                    tr("Hide mature/adult categories & require PIN to switch out"),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = palette.textSecondary
                                 )
@@ -183,7 +196,7 @@ fun ProfilesScreen(
                             Switch(checked = newIsKids, onCheckedChange = { newIsKids = it })
                         }
                         CarPrimaryButton(
-                            text = "Create Profile",
+                            text = tr("Create Profile"),
                             icon = Icons.Rounded.Add,
                             enabled = newName.trim().isNotEmpty(),
                             onClick = {
@@ -198,19 +211,34 @@ fun ProfilesScreen(
         }
     }
 
+    pendingDelete?.let { profile ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = palette.surface,
+            title = { Text(tr("Delete {1}?", profile.name), fontWeight = FontWeight.Bold) },
+            text = { Text(tr("Its watch history, favourites and Watch Later are removed here and on devices you sync with.")) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.deleteUserProfile(profile.id); pendingDelete = null }) {
+                    Text(tr("Delete"), color = palette.danger, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text(tr("Cancel")) } }
+        )
+    }
+
     val target = pendingExitTarget
     if (target != null) {
         AlertDialog(
             onDismissRequest = { pendingExitTarget = null },
             containerColor = palette.surface,
-            title = { Text("Exit Kids Mode", fontWeight = FontWeight.Bold) },
+            title = { Text(tr("Exit Kids Mode"), fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Enter your 4-digit Parental PIN to switch to ${target.name}.")
+                    Text(tr("Enter your 4-digit Parental PIN to switch to {1}.", target.name))
                     OutlinedTextField(
                         value = pinInput,
                         onValueChange = { pinInput = it.filter(Char::isDigit).take(4) },
-                        label = { Text("4-Digit PIN") },
+                        label = { Text(tr("4-Digit PIN")) },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation()
                     )
@@ -225,16 +253,16 @@ fun ProfilesScreen(
                         if (viewModel.switchProfile(target, pinInput)) {
                             pendingExitTarget = null
                         } else {
-                            pinError = "Incorrect PIN (default is 0000)"
+                            pinError = L10n.text("Incorrect PIN (default is 0000)", language)
                         }
                     }
                 ) {
-                    Text("Unlock", color = palette.accent, fontWeight = FontWeight.Bold)
+                    Text(tr("Unlock"), color = palette.accent, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingExitTarget = null }) {
-                    Text("Cancel")
+                    Text(tr("Cancel"))
                 }
             }
         )

@@ -1,6 +1,8 @@
 package com.ozotv.byd.model
 
+import com.ozotv.byd.discover.TasteProfile
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Serializable
@@ -25,7 +27,9 @@ data class ProviderProfile(
     val server: String = "",
     val username: String = "",
     val password: String = "",
-    val m3uUrl: String = ""
+    val m3uUrl: String = "",
+    /** The user's own XMLTV guide; empty to use the provider's. */
+    val guideUrl: String = ""
 ) {
     val accountKey: String
         get() = when (sourceType) {
@@ -131,7 +135,10 @@ data class StreamItem(
     val releaseYear: Int? = null,
     val genreText: String? = null,
     val epgChannelId: String? = null,
-    val tvArchive: Boolean = false
+    val tvArchive: Boolean = false,
+    val tvArchiveDays: Int? = null,
+    /** How this channel's playlist says to build a catch-up link. */
+    val catchupSource: String? = null
 ) {
     fun entryId(section: LibrarySection): String = "${section.name}-$id"
 
@@ -176,7 +183,11 @@ data class SeriesDetails(
     val artwork: String? = null,
     val backdrop: String? = null,
     val seasons: List<SeasonBundle> = emptyList()
-)
+) {
+    val allEpisodes: List<StreamItem> get() = seasons.sortedBy { it.seasonNumber }.flatMap { it.episodes }
+    val seasonByEpisodeId: Map<String, Int>
+        get() = seasons.flatMap { season -> season.episodes.map { it.id to season.seasonNumber } }.toMap()
+}
 
 @Serializable
 data class EpgProgram(
@@ -205,29 +216,6 @@ data class AccountInfo(
 )
 
 @Serializable
-data class WatchHistoryEntry(
-    val entryId: String,
-    val section: LibrarySection,
-    val item: StreamItem,
-    val positionMs: Long,
-    val durationMs: Long,
-    val updatedAtMs: Long = System.currentTimeMillis(),
-    val seriesId: String? = null,
-    val seriesName: String? = null,
-    val seasonNumber: Int? = null,
-    val completedEpisodeIds: Set<String> = emptySet()
-) {
-    val progressFraction: Float
-        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-
-    val isNearlyComplete: Boolean
-        get() = durationMs >= 60_000L && progressFraction >= 0.90f
-
-    fun isEpisodeWatched(episodeId: String): Boolean =
-        completedEpisodeIds.contains(episodeId) || (item.id == episodeId && isNearlyComplete)
-}
-
-@Serializable
 data class SavedItemEntry(
     val entryId: String,
     val section: LibrarySection,
@@ -240,7 +228,11 @@ data class UserProfile(
     val id: String,
     val name: String,
     val isKids: Boolean = false,
-    val avatarColorHex: Long = 0xFF00BCD4L
+    val avatarColorHex: Long = 0xFF00BCD4L,
+    // Kept from the iPhone and Apple TV apps so syncing doesn't change how the profile looks there.
+    val avatarSymbol: String? = null,
+    val accentTheme: String? = null,
+    val maxRating: String? = null
 )
 
 @Serializable
@@ -267,6 +259,12 @@ enum class VehicleGear {
             2, 3, 4 -> NOT_PARKED
             else -> UNKNOWN
         }
+
+        internal fun fromAssist(value: String?): VehicleGear = when (value) {
+            "P" -> PARK
+            "R", "N", "D" -> NOT_PARKED
+            else -> UNKNOWN
+        }
     }
 }
 
@@ -274,6 +272,8 @@ enum class VehiclePlaybackMode { VIDEO, AUDIO_ONLY, PAUSED }
 
 @Serializable
 data class AppSettings(
+    /** "system" or one of [com.ozotv.byd.l10n.L10n.languages]. */
+    val appLanguage: String = "system",
     val theme: OzAccentTheme = OzAccentTheme.CYAN,
     val lowDataMode: LowDataMode = LowDataMode.AUTO,
     val autoPlayNextEpisode: Boolean = true,
@@ -291,20 +291,81 @@ data class AppSettings(
     val preferredSubtitleLanguage: String = "off",
     /** "small", "medium", or "large". */
     val subtitleSize: String = "medium",
-    /** "home", "live", "movies", or "series". */
-    val startScreen: String = "home"
+    /** "white", "yellow" or "cyan". */
+    val subtitleColor: String = "white",
+    /** 0 (none) to 255 (solid). */
+    val subtitleBackground: Int = 128,
+    /** One of [START_SCREENS]. */
+    val startScreen: String = "home",
+    val deviceSyncEnabled: Boolean = true,
+    val downloadOnMobileData: Boolean = false,
+    val showDiscover: Boolean = false
 ) {
     companion object {
         const val DEFAULT_PARENTAL_PIN = "0000"
+        val START_SCREENS = setOf("home", "live", "movies", "series", "favourites", "lastChannel")
         val LIVE_BUFFER_PRESETS_MS: List<Int> = listOf(600, 1500, 3000, 5000)
     }
 }
 
 @Serializable
+data class ChannelList(val id: String, val name: String, val channelIds: List<String> = emptyList(), val updatedAtMs: Long = 0L)
+
+@Serializable
 data class ProfileDataBundle(
     val watchHistory: List<WatchHistoryEntry> = emptyList(),
     val favourites: List<SavedItemEntry> = emptyList(),
-    val watchLater: List<SavedItemEntry> = emptyList()
+    val watchLater: List<SavedItemEntry> = emptyList(),
+    /** When the user last changed favourites; 0 if they never did since this was tracked. */
+    val favouritesUpdatedAtMs: Long = 0L,
+    val watchLaterUpdatedAtMs: Long = 0L,
+    /** Channel ID to when it was last watched. */
+    val recentChannelsMs: Map<String, Long> = emptyMap(),
+    /** True once this profile has been exchanged with another device. */
+    val isSyncedProfile: Boolean = false,
+    val historyClearedAtMs: Long? = null,
+    /** Titles removed from history, with when, so another device's older copy can't bring them back. */
+    val historyDeletedAtMs: Map<String, Long> = emptyMap(),
+    /** Entry IDs of finished movies and series. */
+    val watchedIds: Set<String> = emptySet(),
+    /** Entry IDs the user asked not to see again. */
+    val dismissedIds: Set<String> = emptySet(),
+    val channelLists: List<ChannelList> = emptyList(),
+    val channelListsUpdatedAtMs: Long = 0L,
+    /** Category keys such as "LIVE-12". */
+    val hiddenCategories: Set<String> = emptySet(),
+    val hiddenCategoriesUpdatedAtMs: Long = 0L,
+    val pinnedCategories: Set<String> = emptySet(),
+    val pinnedCategoriesUpdatedAtMs: Long = 0L,
+    val taste: TasteProfile = TasteProfile(),
+    val newEpisodeAlerts: List<NewEpisodeAlert> = emptyList(),
+    val newEpisodeAlertsUpdatedAtMs: Long = 0L,
+    val knownEpisodeCounts: Map<String, Int> = emptyMap(),
+    val episodeChecks: Map<String, SeriesEpisodeCheck> = emptyMap()
+) {
+    val isInUse: Boolean get() = isSyncedProfile || watchHistory.isNotEmpty() || favourites.isNotEmpty() || watchLater.isNotEmpty()
+
+    /** Most recent first. */
+    val recentChannelIds: List<String> get() = recentChannelsMs.entries.sortedByDescending { it.value }.map { it.key }
+
+    companion object {
+        fun trimmedRecent(channels: Map<String, Long>): Map<String, Long> =
+            if (channels.size <= 30) channels else channels.entries.sortedByDescending { it.value }.take(30).associate { it.key to it.value }
+    }
+}
+
+/** What syncing with the user's other devices needs to remember between runs. */
+@Serializable
+data class SyncMemory(
+    val deviceId: String = "",
+    val profilesUpdatedAtMs: Long = 0L,
+    val settingsUpdatedAtMs: Long = 0L,
+    val sharedSettings: JsonObject? = null,
+    val deletedProfiles: JsonObject = JsonObject(emptyMap()),
+    val lastSyncedAtMs: Long = 0L,
+    val lastPeerName: String? = null,
+    /** IDs of devices the user has synced with by hand. Only these get data automatically. */
+    val knownPeers: Set<String> = emptySet()
 )
 
 @Serializable
@@ -316,8 +377,17 @@ data class CachedLibrarySnapshot(
     val series: List<StreamItem>,
     val liveCategories: List<ProviderCategory>,
     val movieCategories: List<ProviderCategory>,
-    val seriesCategories: List<ProviderCategory>
-)
+    val seriesCategories: List<ProviderCategory>,
+    val guideUrl: String? = null,
+    /** 1 for playlists saved before their channel IDs matched the Apple apps. */
+    val idVersion: Int = 1
+) {
+    fun hasCurrentIds(sourceType: ProviderSourceType) = sourceType != ProviderSourceType.M3U || idVersion >= ID_VERSION
+
+    companion object {
+        const val ID_VERSION = 2
+    }
+}
 
 data class PlaybackRequest(
     val section: LibrarySection,
@@ -328,12 +398,31 @@ data class PlaybackRequest(
     val seriesName: String? = null,
     val seasonNumber: Int? = null,
     val episodeQueue: List<StreamItem> = emptyList(),
+    val series: StreamItem? = null,
+    val seasonByEpisodeId: Map<String, Int> = emptyMap(),
+    /** False while [episodeQueue] may be missing episodes, so finishing it can't mark the whole series watched. */
+    val hasFullSeriesQueue: Boolean = false,
     val lowDataLabel: String? = null,
     val usedLowDataSibling: Boolean = false,
     val providerAccountKey: String = "",
     val profileId: String = "",
-    val liveHlsFallbackUrl: String? = null
-)
+    val liveHlsFallbackUrl: String? = null,
+    /** Plays a downloaded file, so no connection is used. */
+    val isOffline: Boolean = false,
+    /** The programme being watched after it aired. */
+    val catchUp: EpgProgram? = null
+) {
+    /** False when the queue only holds downloads and [next] may not be the episode that comes directly after this one. */
+    fun mayFollow(next: StreamItem): Boolean {
+        if (!isOffline || hasFullSeriesQueue) return true
+        val number = item.episodeNumber ?: return true
+        val nextNumber = next.episodeNumber ?: return true
+        val season = seasonByEpisodeId[item.id] ?: seasonNumber
+        val nextSeason = seasonByEpisodeId[next.id] ?: season
+        // Without the full list there's no telling where a season ends.
+        return nextSeason == season && nextNumber == number + 1
+    }
+}
 
 enum class ProviderSwitchAction {
     KEEP,
@@ -530,26 +619,17 @@ object ProviderCatalogReconciler {
         }
 
         val keptHistory = ArrayList<WatchHistoryEntry>(bundle.watchHistory.size)
-        for (entry in bundle.watchHistory) {
-            if (entry.section == LibrarySection.SERIES && !entry.seriesId.isNullOrBlank()) {
-                val seriesExists = lookup.byId[LibrarySection.SERIES]?.containsKey(entry.seriesId) == true
-                if (seriesExists) {
-                    keptHistory.add(entry)
-                } else {
-                    pruned++
-                }
+        for (entry in WatchHistory.migrateLegacy(bundle.watchHistory)) {
+            val fresh = findInCatalog(entry.section, entry.item, lookup)
+            if (fresh != null) {
+                keptHistory.add(entry.copy(entryId = fresh.entryId(entry.section), item = fresh))
             } else {
-                val fresh = findInCatalog(entry.section, entry.item, lookup)
-                if (fresh != null) {
-                    keptHistory.add(entry.copy(entryId = fresh.entryId(entry.section), item = fresh))
-                } else {
-                    pruned++
-                }
+                pruned++
             }
         }
 
         return ReconciledBundle(
-            bundle = ProfileDataBundle(
+            bundle = bundle.copy(
                 watchHistory = dedupeHistory(keptHistory),
                 favourites = dedupeSaved(keptFavs),
                 watchLater = dedupeSaved(keptWatchLater)
@@ -560,32 +640,19 @@ object ProviderCatalogReconciler {
 
     /** Removes duplicate entryIds (keeps the newest) so persisted lists never produce duplicate Compose keys. */
     fun dedupeBundle(bundle: ProfileDataBundle): ProfileDataBundle {
-        val history = dedupeHistory(bundle.watchHistory)
+        // Channels used to share the history list, where zapping could push out series and movies.
+        val (channels, titles) = bundle.watchHistory.partition { it.section == LibrarySection.LIVE }
+        val history = dedupeHistory(WatchHistory.migrateLegacy(titles))
+        val recent = ProfileDataBundle.trimmedRecent(channels.associate { it.item.id to it.updatedAtMs } + bundle.recentChannelsMs)
         val favourites = dedupeSaved(bundle.favourites)
         val watchLater = dedupeSaved(bundle.watchLater)
-        return if (history.size == bundle.watchHistory.size && favourites.size == bundle.favourites.size &&
-            watchLater.size == bundle.watchLater.size
-        ) bundle else ProfileDataBundle(history, favourites, watchLater)
+        return bundle.copy(watchHistory = history, favourites = favourites, watchLater = watchLater, recentChannelsMs = recent)
     }
 
-    /** Collapses entries that reconcile to the same entryId (unique Compose keys), keeping the newest at the first slot. */
-    private fun dedupeHistory(entries: List<WatchHistoryEntry>): List<WatchHistoryEntry> {
-        val slotById = HashMap<String, Int>(entries.size * 2)
-        val out = ArrayList<WatchHistoryEntry>(entries.size)
-        for (entry in entries) {
-            val slot = slotById[entry.entryId]
-            if (slot == null) {
-                slotById[entry.entryId] = out.size
-                out.add(entry)
-            } else {
-                val existing = out[slot]
-                val newest = if (entry.updatedAtMs > existing.updatedAtMs) entry else existing
-                val completed = existing.completedEpisodeIds + entry.completedEpisodeIds
-                out[slot] = if (completed == newest.completedEpisodeIds) newest else newest.copy(completedEpisodeIds = completed)
-            }
-        }
-        return out
-    }
+    /** Collapses entries that reconcile to the same entryId (unique Compose keys), keeping episode changes from both. */
+    private fun dedupeHistory(entries: List<WatchHistoryEntry>): List<WatchHistoryEntry> =
+        if (entries.distinctBy { it.entryId }.size == entries.size) entries
+        else WatchHistory.merge(entries, null, emptyMap(), emptyList(), null, emptyMap(), entries.size).entries
 
     private fun dedupeSaved(entries: List<SavedItemEntry>): List<SavedItemEntry> {
         val slotById = HashMap<String, Int>(entries.size * 2)

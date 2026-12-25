@@ -22,8 +22,8 @@ android {
         applicationId = "com.ozotv.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 4
+        versionName = "2.1.0"
         base.archivesName.set("OzOTV-Android-v$versionName")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -78,6 +78,11 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    testOptions {
+        // android.util.Log does nothing in unit tests instead of throwing.
+        unitTests.isReturnDefaultValues = true
     }
 
     packaging {

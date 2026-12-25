@@ -33,6 +33,8 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import com.ozotv.byd.guide.TvGuide
+import com.ozotv.byd.guide.XmltvParser
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -127,7 +129,7 @@ class XtreamClient(
     }
 
     companion object {
-        const val USER_AGENT = "OzOTV/1.0 (Android)"
+        const val USER_AGENT = "OzOTV/2.1 (Android)"
 
         val sharedHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
@@ -399,6 +401,7 @@ class XtreamClient(
         var genre: String? = null
         var epgId: String? = null
         var tvArchive = false
+        var tvArchiveDays: Int? = null
 
         reader.beginObject()
         while (reader.hasNext()) {
@@ -451,6 +454,7 @@ class XtreamClient(
                     val v = reader.nextScalarAsString()
                     tvArchive = v == "1" || v.equals("true", true)
                 }
+                "tv_archive_duration" -> tvArchiveDays = reader.nextScalarAsString()?.toIntOrNull()?.takeIf { it > 0 }
                 else -> reader.skipValue()
             }
         }
@@ -478,7 +482,8 @@ class XtreamClient(
             releaseYear = XtreamUrlResolver.parseYear(yearRaw),
             genreText = genre,
             epgChannelId = epgId,
-            tvArchive = tvArchive
+            tvArchive = tvArchive,
+            tvArchiveDays = tvArchiveDays
         )
     }
 
@@ -554,7 +559,8 @@ class XtreamClient(
             releaseYear = year,
             genreText = genre,
             epgChannelId = obj.str("epg_channel_id"),
-            tvArchive = archive
+            tvArchive = archive,
+            tvArchiveDays = obj.intVal("tv_archive_duration")?.takeIf { it > 0 }
         )
     }
 
@@ -639,6 +645,18 @@ class XtreamClient(
         } finally {
             completionHandle.dispose()
         }
+    }
+
+    /** The provider's guide link, unless the user or the playlist gave another. */
+    fun guideUrl(provider: ProviderProfile, playlistGuideUrl: String?): String? =
+        provider.guideUrl.trim().ifEmpty { null } ?: playlistGuideUrl ?: when (provider.sourceType) {
+            ProviderSourceType.XTREAM -> buildApiUrl(provider, null)?.replace("/player_api.php?", "/xmltv.php?")
+            else -> null
+        }
+
+    suspend fun fetchGuide(url: String, channels: List<StreamItem>, urlHash: String): TvGuide = withContext(Dispatchers.IO) {
+        if (url.toHttpUrlOrNull() == null) throw IOException("Invalid guide link")
+        executeStream(url) { stream -> XmltvParser.parse(stream, channels, System.currentTimeMillis() / 1_000L, urlHash) }
     }
 
     private suspend fun fetchText(url: String): String = executeStream(url) { stream ->

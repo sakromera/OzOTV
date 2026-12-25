@@ -1,5 +1,6 @@
 package com.ozotv.byd.ui
 
+import com.ozotv.byd.l10n.tr
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -44,6 +45,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -67,7 +74,9 @@ import com.ozotv.byd.state.OzOTVViewModel
 import com.ozotv.byd.ui.components.CarPrimaryButton
 import com.ozotv.byd.ui.components.CarSecondaryButton
 import com.ozotv.byd.ui.components.formatDurationSeconds
+import androidx.compose.material.icons.rounded.AutoAwesome
 import com.ozotv.byd.ui.screens.CatalogScreen
+import com.ozotv.byd.ui.screens.DiscoverScreen
 import com.ozotv.byd.ui.screens.LoungeHomeScreen
 import com.ozotv.byd.ui.screens.MovieDetailScreen
 import com.ozotv.byd.ui.screens.PlayerScreen
@@ -90,6 +99,25 @@ fun OzOTVRootApp(
     onPlaybackRunning: (Boolean) -> Unit
 ) {
     val palette = LocalOzPalette.current
+    // Keeps each section's open category and scroll position while a title, the player or another section is shown.
+    val pages = key(state.activeProvider.id, state.activeProfile.id) { rememberSaveableStateHolder() }
+    var visits by key(state.activeProvider.id, state.activeProfile.id) { rememberSaveable { mutableStateOf(emptyMap<NavTab, Int>()) } }
+    fun selectTab(tab: NavTab) {
+        // Selecting the section you're already in goes back to its main page.
+        if (tab == state.activeTab) {
+            pages.removeState(tab.name)
+            visits = visits + (tab to (visits[tab] ?: 0) + 1)
+        }
+        viewModel.selectTab(tab)
+    }
+    val catalog: @Composable (LibrarySection) -> Unit = { section ->
+        // Only stable values: saved state is found by this key after Android recreates the activity.
+        key(state.activeProvider.id, state.activeProfile.id, visits[state.activeTab]) {
+            pages.SaveableStateProvider(state.activeTab.name) {
+                CatalogScreen(section, state, viewModel, opensMainPage = state.activeTab in visits)
+            }
+        }
+    }
 
     // Back-button handling across overlays
     BackHandler(
@@ -104,13 +132,16 @@ fun OzOTVRootApp(
 
     // Full-screen player overlay
     if (state.activePlayback != null) {
-        PlayerScreen(
-            request = state.activePlayback,
-            state = state,
-            viewModel = viewModel,
-            inPictureInPicture = inPictureInPicture,
-            onPlaybackRunning = onPlaybackRunning
-        )
+        // Playback controls and the seek bar run left to right in every language.
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            PlayerScreen(
+                request = state.activePlayback,
+                state = state,
+                viewModel = viewModel,
+                inPictureInPicture = inPictureInPicture,
+                onPlaybackRunning = onPlaybackRunning
+            )
+        }
         return
     }
     if (inPictureInPicture) {
@@ -146,35 +177,32 @@ fun OzOTVRootApp(
         val wideSettings = maxWidth >= 720.dp
         val isWidescreen = state.isTvDevice || wideSettings
 
-        if (isWidescreen) {
-            Row(modifier = Modifier.fillMaxSize()) {
+        // One tree for both layouts, so turning a phone keeps the open page.
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (isWidescreen) {
                 BydLeftNavigationRail(
+                    tabs = state.visibleTabs,
                     activeTab = state.activeTab,
                     deviceTag = when {
                         state.isTvDevice -> "TV"
                         state.isCarModeEffective -> "CAR"
                         else -> null
                     },
-                    onSelectTab = { viewModel.selectTab(it) }
+                    onSelectTab = ::selectTab
                 )
-                Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    BydTopStatusBar(state = state, viewModel = viewModel)
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        MainScreenContent(state, viewModel, wideSettings)
-                    }
-                }
             }
-        } else {
-            // Compact phone / portrait tablet layout
-            Column(modifier = Modifier.fillMaxSize()) {
-                BydTopStatusBar(state = state, viewModel = viewModel, compact = true)
+            Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                BydTopStatusBar(state = state, viewModel = viewModel, compact = !isWidescreen)
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    MainScreenContent(state, viewModel, wideSettings)
+                    MainScreenContent(state, viewModel, wideSettings, catalog)
                 }
-                BydPortraitBottomBar(
-                    activeTab = state.activeTab,
-                    onSelectTab = { viewModel.selectTab(it) }
-                )
+                if (!isWidescreen) {
+                    BydPortraitBottomBar(
+                        tabs = state.visibleTabs,
+                        activeTab = state.activeTab,
+                        onSelectTab = ::selectTab
+                    )
+                }
             }
         }
     }
@@ -204,16 +232,18 @@ fun OzOTVRootApp(
 private fun MainScreenContent(
     state: OzOTVUiState,
     viewModel: OzOTVViewModel,
-    wideSettings: Boolean
+    wideSettings: Boolean,
+    catalog: @Composable (LibrarySection) -> Unit
 ) {
     when {
         state.selectedMovie != null -> MovieDetailScreen(state.selectedMovie, state, viewModel)
         state.selectedSeries != null -> SeriesDetailScreen(state.selectedSeries, state, viewModel)
         else -> when (state.activeTab) {
             NavTab.LOUNGE -> LoungeHomeScreen(state, viewModel)
-            NavTab.LIVE -> CatalogScreen(LibrarySection.LIVE, state, viewModel)
-            NavTab.MOVIES -> CatalogScreen(LibrarySection.MOVIES, state, viewModel)
-            NavTab.SERIES -> CatalogScreen(LibrarySection.SERIES, state, viewModel)
+            NavTab.DISCOVER -> DiscoverScreen(state, viewModel)
+            NavTab.LIVE -> catalog(LibrarySection.LIVE)
+            NavTab.MOVIES -> catalog(LibrarySection.MOVIES)
+            NavTab.SERIES -> catalog(LibrarySection.SERIES)
             NavTab.SEARCH -> SearchScreen(state, viewModel)
             NavTab.PROFILES -> ProfilesScreen(state, viewModel)
             NavTab.SETTINGS -> SettingsRoute(state, viewModel, wideSettings)
@@ -236,16 +266,16 @@ private fun SettingsRoute(state: OzOTVUiState, viewModel: OzOTVViewModel, wide: 
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Settings are locked in Kids Mode", style = MaterialTheme.typography.headlineSmall)
+        Text(tr("Settings are locked in Kids Mode"), style = MaterialTheme.typography.headlineSmall)
         if (adultProfile != null && viewModel.hasCustomParentalPin()) {
-            Text("Enter the Parental PIN to switch to ${adultProfile.name} and open Settings.")
-            SettingsPinField("Parental PIN", pin, incorrectPin, Modifier.width(240.dp)) {
+            Text(tr("Enter the Parental PIN to switch to {1} and open Settings.", adultProfile.name))
+            SettingsPinField(tr("Parental PIN"), pin, incorrectPin, Modifier.width(240.dp)) {
                 pin = it
                 incorrectPin = false
             }
-            if (incorrectPin) Text("Incorrect PIN.", color = palette.danger)
+            if (incorrectPin) Text(tr("Incorrect PIN."), color = palette.danger)
             CarPrimaryButton(
-                text = "Unlock Settings",
+                text = tr("Unlock Settings"),
                 enabled = pin.length == 4,
                 onClick = {
                     incorrectPin = !(viewModel.verifyParentalPin(pin) && viewModel.switchProfile(adultProfile, pin))
@@ -253,8 +283,8 @@ private fun SettingsRoute(state: OzOTVUiState, viewModel: OzOTVViewModel, wide: 
                 }
             )
         } else {
-            Text("Switch to an adult profile to manage settings.", color = palette.textSecondary)
-            CarSecondaryButton(text = "Go to Profiles", onClick = { viewModel.selectTab(NavTab.PROFILES) })
+            Text(tr("Switch to an adult profile to manage settings."), color = palette.textSecondary)
+            CarSecondaryButton(text = tr("Go to Profiles"), onClick = { viewModel.selectTab(NavTab.PROFILES) })
         }
     }
 }
@@ -300,14 +330,14 @@ private fun ParkedSafetyGateScreen(
                 }
 
                 Text(
-                    text = "OzOTV · Car Mode",
+                    text = tr("OzOTV · Car Mode"),
                     style = MaterialTheme.typography.headlineLarge,
                     color = palette.textPrimary,
                     textAlign = TextAlign.Center
                 )
 
                 Text(
-                    text = "Video playback and catalog browsing are designed exclusively for parked breaks and charging stops. Always keep your eyes on the road while driving.",
+                    text = tr("Video playback and catalog browsing are designed exclusively for parked breaks and charging stops. Always keep your eyes on the road while driving."),
                     style = MaterialTheme.typography.bodyLarge,
                     color = palette.textSecondary,
                     textAlign = TextAlign.Center
@@ -317,12 +347,12 @@ private fun ParkedSafetyGateScreen(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     CarPrimaryButton(
-                        text = "Vehicle Is Parked · Continue",
+                        text = tr("Vehicle Is Parked · Continue"),
                         icon = Icons.Rounded.Bolt,
                         onClick = onConfirmParked
                     )
                     CarSecondaryButton(
-                        text = "Driving · Audio-Only Live",
+                        text = tr("Driving · Audio-Only Live"),
                         icon = Icons.Rounded.Headphones,
                         onClick = onAudioOnlyLive
                     )
@@ -334,6 +364,7 @@ private fun ParkedSafetyGateScreen(
 
 @Composable
 private fun BydLeftNavigationRail(
+    tabs: List<NavTab>,
     activeTab: NavTab,
     deviceTag: String?,
     onSelectTab: (NavTab) -> Unit
@@ -369,7 +400,7 @@ private fun BydLeftNavigationRail(
             }
             Spacer(Modifier.height(8.dp))
 
-            NavTab.entries.forEach { tab ->
+            tabs.forEach { tab ->
                 val selected = tab == activeTab
                 var focused by remember { mutableStateOf(false) }
                 Surface(
@@ -392,13 +423,13 @@ private fun BydLeftNavigationRail(
                     ) {
                         Icon(
                             imageVector = iconForTab(tab),
-                            contentDescription = tab.title,
+                            contentDescription = tr(tab.title),
                             tint = if (selected || focused) palette.accent else palette.textSecondary,
                             modifier = Modifier.size(24.dp)
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
-                            text = tab.title,
+                            text = tr(tab.title),
                             style = MaterialTheme.typography.labelMedium,
                             color = if (selected || focused) palette.textPrimary else palette.textSecondary,
                             maxLines = 1
@@ -412,6 +443,7 @@ private fun BydLeftNavigationRail(
 
 @Composable
 private fun BydPortraitBottomBar(
+    tabs: List<NavTab>,
     activeTab: NavTab,
     onSelectTab: (NavTab) -> Unit
 ) {
@@ -428,7 +460,7 @@ private fun BydPortraitBottomBar(
                 .padding(vertical = 8.dp, horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            NavTab.entries.forEach { tab ->
+            tabs.forEach { tab ->
                 val selected = tab == activeTab
                 Column(
                     modifier = Modifier
@@ -440,12 +472,12 @@ private fun BydPortraitBottomBar(
                 ) {
                     Icon(
                         imageVector = iconForTab(tab),
-                        contentDescription = tab.title,
+                        contentDescription = tr(tab.title),
                         tint = if (selected) palette.accent else palette.textSecondary,
                         modifier = Modifier.size(22.dp)
                     )
                     Text(
-                        text = tab.title,
+                        text = tr(tab.title),
                         style = MaterialTheme.typography.labelMedium,
                         color = if (selected) palette.accent else palette.textSecondary,
                         maxLines = 1
@@ -504,7 +536,7 @@ private fun BydTopStatusBar(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = if (state.drivingAudioOnlyMode) "AUDIO-ONLY" else "PARKED",
+                                text = if (state.drivingAudioOnlyMode) tr("AUDIO-ONLY") else tr("PARKED"),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold
@@ -617,6 +649,7 @@ private fun TopBarChargingTimerPill(viewModel: OzOTVViewModel) {
 
 private fun iconForTab(tab: NavTab): ImageVector = when (tab) {
     NavTab.LOUNGE -> Icons.Rounded.Home
+    NavTab.DISCOVER -> Icons.Rounded.AutoAwesome
     NavTab.LIVE -> Icons.Rounded.LiveTv
     NavTab.MOVIES -> Icons.Rounded.Movie
     NavTab.SERIES -> Icons.Rounded.Tv

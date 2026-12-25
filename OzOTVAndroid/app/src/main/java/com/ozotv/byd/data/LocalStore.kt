@@ -5,7 +5,10 @@ import android.util.Log
 import com.ozotv.byd.model.AppSettings
 import com.ozotv.byd.model.CachedLibrarySnapshot
 import com.ozotv.byd.model.ProfileDataBundle
+import com.ozotv.byd.guide.ProgramReminder
+import com.ozotv.byd.guide.TvGuide
 import com.ozotv.byd.model.ProviderProfile
+import com.ozotv.byd.model.SyncMemory
 import com.ozotv.byd.model.UserProfile
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
@@ -16,6 +19,7 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 
 class LocalStore(private val context: Context) {
     private val prefs = context.getSharedPreferences("ozotv_byd_prefs", Context.MODE_PRIVATE)
@@ -28,6 +32,9 @@ class LocalStore(private val context: Context) {
         private const val KEY_PROVIDERS = "saved_providers"
         private const val KEY_PROFILES = "user_profiles"
         private const val KEY_SETTINGS = "app_settings"
+        private const val KEY_SYNC = "device_sync"
+        private const val KEY_TRAKT = "trakt"
+        private const val KEY_REMINDERS = "program_reminders"
         private const val KEY_PROFILE_DATA_PREFIX = "profile_data_"
         private const val KEY_PROVIDER_PROFILE_DATA_PREFIX = "provider_profile_data_"
         private const val KEY_PROVIDER_SCOPE_MIGRATION_VERSION = "provider_scope_migration_version"
@@ -57,6 +64,46 @@ class LocalStore(private val context: Context) {
 
     fun saveSettings(settings: AppSettings) {
         prefs.edit().putString(KEY_SETTINGS, json.encodeToString(settings)).apply()
+    }
+
+    fun loadTrakt(): TraktConfig =
+        prefs.getString(KEY_TRAKT, null)?.let { runCatching { json.decodeFromString<TraktConfig>(it) }.getOrNull() } ?: TraktConfig()
+
+    fun saveTrakt(config: TraktConfig) {
+        prefs.edit().putString(KEY_TRAKT, json.encodeToString(config)).apply()
+    }
+
+    fun loadReminders(): List<ProgramReminder> =
+        prefs.getString(KEY_REMINDERS, null)?.let { runCatching { json.decodeFromString<List<ProgramReminder>>(it) }.getOrNull() }.orEmpty()
+            .filter { it.startEpochSec * 1_000L > System.currentTimeMillis() - 30 * 60_000L }
+
+    fun saveReminders(reminders: List<ProgramReminder>) {
+        prefs.edit().putString(KEY_REMINDERS, json.encodeToString(reminders)).apply()
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    fun loadGuide(accountKey: String): TvGuide? = runCatching {
+        BufferedInputStream(guideFile(accountKey).inputStream()).use { json.decodeFromStream<TvGuide>(it) }
+    }.getOrNull()
+
+    @OptIn(ExperimentalSerializationApi::class)
+    fun saveGuide(accountKey: String, guide: TvGuide) {
+        runCatching {
+            val temp = File(context.cacheDir, "guide.tmp")
+            BufferedOutputStream(temp.outputStream()).use { json.encodeToStream(guide, it) }
+            temp.renameTo(guideFile(accountKey))
+        }
+    }
+
+    private fun guideFile(accountKey: String) = File(context.cacheDir, "guide_${providerScopeHash(accountKey)}.json")
+
+    fun loadSyncMemory(): SyncMemory {
+        val saved = prefs.getString(KEY_SYNC, null)?.let { runCatching { json.decodeFromString<SyncMemory>(it) }.getOrNull() } ?: SyncMemory()
+        return if (saved.deviceId.isNotEmpty()) saved else saved.copy(deviceId = UUID.randomUUID().toString()).also(::saveSyncMemory)
+    }
+
+    fun saveSyncMemory(memory: SyncMemory) {
+        prefs.edit().putString(KEY_SYNC, json.encodeToString(memory)).apply()
     }
 
     fun loadProviders(selectedId: String?): List<ProviderProfile> {
@@ -101,6 +148,10 @@ class LocalStore(private val context: Context) {
         prefs.edit().putString(scopedProfileDataKey(profileId, providerAccountKey), encoded).apply()
     }
 
+    fun removeProfileData(profileId: String, providerAccountKey: String) {
+        prefs.edit().remove(scopedProfileDataKey(profileId, providerAccountKey)).apply()
+    }
+
     /**
      * One-time idempotent migration for existing users: attaches legacy unscoped profile data
      * (favourites, watch later, watch history) to the currently active provider without touching AppSettings or profiles.
@@ -133,6 +184,7 @@ class LocalStore(private val context: Context) {
         }
         editor.apply()
         clearCachedLibrary(providerAccountKey)
+        runCatching { guideFile(providerAccountKey).delete() }
     }
 
     @OptIn(ExperimentalSerializationApi::class)

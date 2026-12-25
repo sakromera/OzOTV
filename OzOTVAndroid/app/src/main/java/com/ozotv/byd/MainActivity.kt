@@ -1,5 +1,10 @@
 package com.ozotv.byd
 
+import com.ozotv.byd.l10n.LocalLanguage
+import com.ozotv.byd.l10n.L10n
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.runtime.CompositionLocalProvider
 import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -22,6 +27,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.ozotv.byd.model.VehiclePlaybackMode
 import com.ozotv.byd.state.OzOTVViewModel
+import android.content.Intent
+import com.ozotv.byd.guide.Reminders
 import com.ozotv.byd.ui.OzOTVRootApp
 import com.ozotv.byd.ui.theme.OzOTVTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -45,24 +52,43 @@ class MainActivity : ComponentActivity() {
                 .collect { updatePictureInPicture() }
         }
 
+        openReminder(intent)
+
         setContent {
             val state by viewModel.uiState.collectAsState()
             val immersive = state.activePlayback != null || state.isTvDevice || state.isCarModeEffective
             LaunchedEffect(immersive) {
                 configureSystemBars(immersive)
             }
-            OzOTVTheme(accentTheme = state.settings.theme) {
-                OzOTVRootApp(
-                    viewModel = viewModel,
-                    state = state,
-                    inPictureInPicture = inPictureInPicture,
-                    onPlaybackRunning = { running ->
-                        playbackRunning = running
-                        updatePictureInPicture()
-                    }
-                )
+            val language = L10n.resolve(state.settings.appLanguage)
+            CompositionLocalProvider(
+                LocalLanguage provides language,
+                LocalLayoutDirection provides if (language == "ar") LayoutDirection.Rtl else LayoutDirection.Ltr
+            ) {
+                OzOTVTheme(accentTheme = state.settings.theme) {
+                    OzOTVRootApp(
+                        viewModel = viewModel,
+                        state = state,
+                        inPictureInPicture = inPictureInPicture,
+                        onPlaybackRunning = { running ->
+                            playbackRunning = running
+                            updatePictureInPicture()
+                        }
+                    )
+                }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openReminder(intent)
+    }
+
+    private fun openReminder(intent: Intent?) {
+        val id = intent?.getStringExtra(Reminders.EXTRA_REMINDER) ?: return
+        intent.removeExtra(Reminders.EXTRA_REMINDER)
+        viewModel.openReminder(id)
     }
 
     override fun onUserLeaveHint() {
@@ -110,9 +136,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setAppVisible(true)
+    }
+
+    override fun onStop() {
+        viewModel.setAppVisible(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.refreshNetworkState()
+        viewModel.scanNewEpisodesIfNeeded()
+        viewModel.syncIfDue()
         val state = viewModel.uiState.value
         configureSystemBars(state.activePlayback != null || state.isTvDevice || state.isCarModeEffective)
     }

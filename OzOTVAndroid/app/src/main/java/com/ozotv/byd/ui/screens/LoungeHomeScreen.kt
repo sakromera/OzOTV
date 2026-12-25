@@ -1,5 +1,10 @@
 package com.ozotv.byd.ui.screens
 
+import com.ozotv.byd.ui.components.CardAction
+import com.ozotv.byd.model.WatchHistoryEntry
+import com.ozotv.byd.l10n.tr
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -10,6 +15,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -58,6 +66,10 @@ import com.ozotv.byd.ui.components.CarChip
 import com.ozotv.byd.ui.components.CarPrimaryButton
 import com.ozotv.byd.ui.components.CarSecondaryButton
 import com.ozotv.byd.ui.components.MediaCard
+import com.ozotv.byd.data.DownloadStatus
+import com.ozotv.byd.ui.components.downloadActions
+import com.ozotv.byd.ui.components.downloadStatusText
+import com.ozotv.byd.ui.components.downloadTitle
 import com.ozotv.byd.ui.components.formatDurationSeconds
 import com.ozotv.byd.ui.theme.LocalOzPalette
 
@@ -70,13 +82,12 @@ fun LoungeHomeScreen(
     val liveItems = state.filteredItems(LibrarySection.LIVE)
     val movieItems = state.filteredItems(LibrarySection.MOVIES)
     val seriesItems = state.filteredItems(LibrarySection.SERIES)
-    val continueWatching = remember(state.profileData.watchHistory) {
-        state.profileData.watchHistory.filterNot { it.isNearlyComplete }
-    }
-    val favourites = state.profileData.favourites
-    val watchLater = state.profileData.watchLater
+    val upNext = remember(state.profileData, state.items) { state.upNext() }
+    val favourites = state.visibleFavourites
+    val watchLater = state.visibleWatchLater
+    val downloads = state.visibleDownloads
 
-    val heroHistoryEntry = continueWatching.firstOrNull()
+    val heroHistoryEntry = upNext.current
     val heroCandidate: Pair<LibrarySection, StreamItem>? = when {
         heroHistoryEntry != null -> heroHistoryEntry.section to heroHistoryEntry.item
         movieItems.isNotEmpty() -> LibrarySection.MOVIES to movieItems.first()
@@ -113,9 +124,9 @@ fun LoungeHomeScreen(
                     ) {
                         CircularProgressIndicator(color = palette.accent)
                         Column {
-                            Text("Connecting to ${state.activeProvider.name}", style = MaterialTheme.typography.titleLarge)
+                            Text(tr("Connecting to {1}", state.activeProvider.name), style = MaterialTheme.typography.titleLarge)
                             Text(
-                                state.statusMessage ?: "Loading channels and VOD library...",
+                                state.statusMessage ?: tr("Loading channels and VOD library..."),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.textSecondary
                             )
@@ -139,12 +150,12 @@ fun LoungeHomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Provider Connection Issue", style = MaterialTheme.typography.titleMedium, color = Color(0xFFFECDD3))
+                            Text(tr("Provider Connection Issue"), style = MaterialTheme.typography.titleMedium, color = Color(0xFFFECDD3))
                             Text(state.errorMessage, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFFDA4AF))
                         }
                         Spacer(Modifier.width(12.dp))
                         CarSecondaryButton(
-                            text = "Retry",
+                            text = tr("Retry"),
                             icon = Icons.Rounded.Refresh,
                             onClick = { viewModel.loadLibrary(forceRefresh = true) }
                         )
@@ -157,23 +168,18 @@ fun LoungeHomeScreen(
         if (heroCandidate != null) {
             item {
                 val (heroSection, heroItem) = heroCandidate
-                val resumeMs = state.resumePositionMs(heroSection, heroItem)
+                val resumeMs = heroHistoryEntry?.resumeMs(heroHistoryEntry.playableItem.id) ?: 0L
                 val isFav = state.isFavourite(heroSection, heroItem)
                 FeaturedLoungeHero(
                     section = heroSection,
                     item = heroItem,
                     resumeMs = resumeMs,
+                    episodeLabel = heroHistoryEntry?.let { episodeLabel(it) },
                     isFavourite = isFav,
                     providerName = state.activeProvider.name,
                     onPlay = {
                         if (heroHistoryEntry != null) {
-                            viewModel.startPlayback(
-                                section = heroHistoryEntry.section,
-                                item = heroHistoryEntry.item,
-                                seriesId = heroHistoryEntry.seriesId,
-                                seriesName = heroHistoryEntry.seriesName,
-                                seasonNumber = heroHistoryEntry.seasonNumber
-                            )
+                            viewModel.resume(heroHistoryEntry)
                         } else {
                             when (heroSection) {
                                 LibrarySection.SERIES -> viewModel.openSeriesDetails(heroItem)
@@ -203,14 +209,14 @@ fun LoungeHomeScreen(
                         modifier = Modifier.padding(28.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text("Welcome to OzOTV", style = MaterialTheme.typography.headlineMedium)
+                        Text(tr("Welcome to OzOTV"), style = MaterialTheme.typography.headlineMedium)
                         Text(
-                            "Connect an Xtream Codes account, M3U playlist via Phone QR Pairing, or preview instantly with legal Demo Streams.",
+                            tr("Connect an Xtream Codes account, M3U playlist via Phone QR Pairing, or preview instantly with legal Demo Streams."),
                             style = MaterialTheme.typography.bodyLarge,
                             color = palette.textSecondary
                         )
                         CarPrimaryButton(
-                            text = "Open Setup & QR Pairing",
+                            text = tr("Open Setup & QR Pairing"),
                             icon = Icons.Rounded.Settings,
                             onClick = { viewModel.selectTab(NavTab.SETTINGS) }
                         )
@@ -219,29 +225,36 @@ fun LoungeHomeScreen(
             }
         }
 
-        // Continue Watching Shelf
-        if (continueWatching.isNotEmpty()) {
+        if (upNext.newEpisodes.isNotEmpty() || upNext.others.isNotEmpty()) {
             item {
-                SectionShelfHeader(title = "Continue Watching", count = continueWatching.size)
+                SectionShelfHeader(title = tr("Up Next"), count = upNext.newEpisodes.size + upNext.others.size)
                 Spacer(Modifier.height(12.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    items(continueWatching, key = { it.entryId }) { entry ->
+                    items(upNext.newEpisodes, key = { "new-${it.alert.seriesId}" }) { card ->
+                        MediaCard(
+                            item = card.series,
+                            section = LibrarySection.SERIES,
+                            width = 240.dp,
+                            badge = "+${card.alert.newCount} ${tr("NEW")}",
+                            highlightBadge = true,
+                            subtitle = card.entry?.takeIf { it.playableItem.id == card.alert.episodeId }?.let { episodeLabel(it) }
+                                ?: "${card.alert.latestEpisodeCount} ${tr("Episodes")}",
+                            actions = upNextActions(LibrarySection.SERIES, card.series, viewModel),
+                            onClick = { viewModel.openSeriesDetails(card.series) }
+                        )
+                    }
+                    items(upNext.others, key = { it.entryId }) { entry ->
                         MediaCard(
                             item = entry.item,
                             section = entry.section,
                             width = 240.dp,
                             progressFraction = entry.progressFraction,
-                            badge = if (entry.section == LibrarySection.LIVE) "LIVE" else "RESUME",
-                            subtitle = entry.seriesName ?: "${formatDurationSeconds(entry.positionMs / 1000L)} watched",
-                            onClick = {
-                                viewModel.startPlayback(
-                                    section = entry.section,
-                                    item = entry.item,
-                                    seriesId = entry.seriesId,
-                                    seriesName = entry.seriesName,
-                                    seasonNumber = entry.seasonNumber
-                                )
-                            }
+                            subtitle = listOfNotNull(
+                                episodeLabel(entry),
+                                tr("{1} watched", formatDurationSeconds(entry.positionMs / 1000L)).takeIf { entry.episode == null }
+                            ).joinToString(" · "),
+                            actions = upNextActions(entry.section, entry.item, viewModel),
+                            onClick = { viewModel.resume(entry) }
                         )
                     }
                 }
@@ -252,9 +265,9 @@ fun LoungeHomeScreen(
         if (liveItems.isNotEmpty()) {
             item {
                 SectionShelfHeader(
-                    title = "Live TV · Quick Zap",
+                    title = tr("Live TV · Quick Zap"),
                     count = liveItems.size,
-                    actionLabel = "All Live",
+                    actionLabel = tr("All Live"),
                     onAction = { viewModel.selectTab(NavTab.LIVE) }
                 )
                 Spacer(Modifier.height(12.dp))
@@ -275,7 +288,7 @@ fun LoungeHomeScreen(
         // Favourites Shelf
         if (favourites.isNotEmpty()) {
             item {
-                SectionShelfHeader(title = "Favourites", count = favourites.size)
+                SectionShelfHeader(title = tr("Favourites"), count = favourites.size)
                 Spacer(Modifier.height(12.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     items(favourites, key = { "fav-${it.entryId}" }) { saved ->
@@ -283,7 +296,7 @@ fun LoungeHomeScreen(
                             item = saved.item,
                             section = saved.section,
                             width = 215.dp,
-                            badge = saved.section.label.uppercase(),
+                            badge = tr(saved.section.label).uppercase(),
                             onClick = { openItemBySection(saved.section, saved.item, viewModel) }
                         )
                     }
@@ -294,7 +307,7 @@ fun LoungeHomeScreen(
         // Watch Later Shelf
         if (watchLater.isNotEmpty()) {
             item {
-                SectionShelfHeader(title = "Watch Later", count = watchLater.size)
+                SectionShelfHeader(title = tr("Watch Later"), count = watchLater.size)
                 Spacer(Modifier.height(12.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     items(watchLater, key = { "wl-${it.entryId}" }) { saved ->
@@ -302,8 +315,30 @@ fun LoungeHomeScreen(
                             item = saved.item,
                             section = saved.section,
                             width = 215.dp,
-                            badge = "SAVED",
+                            badge = tr("SAVED"),
                             onClick = { openItemBySection(saved.section, saved.item, viewModel) }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (downloads.isNotEmpty()) {
+            item {
+                SectionShelfHeader(title = tr("Downloads"), count = downloads.size)
+                Spacer(Modifier.height(12.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    items(downloads, key = { "download-${it.id}" }) { entry ->
+                        val isReady = entry.status == DownloadStatus.DONE
+                        MediaCard(
+                            item = entry.series ?: entry.item,
+                            section = entry.section,
+                            width = 215.dp,
+                            progressFraction = entry.progress.takeIf { !isReady && it > 0f },
+                            badge = if (isReady) tr("DOWNLOADED") else null,
+                            subtitle = (if (entry.series != null) "${downloadTitle(entry)} · " else "") + downloadStatusText(entry),
+                            actions = downloadActions(entry, viewModel),
+                            onClick = { if (isReady) viewModel.playDownload(entry) else openItemBySection(entry.section, entry.series ?: entry.item, viewModel) }
                         )
                     }
                 }
@@ -314,9 +349,9 @@ fun LoungeHomeScreen(
         if (movieItems.isNotEmpty()) {
             item {
                 SectionShelfHeader(
-                    title = "Movies for Your Stop",
+                    title = tr("Movies for Your Stop"),
                     count = movieItems.size,
-                    actionLabel = "All Movies",
+                    actionLabel = tr("All Movies"),
                     onAction = { viewModel.selectTab(NavTab.MOVIES) }
                 )
                 Spacer(Modifier.height(12.dp))
@@ -337,9 +372,9 @@ fun LoungeHomeScreen(
         if (seriesItems.isNotEmpty()) {
             item {
                 SectionShelfHeader(
-                    title = "Series & Shorts",
+                    title = tr("Series & Shorts"),
                     count = seriesItems.size,
-                    actionLabel = "All Series",
+                    actionLabel = tr("All Series"),
                     onAction = { viewModel.selectTab(NavTab.SERIES) }
                 )
                 Spacer(Modifier.height(12.dp))
@@ -393,18 +428,18 @@ private fun ChargingTimerBanner(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = when {
-                        timer.completed -> "Charging Stop Complete — Ready to Roll!"
-                        remaining != null -> "Charging Stop Timer · ${formatDurationSeconds(remaining)} left"
-                        else -> "Charging Stop Timer"
+                        timer.completed -> tr("Charging Stop Complete — Ready to Roll!")
+                        remaining != null -> "${tr("Charging Stop Timer")} · ${tr("{1} left", formatDurationSeconds(remaining))}"
+                        else -> tr("Charging Stop Timer")
                     },
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.textPrimary
                 )
                 Text(
                     text = when {
-                        timer.completed -> "Unplug when ready or add 5 minutes if you need more charge."
-                        remaining != null -> "Timer stays visible in the top bar and video player."
-                        else -> "Set a quick reminder so you don't lose track of time while charging."
+                        timer.completed -> tr("Unplug when ready or add 5 minutes if you need more charge.")
+                        remaining != null -> tr("Timer stays visible in the top bar and video player.")
+                        else -> tr("Set a quick reminder so you don't lose track of time while charging.")
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.textSecondary,
@@ -431,7 +466,7 @@ private fun ChargingTimerBanner(
                         onClick = { viewModel.extendChargingTimer(5) }
                     )
                     CarSecondaryButton(
-                        text = "Clear",
+                        text = tr("Clear"),
                         icon = Icons.Rounded.Close,
                         onClick = { viewModel.cancelChargingTimer() }
                     )
@@ -441,11 +476,13 @@ private fun ChargingTimerBanner(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FeaturedLoungeHero(
     section: LibrarySection,
     item: StreamItem,
     resumeMs: Long,
+    episodeLabel: String?,
     isFavourite: Boolean,
     providerName: String,
     onPlay: () -> Unit,
@@ -456,7 +493,7 @@ private fun FeaturedLoungeHero(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(270.dp)
+            .heightIn(min = 270.dp)
             .clip(RoundedCornerShape(24.dp))
             .background(palette.surfaceElevated)
     ) {
@@ -466,13 +503,13 @@ private fun FeaturedLoungeHero(
                 model = imageUrl,
                 contentDescription = item.name,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.matchParentSize()
             )
         }
 
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .matchParentSize()
                 .background(
                     Brush.horizontalGradient(
                         colors = listOf(Color(0xEE070A10), Color(0xBB070A10), Color(0x33070A10))
@@ -496,7 +533,7 @@ private fun FeaturedLoungeHero(
                     color = palette.accentContainer
                 ) {
                     Text(
-                        text = if (resumeMs > 0L) "CONTINUE WATCHING" else "FEATURED · ${section.label.uppercase()}",
+                        text = if (resumeMs > 0L || episodeLabel != null) tr("CONTINUE WATCHING") else "${tr("Featured")} · ${tr(section.label)}".uppercase(),
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         style = MaterialTheme.typography.labelMedium,
                         color = palette.accent,
@@ -519,10 +556,11 @@ private fun FeaturedLoungeHero(
             )
 
             val meta = listOfNotNull(
+                episodeLabel,
                 item.releaseYear?.toString(),
                 item.genreText,
                 item.rating?.let { "★ ${String.format("%.1f", it)}" },
-                if (resumeMs > 0L) "Resume at ${formatDurationSeconds(resumeMs / 1000L)}" else null
+                if (resumeMs > 0L) tr("Resume at {1}", formatDurationSeconds(resumeMs / 1000L)) else null
             ).joinToString(" · ")
             if (meta.isNotEmpty()) {
                 Text(
@@ -536,25 +574,26 @@ private fun FeaturedLoungeHero(
 
             Spacer(Modifier.height(4.dp))
 
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CarPrimaryButton(
                     text = when {
-                        resumeMs > 0L -> "Resume"
-                        section == LibrarySection.SERIES -> "Open Episodes"
-                        else -> "Play Now"
+                        resumeMs > 0L -> tr("Resume")
+                        episodeLabel != null -> tr("Play Now")
+                        section == LibrarySection.SERIES -> tr("Open Episodes")
+                        else -> tr("Play Now")
                     },
                     icon = Icons.Rounded.PlayArrow,
                     onClick = onPlay
                 )
-                if (section == LibrarySection.MOVIES) {
+                if (section == LibrarySection.MOVIES || episodeLabel != null) {
                     CarSecondaryButton(
-                        text = "Details",
+                        text = if (section == LibrarySection.SERIES) tr("Episodes") else tr("Details"),
                         icon = Icons.Rounded.Timer,
                         onClick = onDetails
                     )
                 }
                 CarSecondaryButton(
-                    text = if (isFavourite) "Favourited" else "Favourite",
+                    text = if (isFavourite) tr("Favourited") else tr("Favourite"),
                     icon = if (isFavourite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                     active = isFavourite,
                     onClick = onToggleFav
@@ -608,3 +647,16 @@ private fun openItemBySection(
         LibrarySection.SERIES -> viewModel.openSeriesDetails(item)
     }
 }
+
+/** "S2 · E3 · Episode title", or null for a movie. */
+private fun episodeLabel(entry: WatchHistoryEntry): String? {
+    val episode = entry.episode ?: return null
+    val number = listOfNotNull(entry.seasonNumber?.let { "S$it" }, episode.episodeNumber?.let { "E$it" }).joinToString(" · ")
+    return listOf(number, episode.episodeTitle()).filter { it.isNotEmpty() }.joinToString(" · ")
+}
+
+private fun upNextActions(section: LibrarySection, title: StreamItem, viewModel: OzOTVViewModel): List<CardAction> = listOfNotNull(
+    CardAction("View All Episodes", Icons.Rounded.Tv) { viewModel.openSeriesDetails(title) }.takeIf { section == LibrarySection.SERIES },
+    CardAction("Already Watched", Icons.Rounded.CheckCircle) { viewModel.markAlreadyWatched(section, title) },
+    CardAction("Remove from Continue Watching", Icons.Rounded.VisibilityOff) { viewModel.removeFromUpNext(section, title) }
+)

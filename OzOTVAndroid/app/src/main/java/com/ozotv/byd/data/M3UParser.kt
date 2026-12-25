@@ -126,7 +126,9 @@ object M3UParser {
                 directSource = line,
                 artwork = logoUrl,
                 epgChannelId = tvgId,
-                tvArchive = catchup
+                tvArchive = catchup,
+                tvArchiveDays = attrs["catchup-days"]?.toIntOrNull()?.takeIf { it > 0 },
+                catchupSource = attrs["catchup-source"]?.ifBlank { null }
             )
 
             when (section) {
@@ -202,13 +204,14 @@ object M3UParser {
     }
 
     private fun categoryId(groupTitle: String, section: LibrarySection): String =
-        "m3u-${section.name.lowercase()}-${stableHash(groupTitle.lowercase())}"
+        "m3u-${section.name.lowercase().replaceFirstChar { it.uppercase() }}-${stableHash(groupTitle.lowercase())}"
 
+    /** Must match the Swift M3UParser: synced favourites and lists refer to channels by these IDs. */
     private fun stableHash(value: String): String {
-        var hash = 0x811c9dc5u
+        var hash = 1469598103934665603uL
         for (b in value.toByteArray(Charsets.UTF_8)) {
-            hash = hash xor b.toUByte().toUInt()
-            hash *= 0x01000193u
+            hash = hash xor b.toUByte().toULong()
+            hash *= 1099511628211uL
         }
         return hash.toString(16)
     }

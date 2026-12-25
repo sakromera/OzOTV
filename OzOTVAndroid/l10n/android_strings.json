@@ -1,0 +1,1766 @@
+{
+ "0.5s Earlier": {
+  "ar": "أبكر بنصف ثانية",
+  "de": "0,5 s früher",
+  "es": "0,5 s antes",
+  "fr": "0,5 s plus tôt",
+  "tr": "0,5 sn önce"
+ },
+ "0.5s Later": {
+  "ar": "أبعد بنصف ثانية",
+  "de": "0,5 s später",
+  "es": "0,5 s después",
+  "fr": "0,5 s plus tard",
+  "tr": "0,5 sn sonra"
+ },
+ "2005 or Older": {
+  "ar": "2005 أو أقدم",
+  "de": "2005 oder älter",
+  "es": "2005 o anterior",
+  "fr": "2005 ou avant",
+  "tr": "2005 veya öncesi"
+ },
+ "2010 or Newer": {
+  "ar": "2010 أو أحدث",
+  "de": "2010 oder neuer",
+  "es": "2010 o posterior",
+  "fr": "2010 ou plus récent",
+  "tr": "2010 veya sonrası"
+ },
+ "2021 or Newer": {
+  "ar": "2021 أو أحدث",
+  "de": "2021 oder neuer",
+  "es": "2021 o posterior",
+  "fr": "2021 ou plus récent",
+  "tr": "2021 veya sonrası"
+ },
+ "4-Digit PIN": {
+  "ar": "رمز PIN من 4 أرقام",
+  "de": "4-stellige PIN",
+  "es": "PIN de 4 dígitos",
+  "fr": "Code PIN à 4 chiffres",
+  "tr": "4 haneli PIN"
+ },
+ "480p cap & SD variants on metered networks": {
+  "ar": "حد 480p ونسخ SD على الشبكات المحدودة",
+  "de": "480p-Limit und SD-Varianten in getakteten Netzen",
+  "es": "Límite de 480p y versiones SD en redes de uso medido",
+  "fr": "Limite 480p et versions SD sur les réseaux limités",
+  "tr": "Kotalı ağlarda 480p sınırı ve SD sürümler"
+ },
+ "4K & Dolby Cinema": {
+  "ar": "سينما 4K ودولبي",
+  "de": "4K- & Dolby-Kino",
+  "es": "Cine 4K y Dolby",
+  "fr": "Cinéma 4K et Dolby",
+  "tr": "4K ve Dolby Sinema"
+ },
+ "AUDIO-ONLY": {
+  "ar": "صوت فقط",
+  "de": "NUR AUDIO",
+  "es": "SOLO AUDIO",
+  "fr": "AUDIO SEUL",
+  "tr": "YALNIZCA SES"
+ },
+ "About & Reset": {
+  "ar": "حول وإعادة الضبط",
+  "de": "Info & Zurücksetzen",
+  "es": "Acerca de y restablecer",
+  "fr": "À propos et réinitialisation",
+  "tr": "Hakkında ve sıfırlama"
+ },
+ "Account {1}": {
+  "ar": "الحساب: {1}",
+  "de": "Konto: {1}",
+  "es": "Cuenta: {1}",
+  "fr": "Compte : {1}",
+  "tr": "Hesap: {1}"
+ },
+ "Active Provider": {
+  "ar": "المزوّد النشط",
+  "de": "Aktiver Anbieter",
+  "es": "Proveedor activo",
+  "fr": "Fournisseur actif",
+  "tr": "Etkin sağlayıcı"
+ },
+ "Add Passenger Profile": {
+  "ar": "إضافة ملف شخصي للراكب",
+  "de": "Beifahrerprofil hinzufügen",
+  "es": "Añadir perfil de pasajero",
+  "fr": "Ajouter un profil passager",
+  "tr": "Yolcu profili ekle"
+ },
+ "Add to a List": {
+  "ar": "إضافة إلى قائمة",
+  "de": "Zu einer Liste hinzufügen",
+  "es": "Añadir a una lista",
+  "fr": "Ajouter à une liste",
+  "tr": "Listeye ekle"
+ },
+ "Add {1} to a List": {
+  "ar": "إضافة {1} إلى قائمة",
+  "de": "{1} zu einer Liste hinzufügen",
+  "es": "Añadir {1} a una lista",
+  "fr": "Ajouter {1} à une liste",
+  "tr": "{1} kanalını listeye ekle"
+ },
+ "All Live": {
+  "ar": "كل القنوات",
+  "de": "Alle Sender",
+  "es": "Todos los canales",
+  "fr": "Toutes les chaînes",
+  "tr": "Tüm kanallar"
+ },
+ "All Series": {
+  "ar": "كل المسلسلات",
+  "de": "Alle Serien",
+  "es": "Todas las series",
+  "fr": "Toutes les séries",
+  "tr": "Tüm diziler"
+ },
+ "Another": {
+  "ar": "آخر",
+  "de": "Etwas anderes",
+  "es": "Otra",
+  "fr": "Un autre",
+  "tr": "Başka"
+ },
+ "Any Rating": {
+  "ar": "أي تقييم",
+  "de": "Jede Bewertung",
+  "es": "Cualquier valoración",
+  "fr": "Toutes les notes",
+  "tr": "Tüm Puanlar"
+ },
+ "Any Year": {
+  "ar": "أي سنة",
+  "de": "Jedes Jahr",
+  "es": "Cualquier año",
+  "fr": "Toutes les années",
+  "tr": "Tüm Yıllar"
+ },
+ "Appearance & Car Mode": {
+  "ar": "المظهر ووضع السيارة",
+  "de": "Darstellung & Automodus",
+  "es": "Apariencia y modo coche",
+  "fr": "Apparence et mode voiture",
+  "tr": "Görünüm ve araç modu"
+ },
+ "Audio Only": {
+  "ar": "صوت فقط",
+  "de": "Nur Audio",
+  "es": "Solo audio",
+  "fr": "Audio seul",
+  "tr": "Yalnızca ses"
+ },
+ "Audio only · Park could not be verified": {
+  "ar": "صوت فقط · تعذّر التأكد من وضع الوقوف",
+  "de": "Nur Audio · Parkstellung nicht bestätigt",
+  "es": "Solo audio · no se pudo confirmar la posición P",
+  "fr": "Audio seul · position P non confirmée",
+  "tr": "Yalnızca ses · Park konumu doğrulanamadı"
+ },
+ "Audio only · Video is off": {
+  "ar": "صوت فقط · الفيديو متوقف",
+  "de": "Nur Audio · Video ist aus",
+  "es": "Solo audio · vídeo desactivado",
+  "fr": "Audio seul · vidéo désactivée",
+  "tr": "Yalnızca ses · video kapalı"
+ },
+ "Audio-Only": {
+  "ar": "صوت فقط",
+  "de": "Nur Audio",
+  "es": "Solo audio",
+  "fr": "Audio seul",
+  "tr": "Yalnızca ses"
+ },
+ "Auto (Hotspot)": {
+  "ar": "تلقائي (نقطة اتصال)",
+  "de": "Automatisch (Hotspot)",
+  "es": "Automático (punto de acceso)",
+  "fr": "Auto (partage de connexion)",
+  "tr": "Otomatik (erişim noktası)"
+ },
+ "Auto / Fit": {
+  "ar": "تلقائي / ملاءمة",
+  "de": "Auto / Anpassen",
+  "es": "Auto / Ajustar",
+  "fr": "Auto / Ajuster",
+  "tr": "Otomatik / Sığdır"
+ },
+ "Automatic audio-only while driving": {
+  "ar": "صوت فقط تلقائيًا أثناء القيادة",
+  "de": "Beim Fahren automatisch nur Audio",
+  "es": "Solo audio automático al conducir",
+  "fr": "Audio seul automatique en conduisant",
+  "tr": "Sürüşte otomatik yalnızca ses"
+ },
+ "Back {1} seconds": {
+  "ar": "رجوع {1} ثانية",
+  "de": "{1} Sekunden zurück",
+  "es": "Retroceder {1} segundos",
+  "fr": "Reculer de {1} secondes",
+  "tr": "{1} saniye geri"
+ },
+ "Blocked Genres": {
+  "ar": "الأنواع المحظورة",
+  "de": "Blockierte Genres",
+  "es": "Géneros bloqueados",
+  "fr": "Genres bloqués",
+  "tr": "Engellenen Türler"
+ },
+ "Car Mode": {
+  "ar": "وضع السيارة",
+  "de": "Automodus",
+  "es": "Modo coche",
+  "fr": "Mode voiture",
+  "tr": "Araç modu"
+ },
+ "Change Parental PIN": {
+  "ar": "تغيير رمز الرقابة الأبوية",
+  "de": "Jugendschutz-PIN ändern",
+  "es": "Cambiar PIN parental",
+  "fr": "Modifier le code parental",
+  "tr": "Ebeveyn PIN'ini değiştir"
+ },
+ "Channel Lists": {
+  "ar": "قوائم القنوات",
+  "de": "Senderlisten",
+  "es": "Listas de canales",
+  "fr": "Listes de chaînes",
+  "tr": "Kanal Listeleri"
+ },
+ "Charging Stop Complete — Ready to Roll!": {
+  "ar": "انتهى وقت الشحن — جاهز للانطلاق!",
+  "de": "Ladestopp beendet – bereit zur Weiterfahrt!",
+  "es": "Carga completada: ¡listo para salir!",
+  "fr": "Recharge terminée — prêt à partir !",
+  "tr": "Şarj molası bitti — yola hazırsınız!"
+ },
+ "Charging Stop Timer": {
+  "ar": "مؤقّت توقف الشحن",
+  "de": "Ladestopp-Timer",
+  "es": "Temporizador de carga",
+  "fr": "Minuteur de recharge",
+  "tr": "Şarj molası zamanlayıcısı"
+ },
+ "Choose a PIN other than four zeros.": {
+  "ar": "اختر رمزًا غير أربعة أصفار.",
+  "de": "Wähle eine andere PIN als vier Nullen.",
+  "es": "Elige un PIN distinto de cuatro ceros.",
+  "fr": "Choisissez un code autre que quatre zéros.",
+  "tr": "Dört sıfırdan farklı bir PIN seçin."
+ },
+ "Clear History": {
+  "ar": "مسح السجل",
+  "de": "Verlauf löschen",
+  "es": "Borrar historial",
+  "fr": "Effacer l'historique",
+  "tr": "Geçmişi temizle"
+ },
+ "Clear watch history?": {
+  "ar": "هل تريد مسح سجل المشاهدة؟",
+  "de": "Wiedergabeverlauf löschen?",
+  "es": "¿Borrar el historial de reproducción?",
+  "fr": "Effacer l'historique de visionnage ?",
+  "tr": "İzleme geçmişi temizlensin mi?"
+ },
+ "Connect an Xtream Codes account or M3U playlist, or preview OzOTV with legal Demo Streams.": {
+  "ar": "اربط حساب Xtream Codes أو قائمة تشغيل M3U، أو جرّب OzOTV ببث تجريبي قانوني.",
+  "de": "Verbinde ein Xtream-Codes-Konto oder eine M3U-Playlist, oder teste OzOTV mit legalen Demo-Streams.",
+  "es": "Conecta una cuenta Xtream Codes o una lista M3U, o prueba OzOTV con emisiones de demostración legales.",
+  "fr": "Connectez un compte Xtream Codes ou une playlist M3U, ou essayez OzOTV avec des flux de démo légaux.",
+  "tr": "Bir Xtream Codes hesabı veya M3U listesi bağlayın ya da OzOTV'yi yasal demo yayınlarla deneyin."
+ },
+ "Connect an Xtream Codes account, M3U playlist via Phone QR Pairing, or preview instantly with legal Demo Streams.": {
+  "ar": "اربط حساب Xtream Codes أو قائمة M3U بمسح رمز QR من هاتفك، أو جرّب فورًا ببث تجريبي قانوني.",
+  "de": "Verbinde ein Xtream-Codes-Konto oder eine M3U-Playlist per QR-Code mit dem Handy, oder teste sofort die legalen Demo-Streams.",
+  "es": "Conecta una cuenta Xtream Codes o una lista M3U escaneando un código QR con el teléfono, o prueba ya las emisiones de demostración legales.",
+  "fr": "Connectez un compte Xtream Codes ou une playlist M3U en scannant un code QR avec votre téléphone, ou essayez tout de suite les flux de démo légaux.",
+  "tr": "Telefonunuzla QR kodu tarayarak Xtream Codes hesabı veya M3U listesi bağlayın ya da yasal demo yayınları hemen deneyin."
+ },
+ "Connect both devices to the same Wi-Fi or hotspot, scan the code, then review and save the provider here.": {
+  "ar": "وصّل الجهازين بشبكة Wi-Fi أو نقطة اتصال واحدة، وامسح الرمز، ثم راجع المزوّد واحفظه هنا.",
+  "de": "Verbinde beide Geräte mit demselben WLAN oder Hotspot, scanne den Code und prüfe und speichere den Anbieter dann hier.",
+  "es": "Conecta ambos dispositivos a la misma red Wi-Fi o punto de acceso, escanea el código y luego revisa y guarda el proveedor aquí.",
+  "fr": "Connectez les deux appareils au même Wi-Fi ou point d'accès, scannez le code, puis vérifiez et enregistrez le fournisseur ici.",
+  "tr": "İki cihazı aynı Wi-Fi veya erişim noktasına bağlayın, kodu tarayın, ardından sağlayıcıyı burada gözden geçirip kaydedin."
+ },
+ "Connecting to {1}": {
+  "ar": "جارٍ الاتصال بـ {1}",
+  "de": "Verbinden mit {1}",
+  "es": "Conectando con {1}",
+  "fr": "Connexion à {1}",
+  "tr": "{1} bağlanıyor"
+ },
+ "Continue with Demo Streams": {
+  "ar": "المتابعة بالبث التجريبي",
+  "de": "Mit Demo-Streams fortfahren",
+  "es": "Continuar con la demostración",
+  "fr": "Continuer avec les flux de démo",
+  "tr": "Demo yayınlarla devam et"
+ },
+ "Could not download the guide. Check the connection and try again.": {
+  "ar": "تعذّر تنزيل الدليل. تحقق من الاتصال وحاول مجددًا.",
+  "de": "Das Programm konnte nicht geladen werden. Prüfe die Verbindung und versuche es erneut.",
+  "es": "No se pudo descargar la guía. Revisa la conexión e inténtalo de nuevo.",
+  "fr": "Impossible de télécharger le guide. Vérifiez la connexion et réessayez.",
+  "tr": "Rehber indirilemedi. Bağlantıyı kontrol edip yeniden deneyin."
+ },
+ "Could not download these subtitles. Try another.": {
+  "ar": "تعذّر تنزيل هذه الترجمة. جرّب غيرها.",
+  "de": "Diese Untertitel konnten nicht geladen werden. Versuche andere.",
+  "es": "No se pudieron descargar estos subtítulos. Prueba otros.",
+  "fr": "Impossible de télécharger ces sous-titres. Essayez-en d’autres.",
+  "tr": "Bu altyazı indirilemedi. Başka birini deneyin."
+ },
+ "Could not load the stream. Check the connection and try again.": {
+  "ar": "تعذّر تحميل البث. تحقق من الاتصال وحاول مجددًا.",
+  "de": "Stream konnte nicht geladen werden. Prüfe die Verbindung und versuche es erneut.",
+  "es": "No se pudo cargar la emisión. Comprueba la conexión e inténtalo de nuevo.",
+  "fr": "Impossible de charger le flux. Vérifiez la connexion et réessayez.",
+  "tr": "Yayın yüklenemedi. Bağlantıyı kontrol edip yeniden deneyin."
+ },
+ "Could not update the PIN. Check the current PIN and try again.": {
+  "ar": "تعذّر تحديث الرمز. تحقق من الرمز الحالي وحاول مجددًا.",
+  "de": "PIN konnte nicht geändert werden. Prüfe die aktuelle PIN und versuche es erneut.",
+  "es": "No se pudo actualizar el PIN. Comprueba el PIN actual e inténtalo de nuevo.",
+  "fr": "Impossible de modifier le code. Vérifiez le code actuel et réessayez.",
+  "tr": "PIN güncellenemedi. Geçerli PIN'i kontrol edip yeniden deneyin."
+ },
+ "Create": {
+  "ar": "إنشاء",
+  "de": "Erstellen",
+  "es": "Crear",
+  "fr": "Créer",
+  "tr": "Oluştur"
+ },
+ "Create Profile": {
+  "ar": "إنشاء ملف شخصي",
+  "de": "Profil erstellen",
+  "es": "Crear perfil",
+  "fr": "Créer un profil",
+  "tr": "Profil oluştur"
+ },
+ "Critically Acclaimed ★ 8.0+": {
+  "ar": "نالت إعجاب النقاد ★ 8.0+",
+  "de": "Von der Kritik gefeiert ★ 8,0+",
+  "es": "Aclamadas por la crítica ★ 8.0+",
+  "fr": "Salués par la critique ★ 8,0+",
+  "tr": "Eleştirmenlerin Beğendikleri ★ 8,0+"
+ },
+ "Current PIN": {
+  "ar": "الرمز الحالي",
+  "de": "Aktuelle PIN",
+  "es": "PIN actual",
+  "fr": "Code actuel",
+  "tr": "Geçerli PIN"
+ },
+ "DOWNLOADED": {
+  "ar": "تم التنزيل",
+  "de": "GELADEN",
+  "es": "DESCARGADO",
+  "fr": "TÉLÉCHARGÉ",
+  "tr": "İNDİRİLDİ"
+ },
+ "Delete": {
+  "ar": "حذف",
+  "de": "Löschen",
+  "es": "Eliminar",
+  "fr": "Supprimer",
+  "tr": "Sil"
+ },
+ "Delete {1}": {
+  "ar": "حذف {1}",
+  "de": "{1} löschen",
+  "es": "Eliminar {1}",
+  "fr": "Supprimer {1}",
+  "tr": "{1} profilini sil"
+ },
+ "Delete {1}?": {
+  "ar": "حذف {1}؟",
+  "de": "{1} löschen?",
+  "es": "¿Eliminar {1}?",
+  "fr": "Supprimer {1} ?",
+  "tr": "{1} silinsin mi?"
+ },
+ "Details": {
+  "ar": "التفاصيل",
+  "de": "Details",
+  "es": "Detalles",
+  "fr": "Détails",
+  "tr": "Ayrıntılar"
+ },
+ "Disconnect": {
+  "ar": "قطع الاتصال",
+  "de": "Trennen",
+  "es": "Desconectar",
+  "fr": "Déconnecter",
+  "tr": "Bağlantıyı Kes"
+ },
+ "Download Guide": {
+  "ar": "تنزيل الدليل",
+  "de": "Programm laden",
+  "es": "Descargar guía",
+  "fr": "Télécharger le guide",
+  "tr": "Rehberi İndir"
+ },
+ "Download Subtitles": {
+  "ar": "تنزيل ترجمة",
+  "de": "Untertitel laden",
+  "es": "Descargar subtítulos",
+  "fr": "Télécharger des sous-titres",
+  "tr": "Altyazı İndir"
+ },
+ "Download on Mobile Data": {
+  "ar": "التنزيل عبر بيانات الجوال",
+  "de": "Über mobile Daten laden",
+  "es": "Descargar con datos móviles",
+  "fr": "Télécharger avec les données mobiles",
+  "tr": "Mobil veriyle indir"
+ },
+ "Downloads run while OzOTV is open and wait while something is streaming. Unfinished ones continue where they stopped.": {
+  "ar": "تعمل التنزيلات أثناء فتح OzOTV وتنتظر عند تشغيل بث. تُستكمل التنزيلات غير المكتملة من حيث توقفت.",
+  "de": "Downloads laufen, während OzOTV geöffnet ist, und warten, solange etwas gestreamt wird. Unfertige werden später fortgesetzt.",
+  "es": "Las descargas funcionan con OzOTV abierto y esperan mientras se reproduce algo en streaming. Las incompletas continúan donde se quedaron.",
+  "fr": "Les téléchargements se font quand OzOTV est ouvert et attendent pendant une lecture en streaming. Ceux qui sont inachevés reprennent là où ils se sont arrêtés.",
+  "tr": "İndirmeler OzOTV açıkken çalışır ve yayın izlenirken bekler. Yarım kalanlar kaldığı yerden devam eder."
+ },
+ "Driving · Audio-Only Live": {
+  "ar": "أثناء القيادة · صوت فقط",
+  "de": "Fahrt · nur Audio",
+  "es": "Conduciendo · solo audio",
+  "fr": "En conduite · audio seul",
+  "tr": "Sürüşte · yalnızca ses"
+ },
+ "Each profile keeps its own Continue Watching, Favourites, and Watch Later. Exiting Kids Mode requires your 4-digit Parental PIN (default: 0000).": {
+  "ar": "لكل ملف شخصي متابعة المشاهدة والمفضلة والمشاهدة لاحقًا الخاصة به. الخروج من وضع الأطفال يتطلب رمز الرقابة الأبوية من 4 أرقام (الافتراضي: 0000).",
+  "de": "Jedes Profil hat eigenes Weiterschauen, eigene Favoriten und Später ansehen. Zum Verlassen des Kindermodus ist die 4-stellige Jugendschutz-PIN nötig (Standard: 0000).",
+  "es": "Cada perfil guarda su propio Seguir viendo, Favoritos y Ver más tarde. Para salir del modo infantil hace falta el PIN parental de 4 dígitos (por defecto: 0000).",
+  "fr": "Chaque profil garde sa propre reprise de lecture, ses favoris et sa liste À regarder plus tard. Quitter le mode Enfants demande le code parental à 4 chiffres (par défaut : 0000).",
+  "tr": "Her profilin kendi Devam Et, Favoriler ve Sonra İzle listesi vardır. Çocuk modundan çıkmak için 4 haneli ebeveyn PIN'i gerekir (varsayılan: 0000)."
+ },
+ "Earlier": {
+  "ar": "سابقًا",
+  "de": "Früher",
+  "es": "Antes",
+  "fr": "Plus tôt",
+  "tr": "Önce"
+ },
+ "Edge-of-Your-Seat Thrillers & Sci-Fi": {
+  "ar": "إثارة وخيال علمي يحبسان الأنفاس",
+  "de": "Packende Thriller & Sci-Fi",
+  "es": "Suspense y ciencia ficción trepidantes",
+  "fr": "Thrillers et SF haletants",
+  "tr": "Nefes Kesen Gerilim ve Bilim Kurgu"
+ },
+ "Edit Categories": {
+  "ar": "تعديل الفئات",
+  "de": "Kategorien bearbeiten",
+  "es": "Editar categorías",
+  "fr": "Modifier les catégories",
+  "tr": "Kategorileri Düzenle"
+ },
+ "Editing replaces the saved details. If this provider is active and its connection changed, OzOTV reconnects.": {
+  "ar": "التعديل يستبدل البيانات المحفوظة. إذا كان هذا المزوّد نشطًا وتغيّر اتصاله، يعيد OzOTV الاتصال.",
+  "de": "Beim Bearbeiten werden die gespeicherten Daten ersetzt. Ist dieser Anbieter aktiv und die Verbindung geändert, verbindet sich OzOTV neu.",
+  "es": "Al editar se sustituyen los datos guardados. Si este proveedor está activo y cambió su conexión, OzOTV se vuelve a conectar.",
+  "fr": "La modification remplace les informations enregistrées. Si ce fournisseur est actif et que sa connexion a changé, OzOTV se reconnecte.",
+  "tr": "Düzenleme, kayıtlı bilgilerin yerine geçer. Bu sağlayıcı etkinse ve bağlantısı değiştiyse OzOTV yeniden bağlanır."
+ },
+ "End of episode": {
+  "ar": "نهاية الحلقة",
+  "de": "Ende der Folge",
+  "es": "Fin del episodio",
+  "fr": "Fin de l'épisode",
+  "tr": "Bölüm sonu"
+ },
+ "Enter the Parental PIN to switch to {1} and open Settings.": {
+  "ar": "أدخل رمز الرقابة الأبوية للتبديل إلى {1} وفتح الإعدادات.",
+  "de": "Gib die Jugendschutz-PIN ein, um zu {1} zu wechseln und die Einstellungen zu öffnen.",
+  "es": "Introduce el PIN parental para cambiar a {1} y abrir Ajustes.",
+  "fr": "Saisissez le code parental pour passer à {1} et ouvrir les réglages.",
+  "tr": "{1} profiline geçip Ayarlar'ı açmak için ebeveyn PIN'ini girin."
+ },
+ "Enter your 4-digit Parental PIN to switch to {1}.": {
+  "ar": "أدخل رمز الرقابة الأبوية من 4 أرقام للتبديل إلى {1}.",
+  "de": "Gib deine 4-stellige Jugendschutz-PIN ein, um zu {1} zu wechseln.",
+  "es": "Introduce tu PIN parental de 4 dígitos para cambiar a {1}.",
+  "fr": "Saisissez votre code parental à 4 chiffres pour passer à {1}.",
+  "tr": "{1} profiline geçmek için 4 haneli ebeveyn PIN'inizi girin."
+ },
+ "Exit Kids Mode": {
+  "ar": "الخروج من وضع الأطفال",
+  "de": "Kindermodus verlassen",
+  "es": "Salir del modo infantil",
+  "fr": "Quitter le mode Enfants",
+  "tr": "Çocuk modundan çık"
+ },
+ "Exit Player": {
+  "ar": "إغلاق المشغّل",
+  "de": "Player schließen",
+  "es": "Salir del reproductor",
+  "fr": "Quitter le lecteur",
+  "tr": "Oynatıcıdan çık"
+ },
+ "Family & Kids Profiles": {
+  "ar": "ملفات العائلة والأطفال",
+  "de": "Familien- und Kinderprofile",
+  "es": "Perfiles de familia y niños",
+  "fr": "Profils famille et enfants",
+  "tr": "Aile ve çocuk profilleri"
+ },
+ "Favourite Channels": {
+  "ar": "القنوات المفضلة",
+  "de": "Lieblingssender",
+  "es": "Canales favoritos",
+  "fr": "Chaînes favorites",
+  "tr": "Favori Kanallar"
+ },
+ "Favourite Genres": {
+  "ar": "الأنواع المفضلة",
+  "de": "Lieblingsgenres",
+  "es": "Géneros favoritos",
+  "fr": "Genres favoris",
+  "tr": "Favori Türler"
+ },
+ "Fetching synopsis & cast...": {
+  "ar": "جارٍ جلب القصة والممثلين…",
+  "de": "Beschreibung und Besetzung werden geladen …",
+  "es": "Cargando sinopsis y reparto…",
+  "fr": "Chargement du résumé et de la distribution…",
+  "tr": "Özet ve oyuncular yükleniyor…"
+ },
+ "Fill / Crop": {
+  "ar": "ملء / قص",
+  "de": "Füllen / Zuschneiden",
+  "es": "Rellenar / Recortar",
+  "fr": "Remplir / Rogner",
+  "tr": "Doldur / Kırp"
+ },
+ "Find a category": {
+  "ar": "ابحث عن فئة",
+  "de": "Kategorie suchen",
+  "es": "Buscar una categoría",
+  "fr": "Rechercher une catégorie",
+  "tr": "Kategori bul"
+ },
+ "Fix Playback ›": {
+  "ar": "إصلاح التشغيل ›",
+  "de": "Wiedergabe reparieren ›",
+  "es": "Arreglar reproducción ›",
+  "fr": "Corriger la lecture ›",
+  "tr": "Oynatmayı düzelt ›"
+ },
+ "Forward {1} seconds": {
+  "ar": "تقديم {1} ثانية",
+  "de": "{1} Sekunden vor",
+  "es": "Avanzar {1} segundos",
+  "fr": "Avancer de {1} secondes",
+  "tr": "{1} saniye ileri"
+ },
+ "Full Access": {
+  "ar": "وصول كامل",
+  "de": "Voller Zugriff",
+  "es": "Acceso completo",
+  "fr": "Accès complet",
+  "tr": "Tam erişim"
+ },
+ "Full available quality": {
+  "ar": "أعلى جودة متاحة",
+  "de": "Beste verfügbare Qualität",
+  "es": "Máxima calidad disponible",
+  "fr": "Meilleure qualité disponible",
+  "tr": "Mevcut en iyi kalite"
+ },
+ "Go to Profiles": {
+  "ar": "الانتقال إلى الملفات الشخصية",
+  "de": "Zu den Profilen",
+  "es": "Ir a Perfiles",
+  "fr": "Aller aux profils",
+  "tr": "Profillere git"
+ },
+ "Hide mature/adult categories & require PIN to switch out": {
+  "ar": "إخفاء فئات البالغين وطلب الرمز للخروج",
+  "de": "Kategorien für Erwachsene ausblenden und PIN zum Verlassen verlangen",
+  "es": "Ocultar categorías para adultos y pedir PIN para salir",
+  "fr": "Masquer les catégories pour adultes et demander le code pour sortir",
+  "tr": "Yetişkin kategorilerini gizle ve çıkış için PIN iste"
+ },
+ "Hide {1}": {
+  "ar": "إخفاء {1}",
+  "de": "{1} ausblenden",
+  "es": "Ocultar {1}",
+  "fr": "Masquer {1}",
+  "tr": "{1} kategorisini gizle"
+ },
+ "Incorrect PIN (default is 0000)": {
+  "ar": "الرمز غير صحيح (الافتراضي 0000)",
+  "de": "Falsche PIN (Standard: 0000)",
+  "es": "PIN incorrecto (por defecto: 0000)",
+  "fr": "Code incorrect (par défaut : 0000)",
+  "tr": "Yanlış PIN (varsayılan: 0000)"
+ },
+ "Incorrect PIN.": {
+  "ar": "الرمز غير صحيح.",
+  "de": "Falsche PIN.",
+  "es": "PIN incorrecto.",
+  "fr": "Code incorrect.",
+  "tr": "Yanlış PIN."
+ },
+ "Its watch history, favourites and Watch Later are removed here and on devices you sync with.": {
+  "ar": "سيُحذف سجل المشاهدة والمفضلة و«المشاهدة لاحقًا» هنا وعلى الأجهزة التي تزامن معها.",
+  "de": "Verlauf, Favoriten und „Später ansehen“ werden hier und auf synchronisierten Geräten gelöscht.",
+  "es": "Su historial, favoritos y Ver más tarde se eliminan aquí y en los dispositivos sincronizados.",
+  "fr": "Son historique, ses favoris et sa liste À regarder plus tard sont supprimés ici et sur les appareils synchronisés.",
+  "tr": "İzleme geçmişi, favorileri ve Daha Sonra İzle listesi burada ve eşitlenen cihazlarda silinir."
+ },
+ "Keep listening outside Park. When off, playback pauses. Video and Picture in Picture require verified Park.": {
+  "ar": "استمر في الاستماع خارج وضع الوقوف. عند الإيقاف يتوقف التشغيل مؤقتًا. الفيديو وصورة داخل صورة يتطلبان التأكد من وضع الوقوف.",
+  "de": "Außerhalb der Parkstellung weiterhören. Wenn aus, pausiert die Wiedergabe. Video und Bild-in-Bild erfordern eine bestätigte Parkstellung.",
+  "es": "Sigue escuchando fuera de P. Si está desactivado, la reproducción se pausa. El vídeo y la imagen en imagen requieren confirmar la posición P.",
+  "fr": "Continuez à écouter hors position P. Si désactivé, la lecture se met en pause. La vidéo et l'image dans l'image exigent une position P confirmée.",
+  "tr": "Park dışında dinlemeye devam edin. Kapalıyken oynatma duraklar. Video ve resim içinde resim için Park konumunun doğrulanması gerekir."
+ },
+ "Kids Mode": {
+  "ar": "وضع الأطفال",
+  "de": "Kindermodus",
+  "es": "Modo infantil",
+  "fr": "Mode Enfants",
+  "tr": "Çocuk modu"
+ },
+ "Kids Mode · Filtered": {
+  "ar": "وضع الأطفال · مُصفّى",
+  "de": "Kindermodus · gefiltert",
+  "es": "Modo infantil · filtrado",
+  "fr": "Mode Enfants · filtré",
+  "tr": "Çocuk modu · filtreli"
+ },
+ "Language": {
+  "ar": "اللغة",
+  "de": "Sprache",
+  "es": "Idioma",
+  "fr": "Langue",
+  "tr": "Dil"
+ },
+ "Languages": {
+  "ar": "اللغات",
+  "de": "Sprachen",
+  "es": "Idiomas",
+  "fr": "Langues",
+  "tr": "Diller"
+ },
+ "Later": {
+  "ar": "لاحقًا",
+  "de": "Später",
+  "es": "Después",
+  "fr": "Plus tard",
+  "tr": "Sonra"
+ },
+ "Leave the new PIN blank to remove it.": {
+  "ar": "اترك الرمز الجديد فارغًا لإزالته.",
+  "de": "Lass die neue PIN leer, um sie zu entfernen.",
+  "es": "Deja el PIN nuevo en blanco para quitarlo.",
+  "fr": "Laissez le nouveau code vide pour le supprimer.",
+  "tr": "Kaldırmak için yeni PIN'i boş bırakın."
+ },
+ "Live Audio Stream": {
+  "ar": "بث صوتي مباشر",
+  "de": "Live-Audiostream",
+  "es": "Audio en directo",
+  "fr": "Flux audio en direct",
+  "tr": "Canlı Ses Yayını"
+ },
+ "Live TV · Quick Zap": {
+  "ar": "البث المباشر · تنقّل سريع",
+  "de": "Live-TV · Schnell umschalten",
+  "es": "TV en directo · zapping rápido",
+  "fr": "TV en direct · zapping rapide",
+  "tr": "Canlı TV · hızlı geçiş"
+ },
+ "Loading channels and VOD library...": {
+  "ar": "جارٍ تحميل القنوات والمكتبة…",
+  "de": "Sender und Bibliothek werden geladen …",
+  "es": "Cargando canales y biblioteca…",
+  "fr": "Chargement des chaînes et de la bibliothèque…",
+  "tr": "Kanallar ve kitaplık yükleniyor…"
+ },
+ "Loading seasons & episodes...": {
+  "ar": "جارٍ تحميل المواسم والحلقات…",
+  "de": "Staffeln und Folgen werden geladen …",
+  "es": "Cargando temporadas y episodios…",
+  "fr": "Chargement des saisons et épisodes…",
+  "tr": "Sezonlar ve bölümler yükleniyor…"
+ },
+ "Lock screen": {
+  "ar": "قفل الشاشة",
+  "de": "Bildschirm sperren",
+  "es": "Bloquear pantalla",
+  "fr": "Verrouiller l'écran",
+  "tr": "Ekranı kilitle"
+ },
+ "Love It": {
+  "ar": "أحببته",
+  "de": "Liebe ich",
+  "es": "Me encanta",
+  "fr": "J’adore",
+  "tr": "Bayıldım"
+ },
+ "Low Data": {
+  "ar": "بيانات منخفضة",
+  "de": "Wenig Daten",
+  "es": "Datos reducidos",
+  "fr": "Données réduites",
+  "tr": "Düşük veri"
+ },
+ "Max {1} connections": {
+  "ar": "حتى {1} اتصالات",
+  "de": "Max. {1} Verbindungen",
+  "es": "Máx. {1} conexiones",
+  "fr": "{1} connexions max.",
+  "tr": "En fazla {1} bağlantı"
+ },
+ "Metered network detected": {
+  "ar": "تم اكتشاف شبكة محدودة البيانات",
+  "de": "Getaktetes Netz erkannt",
+  "es": "Red de uso medido detectada",
+  "fr": "Réseau limité détecté",
+  "tr": "Kotalı ağ algılandı"
+ },
+ "Minimum Rating": {
+  "ar": "الحد الأدنى للتقييم",
+  "de": "Mindestbewertung",
+  "es": "Valoración mínima",
+  "fr": "Note minimale",
+  "tr": "En Düşük Puan"
+ },
+ "Moods": {
+  "ar": "الأجواء",
+  "de": "Stimmungen",
+  "es": "Estados de ánimo",
+  "fr": "Ambiances",
+  "tr": "Ruh Halleri"
+ },
+ "More Options": {
+  "ar": "خيارات أخرى",
+  "de": "Weitere Optionen",
+  "es": "Más opciones",
+  "fr": "Plus d'options",
+  "tr": "Diğer seçenekler"
+ },
+ "Movies & Series": {
+  "ar": "أفلام ومسلسلات",
+  "de": "Filme & Serien",
+  "es": "Películas y series",
+  "fr": "Films et séries",
+  "tr": "Film ve Dizi"
+ },
+ "Movies for Your Stop": {
+  "ar": "أفلام لوقت التوقف",
+  "de": "Filme für deinen Stopp",
+  "es": "Películas para tu parada",
+  "fr": "Films pour votre pause",
+  "tr": "Molanız için filmler"
+ },
+ "Never": {
+  "ar": "أبدًا",
+  "de": "Nie",
+  "es": "Nunca",
+  "fr": "Jamais",
+  "tr": "Hiç"
+ },
+ "New & Trending Releases": {
+  "ar": "إصدارات جديدة ورائجة",
+  "de": "Neu & angesagt",
+  "es": "Estrenos y tendencias",
+  "fr": "Nouveautés et tendances",
+  "tr": "Yeni ve Popüler"
+ },
+ "New PIN (4 digits)": {
+  "ar": "الرمز الجديد (4 أرقام)",
+  "de": "Neue PIN (4 Ziffern)",
+  "es": "PIN nuevo (4 dígitos)",
+  "fr": "Nouveau code (4 chiffres)",
+  "tr": "Yeni PIN (4 hane)"
+ },
+ "New list name": {
+  "ar": "اسم القائمة الجديدة",
+  "de": "Name der neuen Liste",
+  "es": "Nombre de la lista nueva",
+  "fr": "Nom de la nouvelle liste",
+  "tr": "Yeni liste adı"
+ },
+ "Next Channel": {
+  "ar": "القناة التالية",
+  "de": "Nächster Sender",
+  "es": "Canal siguiente",
+  "fr": "Chaîne suivante",
+  "tr": "Sonraki kanal"
+ },
+ "No alternate audio tracks": {
+  "ar": "لا توجد مسارات صوت أخرى",
+  "de": "Keine weiteren Tonspuren",
+  "es": "No hay más pistas de audio",
+  "fr": "Aucune autre piste audio",
+  "tr": "Başka ses parçası yok"
+ },
+ "No episodes returned by provider.": {
+  "ar": "لم يُرجع المزوّد أي حلقات.",
+  "de": "Der Anbieter hat keine Folgen geliefert.",
+  "es": "El proveedor no devolvió episodios.",
+  "fr": "Le fournisseur n'a renvoyé aucun épisode.",
+  "tr": "Sağlayıcı hiç bölüm döndürmedi."
+ },
+ "No iPhone or Apple TV with OzOTV open and the same provider was found on this Wi-Fi.": {
+  "ar": "لم يُعثر على iPhone أو Apple TV يعمل عليه OzOTV بالمزوّد نفسه على شبكة Wi-Fi هذه.",
+  "de": "In diesem WLAN wurde kein iPhone oder Apple TV mit geöffnetem OzOTV und demselben Anbieter gefunden.",
+  "es": "No se encontró ningún iPhone o Apple TV con OzOTV abierto y el mismo proveedor en esta red Wi-Fi.",
+  "fr": "Aucun iPhone ou Apple TV avec OzOTV ouvert et le même fournisseur n’a été trouvé sur ce Wi-Fi.",
+  "tr": "Bu Wi-Fi ağında OzOTV açık ve aynı sağlayıcıyı kullanan bir iPhone veya Apple TV bulunamadı."
+ },
+ "No matching titles found for “{1}”": {
+  "ar": "لا توجد عناوين مطابقة لـ «{1}»",
+  "de": "Keine Titel für „{1}“ gefunden",
+  "es": "No hay títulos para «{1}»",
+  "fr": "Aucun titre trouvé pour « {1} »",
+  "tr": "“{1}” için eşleşen başlık bulunamadı"
+ },
+ "No more matches. Try another mood.": {
+  "ar": "لا مزيد من النتائج. جرّب جوًا آخر.",
+  "de": "Keine weiteren Treffer. Versuche eine andere Stimmung.",
+  "es": "No hay más coincidencias. Prueba otro estado de ánimo.",
+  "fr": "Plus de résultats. Essayez une autre ambiance.",
+  "tr": "Başka eşleşme yok. Farklı bir ruh hali deneyin."
+ },
+ "No program information": {
+  "ar": "لا توجد معلومات عن البرامج",
+  "de": "Keine Programminformationen",
+  "es": "Sin información de programas",
+  "fr": "Aucune information sur les programmes",
+  "tr": "Program bilgisi yok"
+ },
+ "No subtitles found.": {
+  "ar": "لم يُعثر على ترجمة.",
+  "de": "Keine Untertitel gefunden.",
+  "es": "No se encontraron subtítulos.",
+  "fr": "Aucun sous-titre trouvé.",
+  "tr": "Altyazı bulunamadı."
+ },
+ "Not set": {
+  "ar": "غير محدّد",
+  "de": "Nicht festgelegt",
+  "es": "Sin definir",
+  "fr": "Non défini",
+  "tr": "Ayarlanmadı"
+ },
+ "Nothing available in this category.": {
+  "ar": "لا يوجد شيء متاح في هذه الفئة.",
+  "de": "In dieser Kategorie ist nichts verfügbar.",
+  "es": "No hay nada disponible en esta categoría.",
+  "fr": "Rien de disponible dans cette catégorie.",
+  "tr": "Bu kategoride içerik yok."
+ },
+ "Nothing downloaded yet. Use the download button on a movie or episode.": {
+  "ar": "لا توجد تنزيلات بعد. استخدم زر التنزيل في فيلم أو حلقة.",
+  "de": "Noch keine Downloads. Nutze die Download-Taste bei einem Film oder einer Folge.",
+  "es": "Aún no hay descargas. Usa el botón de descarga de una película o un episodio.",
+  "fr": "Aucun téléchargement. Utilisez le bouton de téléchargement d’un film ou d’un épisode.",
+  "tr": "Henüz indirme yok. Bir film veya bölümdeki indirme düğmesini kullanın."
+ },
+ "Nothing matches your taste settings. Try allowing more languages or genres.": {
+  "ar": "لا شيء يطابق إعدادات ذوقك. جرّب السماح بلغات أو أنواع أكثر.",
+  "de": "Nichts passt zu deinem Geschmack. Erlaube mehr Sprachen oder Genres.",
+  "es": "Nada coincide con tus gustos. Permite más idiomas o géneros.",
+  "fr": "Rien ne correspond à vos goûts. Autorisez plus de langues ou de genres.",
+  "tr": "Zevk ayarlarınıza uyan bir şey yok. Daha fazla dil veya türe izin verin."
+ },
+ "Now": {
+  "ar": "الآن",
+  "de": "Jetzt",
+  "es": "Ahora",
+  "fr": "Maintenant",
+  "tr": "Şimdi"
+ },
+ "Open Episodes": {
+  "ar": "عرض الحلقات",
+  "de": "Folgen öffnen",
+  "es": "Ver episodios",
+  "fr": "Voir les épisodes",
+  "tr": "Bölümleri aç"
+ },
+ "Open Setup & QR Pairing": {
+  "ar": "فتح الإعداد والاقتران برمز QR",
+  "de": "Einrichtung und QR-Kopplung öffnen",
+  "es": "Abrir configuración y código QR",
+  "fr": "Ouvrir la configuration et le QR code",
+  "tr": "Kurulumu ve QR eşleştirmeyi aç"
+ },
+ "Options": {
+  "ar": "الخيارات",
+  "de": "Optionen",
+  "es": "Opciones",
+  "fr": "Options",
+  "tr": "Seçenekler"
+ },
+ "OzOTV cannot verify the vehicle gear.": {
+  "ar": "لا يستطيع OzOTV التأكد من وضع ناقل الحركة.",
+  "de": "OzOTV kann die Gangstellung nicht prüfen.",
+  "es": "OzOTV no puede comprobar la marcha.",
+  "fr": "OzOTV ne peut pas vérifier la position du levier.",
+  "tr": "OzOTV vitesi doğrulayamıyor."
+ },
+ "OzOTV is a media player only. It does not host, provide, or sell channels or playlists. When used in a vehicle, video playback and browsing are intended only while safely parked.": {
+  "ar": "OzOTV مشغّل وسائط فقط، ولا يستضيف أو يوفّر أو يبيع قنوات أو قوائم تشغيل. عند استخدامه في السيارة، الفيديو والتصفح مخصّصان فقط أثناء الوقوف الآمن.",
+  "de": "OzOTV ist nur ein Mediaplayer. Es hostet, liefert oder verkauft keine Sender oder Playlists. Im Fahrzeug sind Video und Stöbern nur im sicher geparkten Zustand vorgesehen.",
+  "es": "OzOTV es solo un reproductor. No aloja, ofrece ni vende canales ni listas. En un vehículo, el vídeo y la navegación son solo para cuando estés estacionado de forma segura.",
+  "fr": "OzOTV est uniquement un lecteur multimédia. Il n'héberge, ne fournit et ne vend ni chaînes ni playlists. Dans un véhicule, la vidéo et la navigation sont réservées à l'arrêt en toute sécurité.",
+  "tr": "OzOTV yalnızca bir medya oynatıcıdır. Kanal veya liste barındırmaz, sağlamaz ya da satmaz. Araçta video ve gezinme yalnızca güvenle park edilmişken içindir."
+ },
+ "OzOTV will switch to Demo Streams.": {
+  "ar": "سيتحوّل OzOTV إلى البث التجريبي.",
+  "de": "OzOTV wechselt zu den Demo-Streams.",
+  "es": "OzOTV cambiará a la demostración.",
+  "fr": "OzOTV passera aux flux de démo.",
+  "tr": "OzOTV demo yayınlara geçecek."
+ },
+ "OzOTV will switch to {1}, or to Demo Streams if it can’t connect.": {
+  "ar": "سيتحوّل OzOTV إلى {1}، أو إلى البث التجريبي إذا تعذّر الاتصال.",
+  "de": "OzOTV wechselt zu {1}, oder zu den Demo-Streams, falls keine Verbindung möglich ist.",
+  "es": "OzOTV cambiará a {1}, o a la demostración si no puede conectarse.",
+  "fr": "OzOTV passera à {1}, ou aux flux de démo si la connexion échoue.",
+  "tr": "OzOTV {1} sağlayıcısına, bağlanamazsa demo yayınlara geçecek."
+ },
+ "OzOTV · Car Mode": {
+  "ar": "OzOTV · وضع السيارة",
+  "de": "OzOTV · Automodus",
+  "es": "OzOTV · Modo coche",
+  "fr": "OzOTV · Mode voiture",
+  "tr": "OzOTV · Araç modu"
+ },
+ "PARKED": {
+  "ar": "متوقفة",
+  "de": "GEPARKT",
+  "es": "ESTACIONADO",
+  "fr": "STATIONNÉ",
+  "tr": "PARK HALİNDE"
+ },
+ "PIN protected": {
+  "ar": "محمي برمز",
+  "de": "PIN-geschützt",
+  "es": "Protegido con PIN",
+  "fr": "Protégé par code",
+  "tr": "PIN korumalı"
+ },
+ "Pause Download": {
+  "ar": "إيقاف التنزيل مؤقتًا",
+  "de": "Download pausieren",
+  "es": "Pausar descarga",
+  "fr": "Mettre en pause",
+  "tr": "İndirmeyi duraklat"
+ },
+ "Pin {1}": {
+  "ar": "تثبيت {1}",
+  "de": "{1} anheften",
+  "es": "Fijar {1}",
+  "fr": "Épingler {1}",
+  "tr": "{1} kategorisini sabitle"
+ },
+ "Pinned": {
+  "ar": "مثبّتة",
+  "de": "Angeheftet",
+  "es": "Fijada",
+  "fr": "Épinglée",
+  "tr": "Sabitlendi"
+ },
+ "Play / Pause": {
+  "ar": "تشغيل / إيقاف مؤقت",
+  "de": "Wiedergabe / Pause",
+  "es": "Reproducir / Pausar",
+  "fr": "Lecture / Pause",
+  "tr": "Oynat / Duraklat"
+ },
+ "Play Direct Stream": {
+  "ar": "تشغيل البث المباشر",
+  "de": "Direkten Stream abspielen",
+  "es": "Reproducir emisión directa",
+  "fr": "Lire le flux direct",
+  "tr": "Doğrudan yayını oynat"
+ },
+ "Play Now": {
+  "ar": "شغّل الآن",
+  "de": "Jetzt abspielen",
+  "es": "Reproducir ahora",
+  "fr": "Lire maintenant",
+  "tr": "Şimdi oynat"
+ },
+ "Playback": {
+  "ar": "التشغيل",
+  "de": "Wiedergabe",
+  "es": "Reproducción",
+  "fr": "Lecture",
+  "tr": "Oynatma"
+ },
+ "Playback paused until Park is confirmed": {
+  "ar": "التشغيل متوقف مؤقتًا حتى يتأكد وضع الوقوف",
+  "de": "Wiedergabe pausiert, bis die Parkstellung bestätigt ist",
+  "es": "Reproducción en pausa hasta confirmar la posición P",
+  "fr": "Lecture en pause jusqu'à confirmation de la position P",
+  "tr": "Park doğrulanana kadar oynatma duraklatıldı"
+ },
+ "Playback will pause outside Park or when the gear cannot be verified. Video and Picture in Picture will still be blocked.": {
+  "ar": "سيتوقف التشغيل مؤقتًا خارج وضع الوقوف أو عند تعذّر التأكد من ناقل الحركة. سيبقى الفيديو وصورة داخل صورة محظورين.",
+  "de": "Außerhalb der Parkstellung oder bei unbekanntem Gang pausiert die Wiedergabe. Video und Bild-in-Bild bleiben gesperrt.",
+  "es": "La reproducción se pausará fuera de P o si no se puede comprobar la marcha. El vídeo y la imagen en imagen seguirán bloqueados.",
+  "fr": "La lecture se mettra en pause hors position P ou si le levier ne peut pas être vérifié. La vidéo et l'image dans l'image resteront bloquées.",
+  "tr": "Park dışında veya vites doğrulanamadığında oynatma duraklar. Video ve resim içinde resim yine engellenir."
+ },
+ "Playlist URL": {
+  "ar": "رابط قائمة التشغيل",
+  "de": "Playlist-URL",
+  "es": "URL de la lista",
+  "fr": "URL de la playlist",
+  "tr": "Oynatma listesi URL'si"
+ },
+ "Preferences will return to their defaults. Your parental PIN, providers, profiles, and watch history will be kept.": {
+  "ar": "ستعود التفضيلات إلى الإعدادات الافتراضية. سيبقى رمز الرقابة الأبوية والمزوّدون والملفات الشخصية وسجل المشاهدة.",
+  "de": "Die Einstellungen werden zurückgesetzt. Jugendschutz-PIN, Anbieter, Profile und Verlauf bleiben erhalten.",
+  "es": "Las preferencias volverán a sus valores por defecto. Se conservarán el PIN parental, los proveedores, los perfiles y el historial.",
+  "fr": "Les préférences reviendront à leurs valeurs par défaut. Votre code parental, vos fournisseurs, profils et historique seront conservés.",
+  "tr": "Tercihler varsayılana döner. Ebeveyn PIN'iniz, sağlayıcılar, profiller ve izleme geçmişi korunur."
+ },
+ "Prev Channel": {
+  "ar": "القناة السابقة",
+  "de": "Vorh. Sender",
+  "es": "Canal anterior",
+  "fr": "Chaîne préc.",
+  "tr": "Önceki kanal"
+ },
+ "Previous Channel": {
+  "ar": "القناة السابقة",
+  "de": "Vorheriger Sender",
+  "es": "Canal anterior",
+  "fr": "Chaîne précédente",
+  "tr": "Önceki kanal"
+ },
+ "Profile Name (e.g. Rear Seat Kids)": {
+  "ar": "اسم الملف (مثل: أطفال المقعد الخلفي)",
+  "de": "Profilname (z. B. Kinder hinten)",
+  "es": "Nombre del perfil (p. ej., Niños atrás)",
+  "fr": "Nom du profil (ex. Enfants à l'arrière)",
+  "tr": "Profil adı (ör. Arka koltuk çocuklar)"
+ },
+ "Profiles & Parental": {
+  "ar": "الملفات الشخصية والرقابة",
+  "de": "Profile & Jugendschutz",
+  "es": "Perfiles y control parental",
+  "fr": "Profils et contrôle parental",
+  "tr": "Profiller ve ebeveyn denetimi"
+ },
+ "Program Reminders": {
+  "ar": "تذكيرات البرامج",
+  "de": "Programmerinnerungen",
+  "es": "Recordatorios de programas",
+  "fr": "Rappels de programmes",
+  "tr": "Program Hatırlatıcıları"
+ },
+ "Provider Connection Issue": {
+  "ar": "مشكلة في الاتصال بالمزوّد",
+  "de": "Problem mit der Anbieterverbindung",
+  "es": "Problema de conexión con el proveedor",
+  "fr": "Problème de connexion au fournisseur",
+  "tr": "Sağlayıcı bağlantı sorunu"
+ },
+ "Provider Setup": {
+  "ar": "إعداد المزوّد",
+  "de": "Anbieter einrichten",
+  "es": "Configuración del proveedor",
+  "fr": "Configuration du fournisseur",
+  "tr": "Sağlayıcı kurulumu"
+ },
+ "Providers & Guide": {
+  "ar": "المزوّدون والدليل",
+  "de": "Anbieter & Programm",
+  "es": "Proveedores y guía",
+  "fr": "Fournisseurs et guide",
+  "tr": "Sağlayıcılar ve rehber"
+ },
+ "Quick Phone Pairing (QR)": {
+  "ar": "اقتران سريع بالهاتف (QR)",
+  "de": "Schnelle Handy-Kopplung (QR)",
+  "es": "Vinculación rápida con el teléfono (QR)",
+  "fr": "Association rapide par téléphone (QR)",
+  "tr": "Telefonla hızlı eşleştirme (QR)"
+ },
+ "RESUME": {
+  "ar": "متابعة",
+  "de": "FORTSETZEN",
+  "es": "REANUDAR",
+  "fr": "REPRENDRE",
+  "tr": "DEVAM ET"
+ },
+ "Ready to stream on OzOTV.": {
+  "ar": "جاهز للمشاهدة على OzOTV.",
+  "de": "Bereit zum Abspielen in OzOTV.",
+  "es": "Listo para ver en OzOTV.",
+  "fr": "Prêt à lire sur OzOTV.",
+  "tr": "OzOTV'de izlemeye hazır."
+ },
+ "Recent Channels": {
+  "ar": "القنوات الأخيرة",
+  "de": "Zuletzt gesehene Sender",
+  "es": "Canales recientes",
+  "fr": "Chaînes récentes",
+  "tr": "Son Kanallar"
+ },
+ "Reconnecting ({1}/3)…": {
+  "ar": "إعادة الاتصال ({1}/3)…",
+  "de": "Neu verbinden ({1}/3) …",
+  "es": "Reconectando ({1}/3)…",
+  "fr": "Reconnexion ({1}/3)…",
+  "tr": "Yeniden bağlanıyor ({1}/3)…"
+ },
+ "Reconnects at the live edge": {
+  "ar": "يعيد الاتصال عند البث الحالي",
+  "de": "Verbindet neu am Live-Punkt",
+  "es": "Vuelve a conectar en directo",
+  "fr": "Reconnecte au direct",
+  "tr": "Canlı noktadan yeniden bağlanır"
+ },
+ "Refresh Guide": {
+  "ar": "تحديث الدليل",
+  "de": "Programm aktualisieren",
+  "es": "Actualizar guía",
+  "fr": "Actualiser le guide",
+  "tr": "Rehberi Yenile"
+ },
+ "Release Year": {
+  "ar": "سنة الإصدار",
+  "de": "Erscheinungsjahr",
+  "es": "Año de estreno",
+  "fr": "Année de sortie",
+  "tr": "Yapım Yılı"
+ },
+ "Release Years": {
+  "ar": "سنوات الإصدار",
+  "de": "Erscheinungsjahre",
+  "es": "Años de estreno",
+  "fr": "Années de sortie",
+  "tr": "Yapım Yılları"
+ },
+ "Remind Me": {
+  "ar": "ذكّرني",
+  "de": "Erinnern",
+  "es": "Recordarme",
+  "fr": "Me le rappeler",
+  "tr": "Hatırlat"
+ },
+ "Remove Love": {
+  "ar": "إلغاء الإعجاب",
+  "de": "Nicht mehr lieben",
+  "es": "Quitar «Me encanta»",
+  "fr": "Retirer le coup de cœur",
+  "tr": "Beğeniyi Kaldır"
+ },
+ "Remove Reminder": {
+  "ar": "إزالة التذكير",
+  "de": "Erinnerung entfernen",
+  "es": "Quitar recordatorio",
+  "fr": "Supprimer le rappel",
+  "tr": "Hatırlatıcıyı Kaldır"
+ },
+ "Remove saved provider?": {
+  "ar": "هل تريد إزالة المزوّد المحفوظ؟",
+  "de": "Gespeicherten Anbieter entfernen?",
+  "es": "¿Quitar el proveedor guardado?",
+  "fr": "Supprimer le fournisseur enregistré ?",
+  "tr": "Kayıtlı sağlayıcı kaldırılsın mı?"
+ },
+ "Reset Settings": {
+  "ar": "إعادة ضبط الإعدادات",
+  "de": "Einstellungen zurücksetzen",
+  "es": "Restablecer ajustes",
+  "fr": "Réinitialiser les réglages",
+  "tr": "Ayarları sıfırla"
+ },
+ "Reset all settings?": {
+  "ar": "هل تريد إعادة ضبط كل الإعدادات؟",
+  "de": "Alle Einstellungen zurücksetzen?",
+  "es": "¿Restablecer todos los ajustes?",
+  "fr": "Réinitialiser tous les réglages ?",
+  "tr": "Tüm ayarlar sıfırlansın mı?"
+ },
+ "Resume Download": {
+  "ar": "استئناف التنزيل",
+  "de": "Download fortsetzen",
+  "es": "Reanudar descarga",
+  "fr": "Reprendre le téléchargement",
+  "tr": "İndirmeyi sürdür"
+ },
+ "Resume at {1}": {
+  "ar": "متابعة من {1}",
+  "de": "Fortsetzen bei {1}",
+  "es": "Reanudar en {1}",
+  "fr": "Reprendre à {1}",
+  "tr": "{1} konumundan devam et"
+ },
+ "Retry Now": {
+  "ar": "أعد المحاولة الآن",
+  "de": "Jetzt erneut versuchen",
+  "es": "Reintentar ahora",
+  "fr": "Réessayer maintenant",
+  "tr": "Şimdi yeniden dene"
+ },
+ "Save PIN": {
+  "ar": "حفظ الرمز",
+  "de": "PIN speichern",
+  "es": "Guardar PIN",
+  "fr": "Enregistrer le code",
+  "tr": "PIN'i kaydet"
+ },
+ "Save mobile data on every stream": {
+  "ar": "توفير بيانات الجوال في كل بث",
+  "de": "Bei jedem Stream mobile Daten sparen",
+  "es": "Ahorra datos móviles en cada emisión",
+  "fr": "Économiser les données mobiles sur chaque flux",
+  "tr": "Her yayında mobil veriden tasarruf et"
+ },
+ "Saved": {
+  "ar": "محفوظ",
+  "de": "Gespeichert",
+  "es": "Guardado",
+  "fr": "Enregistré",
+  "tr": "Kaydedildi"
+ },
+ "Search channels, movies, series, or genres...": {
+  "ar": "ابحث عن قنوات أو أفلام أو مسلسلات أو أنواع…",
+  "de": "Sender, Filme, Serien oder Genres suchen …",
+  "es": "Busca canales, películas, series o géneros…",
+  "fr": "Rechercher chaînes, films, séries ou genres…",
+  "tr": "Kanal, film, dizi veya tür ara…"
+ },
+ "Selected": {
+  "ar": "محدد",
+  "de": "Ausgewählt",
+  "es": "Seleccionado",
+  "fr": "Sélectionné",
+  "tr": "Seçili"
+ },
+ "Series & Shorts": {
+  "ar": "مسلسلات وقصيرة",
+  "de": "Serien & Kurzfilme",
+  "es": "Series y cortos",
+  "fr": "Séries et courts",
+  "tr": "Diziler ve kısalar"
+ },
+ "Server URL": {
+  "ar": "رابط الخادم",
+  "de": "Server-URL",
+  "es": "URL del servidor",
+  "fr": "URL du serveur",
+  "tr": "Sunucu URL'si"
+ },
+ "Set": {
+  "ar": "محدّد",
+  "de": "Festgelegt",
+  "es": "Definido",
+  "fr": "Défini",
+  "tr": "Ayarlandı"
+ },
+ "Set Parental PIN": {
+  "ar": "تعيين رمز الرقابة الأبوية",
+  "de": "Jugendschutz-PIN festlegen",
+  "es": "Definir PIN parental",
+  "fr": "Définir un code parental",
+  "tr": "Ebeveyn PIN'i ayarla"
+ },
+ "Set a quick reminder so you don't lose track of time while charging.": {
+  "ar": "اضبط تذكيرًا سريعًا حتى لا تنسى الوقت أثناء الشحن.",
+  "de": "Stell eine kurze Erinnerung, damit du beim Laden die Zeit im Blick behältst.",
+  "es": "Pon un aviso rápido para no perder la noción del tiempo mientras cargas.",
+  "fr": "Réglez un rappel rapide pour ne pas oublier l'heure pendant la recharge.",
+  "tr": "Şarj sırasında zamanı kaçırmamak için hızlı bir hatırlatıcı ayarlayın."
+ },
+ "Settings are locked in Kids Mode": {
+  "ar": "الإعدادات مقفلة في وضع الأطفال",
+  "de": "Einstellungen sind im Kindermodus gesperrt",
+  "es": "Los ajustes están bloqueados en el modo infantil",
+  "fr": "Réglages verrouillés en mode Enfants",
+  "tr": "Çocuk modunda ayarlar kilitli"
+ },
+ "Shares Up Next, watched episodes, favourites, profiles and settings. Both devices need OzOTV open on the same Wi-Fi with the same provider. Use Sync Now once to connect them; after that it's automatic.": {
+  "ar": "يشارك «التالي» والحلقات المشاهدة والمفضلة والملفات الشخصية والإعدادات. يجب أن يكون OzOTV مفتوحًا على الجهازين على شبكة Wi-Fi نفسها وبالمزوّد نفسه. استخدم «زامن الآن» مرة واحدة لربطها، وبعدها تصبح المزامنة تلقائية.",
+  "de": "Teilt „Als Nächstes“, gesehene Folgen, Favoriten, Profile und Einstellungen. Auf beiden Geräten muss OzOTV im selben WLAN und mit demselben Anbieter geöffnet sein. Verbinde sie einmal mit „Jetzt synchronisieren“, danach geschieht es automatisch.",
+  "es": "Comparte A continuación, episodios vistos, favoritos, perfiles y ajustes. Ambos dispositivos deben tener OzOTV abierto en la misma red Wi-Fi y con el mismo proveedor. Usa Sincronizar ahora una vez para conectarlos; después será automático.",
+  "fr": "Partage À suivre, les épisodes vus, les favoris, les profils et les réglages. OzOTV doit être ouvert sur les deux appareils, sur le même Wi-Fi et avec le même fournisseur. Utilisez Synchroniser une première fois pour les connecter ; ensuite, c’est automatique.",
+  "tr": "Sıradakiler, izlenen bölümler, favoriler, profiller ve ayarlar paylaşılır. Her iki cihazda da OzOTV aynı Wi-Fi ağında ve aynı sağlayıcıyla açık olmalıdır. Bağlamak için bir kez Şimdi Eşitle'yi kullanın; sonrası otomatiktir."
+ },
+ "Show Me": {
+  "ar": "اعرض لي",
+  "de": "Zeig mir",
+  "es": "Mostrarme",
+  "fr": "Me montrer",
+  "tr": "Bana Göster"
+ },
+ "Show Video": {
+  "ar": "إظهار الفيديو",
+  "de": "Video anzeigen",
+  "es": "Mostrar vídeo",
+  "fr": "Afficher la vidéo",
+  "tr": "Videoyu göster"
+ },
+ "Show {1}": {
+  "ar": "إظهار {1}",
+  "de": "{1} anzeigen",
+  "es": "Mostrar {1}",
+  "fr": "Afficher {1}",
+  "tr": "{1} kategorisini göster"
+ },
+ "Shows car controls and the charging timer. Turning this off does not remove the Park requirement on car head units.": {
+  "ar": "يعرض عناصر تحكم السيارة ومؤقّت الشحن. إيقافه لا يلغي شرط وضع الوقوف على شاشات السيارات.",
+  "de": "Zeigt Autobedienung und Ladetimer. Ausschalten hebt die Parkpflicht auf Fahrzeugdisplays nicht auf.",
+  "es": "Muestra los controles del coche y el temporizador de carga. Desactivarlo no elimina el requisito de estar en P en pantallas de coche.",
+  "fr": "Affiche les commandes voiture et le minuteur de recharge. Le désactiver ne supprime pas l'exigence de position P sur les écrans de voiture.",
+  "tr": "Araç denetimlerini ve şarj zamanlayıcısını gösterir. Kapatmak, araç ekranlarındaki Park şartını kaldırmaz."
+ },
+ "Sign out of this provider?": {
+  "ar": "هل تريد تسجيل الخروج من هذا المزوّد؟",
+  "de": "Von diesem Anbieter abmelden?",
+  "es": "¿Cerrar sesión en este proveedor?",
+  "fr": "Se déconnecter de ce fournisseur ?",
+  "tr": "Bu sağlayıcıdan çıkış yapılsın mı?"
+ },
+ "Start QR Pairing": {
+  "ar": "بدء الاقتران برمز QR",
+  "de": "QR-Kopplung starten",
+  "es": "Iniciar vinculación QR",
+  "fr": "Démarrer l'association QR",
+  "tr": "QR eşleştirmeyi başlat"
+ },
+ "Starting now on {1}": {
+  "ar": "يبدأ الآن على {1}",
+  "de": "Beginnt jetzt auf {1}",
+  "es": "Empieza ahora en {1}",
+  "fr": "Commence maintenant sur {1}",
+  "tr": "{1} kanalında şimdi başlıyor"
+ },
+ "Stop Pairing": {
+  "ar": "إيقاف الاقتران",
+  "de": "Kopplung beenden",
+  "es": "Detener vinculación",
+  "fr": "Arrêter l'association",
+  "tr": "Eşleştirmeyi durdur"
+ },
+ "Stream Interrupted": {
+  "ar": "انقطع البث",
+  "de": "Stream unterbrochen",
+  "es": "Emisión interrumpida",
+  "fr": "Flux interrompu",
+  "tr": "Yayın kesildi"
+ },
+ "Stretch": {
+  "ar": "تمديد",
+  "de": "Strecken",
+  "es": "Estirar",
+  "fr": "Étirer",
+  "tr": "Uzat"
+ },
+ "Subtitle Timing": {
+  "ar": "توقيت الترجمة",
+  "de": "Untertitel-Timing",
+  "es": "Sincronización de subtítulos",
+  "fr": "Synchronisation des sous-titres",
+  "tr": "Altyazı Zamanlaması"
+ },
+ "Subtitle search is unavailable right now.": {
+  "ar": "البحث عن الترجمة غير متاح الآن.",
+  "de": "Die Untertitelsuche ist derzeit nicht verfügbar.",
+  "es": "La búsqueda de subtítulos no está disponible ahora.",
+  "fr": "La recherche de sous-titres est indisponible pour le moment.",
+  "tr": "Altyazı araması şu anda kullanılamıyor."
+ },
+ "Suggests movies and series from your provider. Picks are made on this device.": {
+  "ar": "يقترح أفلامًا ومسلسلات من مزوّدك. تُحدَّد الاقتراحات على هذا الجهاز.",
+  "de": "Schlägt Filme und Serien deines Anbieters vor. Die Auswahl erfolgt auf diesem Gerät.",
+  "es": "Sugiere películas y series de tu proveedor. La selección se hace en este dispositivo.",
+  "fr": "Suggère des films et séries de votre fournisseur. Les choix sont faits sur cet appareil.",
+  "tr": "Sağlayıcınızdan film ve dizi önerir. Seçimler bu cihazda yapılır."
+ },
+ "Switch to an adult profile to manage settings.": {
+  "ar": "بدّل إلى ملف شخصي للبالغين لإدارة الإعدادات.",
+  "de": "Wechsle zu einem Erwachsenenprofil, um Einstellungen zu ändern.",
+  "es": "Cambia a un perfil de adulto para gestionar los ajustes.",
+  "fr": "Passez à un profil adulte pour gérer les réglages.",
+  "tr": "Ayarları yönetmek için yetişkin profiline geçin."
+ },
+ "Sync Now": {
+  "ar": "زامن الآن",
+  "de": "Jetzt synchronisieren",
+  "es": "Sincronizar ahora",
+  "fr": "Synchroniser",
+  "tr": "Şimdi eşitle"
+ },
+ "Sync with iPhone and Apple TV": {
+  "ar": "المزامنة مع iPhone وApple TV",
+  "de": "Mit iPhone und Apple TV synchronisieren",
+  "es": "Sincronizar con iPhone y Apple TV",
+  "fr": "Synchroniser avec l’iPhone et l’Apple TV",
+  "tr": "iPhone ve Apple TV ile eşitle"
+ },
+ "Syncing…": {
+  "ar": "تجري المزامنة…",
+  "de": "Synchronisierung…",
+  "es": "Sincronizando…",
+  "fr": "Synchronisation…",
+  "tr": "Eşitleniyor…"
+ },
+ "System": {
+  "ar": "النظام",
+  "de": "System",
+  "es": "Sistema",
+  "fr": "Système",
+  "tr": "Sistem"
+ },
+ "TV guide link (XMLTV, optional)": {
+  "ar": "رابط دليل البرامج (XMLTV، اختياري)",
+  "de": "Link zum TV-Programm (XMLTV, optional)",
+  "es": "Enlace de la guía (XMLTV, opcional)",
+  "fr": "Lien du guide TV (XMLTV, facultatif)",
+  "tr": "TV rehberi bağlantısı (XMLTV, isteğe bağlı)"
+ },
+ "The connection was lost. Try again to continue.": {
+  "ar": "انقطع الاتصال. حاول مجددًا للمتابعة.",
+  "de": "Verbindung verloren. Versuche es erneut, um fortzufahren.",
+  "es": "Se perdió la conexión. Inténtalo de nuevo para continuar.",
+  "fr": "Connexion perdue. Réessayez pour continuer.",
+  "tr": "Bağlantı kesildi. Devam etmek için yeniden deneyin."
+ },
+ "The file changed on the provider. Try again.": {
+  "ar": "تغيّر الملف لدى المزوّد. حاول مجددًا.",
+  "de": "Die Datei wurde beim Anbieter geändert. Versuche es erneut.",
+  "es": "El archivo cambió en el proveedor. Inténtalo de nuevo.",
+  "fr": "Le fichier a changé chez le fournisseur. Réessayez.",
+  "tr": "Dosya sağlayıcıda değişti. Yeniden deneyin."
+ },
+ "The gear can't be read right now, so OzOTV won't show video. On BYD cars, keep the OzO Assist app running.": {
+  "ar": "تتعذّر قراءة وضع ناقل الحركة الآن، لذا لن يعرض OzOTV الفيديو. في سيارات BYD، أبقِ تطبيق OzO Assist قيد التشغيل.",
+  "de": "Der Gang kann gerade nicht gelesen werden, daher zeigt OzOTV kein Video. Lass in BYD-Autos die App OzO Assist laufen.",
+  "es": "Ahora no se puede leer la marcha, así que OzOTV no mostrará vídeo. En coches BYD, mantén abierta la app OzO Assist.",
+  "fr": "Le rapport engagé ne peut pas être lu pour le moment, OzOTV n’affichera donc pas de vidéo. Sur les voitures BYD, laissez l’app OzO Assist ouverte.",
+  "tr": "Vites şu anda okunamıyor, bu yüzden OzOTV video göstermeyecek. BYD araçlarda OzO Assist uygulamasını açık tutun."
+ },
+ "The guide has no programs for your channels.": {
+  "ar": "لا يحتوي الدليل على برامج لقنواتك.",
+  "de": "Das Programm enthält nichts für deine Sender.",
+  "es": "La guía no tiene programas para tus canales.",
+  "fr": "Le guide ne contient aucun programme pour vos chaînes.",
+  "tr": "Rehberde kanallarınız için program yok."
+ },
+ "The live stream ended. Reconnecting to the live edge.": {
+  "ar": "انتهى البث المباشر. جارٍ إعادة الاتصال بالبث الحالي.",
+  "de": "Der Livestream wurde beendet. Verbindung wird neu aufgebaut.",
+  "es": "La emisión en directo terminó. Reconectando.",
+  "fr": "Le direct s'est interrompu. Reconnexion au direct.",
+  "tr": "Canlı yayın sona erdi. Yeniden bağlanılıyor."
+ },
+ "The provider could not load this stream.": {
+  "ar": "تعذّر على المزوّد تحميل هذا البث.",
+  "de": "Der Anbieter konnte diesen Stream nicht laden.",
+  "es": "El proveedor no pudo cargar esta emisión.",
+  "fr": "Le fournisseur n'a pas pu charger ce flux.",
+  "tr": "Sağlayıcı bu yayını yükleyemedi."
+ },
+ "The provider denied access to this stream. Check your account or try another channel.": {
+  "ar": "رفض المزوّد الوصول إلى هذا البث. تحقق من حسابك أو جرّب قناة أخرى.",
+  "de": "Der Anbieter hat den Zugriff auf diesen Stream verweigert. Prüfe dein Konto oder versuche einen anderen Sender.",
+  "es": "El proveedor denegó el acceso a esta emisión. Comprueba tu cuenta o prueba otro canal.",
+  "fr": "Le fournisseur a refusé l'accès à ce flux. Vérifiez votre compte ou essayez une autre chaîne.",
+  "tr": "Sağlayıcı bu yayına erişimi reddetti. Hesabınızı kontrol edin veya başka bir kanal deneyin."
+ },
+ "The provider response could not be played as video or live audio. Try another channel.": {
+  "ar": "تعذّر تشغيل استجابة المزوّد كفيديو أو صوت مباشر. جرّب قناة أخرى.",
+  "de": "Die Antwort des Anbieters konnte nicht abgespielt werden. Versuche einen anderen Sender.",
+  "es": "No se pudo reproducir la respuesta del proveedor. Prueba otro canal.",
+  "fr": "La réponse du fournisseur n'a pas pu être lue. Essayez une autre chaîne.",
+  "tr": "Sağlayıcının yanıtı oynatılamadı. Başka bir kanal deneyin."
+ },
+ "The saved connection will be deleted. Library and profile data shared with another saved provider will be kept.": {
+  "ar": "سيُحذف الاتصال المحفوظ. ستبقى بيانات المكتبة والملفات المشتركة مع مزوّد محفوظ آخر.",
+  "de": "Die gespeicherte Verbindung wird gelöscht. Mit einem anderen Anbieter geteilte Daten bleiben erhalten.",
+  "es": "Se eliminará la conexión guardada. Se conservarán los datos compartidos con otro proveedor guardado.",
+  "fr": "La connexion enregistrée sera supprimée. Les données partagées avec un autre fournisseur enregistré seront conservées.",
+  "tr": "Kayıtlı bağlantı silinecek. Başka bir kayıtlı sağlayıcıyla paylaşılan veriler korunur."
+ },
+ "There isn't enough free space.": {
+  "ar": "لا توجد مساحة كافية.",
+  "de": "Nicht genug freier Speicher.",
+  "es": "No hay suficiente espacio libre.",
+  "fr": "Espace libre insuffisant.",
+  "tr": "Yeterli boş alan yok."
+ },
+ "This M3U series item plays directly.": {
+  "ar": "يُشغَّل هذا المسلسل من قائمة M3U مباشرة.",
+  "de": "Diese M3U-Serie wird direkt abgespielt.",
+  "es": "Esta serie M3U se reproduce directamente.",
+  "fr": "Cette série M3U se lit directement.",
+  "tr": "Bu M3U dizisi doğrudan oynatılır."
+ },
+ "This clears Continue Watching and playback progress for {1} on {2}.": {
+  "ar": "سيمسح هذا متابعة المشاهدة وتقدّم التشغيل لـ {1} على {2}.",
+  "de": "Löscht Weiterschauen und Wiedergabefortschritt für {1} bei {2}.",
+  "es": "Esto borra Seguir viendo y el progreso de {1} en {2}.",
+  "fr": "Cela efface la reprise de lecture et la progression de {1} sur {2}.",
+  "tr": "{2} üzerindeki {1} için Devam Et ve oynatma ilerlemesi temizlenir."
+ },
+ "This deletes the saved connection, cached library, and favourites, Watch Later, and watch history for this provider across all profiles.": {
+  "ar": "يحذف هذا الاتصال المحفوظ والمكتبة المخزّنة والمفضلة والمشاهدة لاحقًا وسجل المشاهدة لهذا المزوّد في كل الملفات الشخصية.",
+  "de": "Löscht Verbindung, zwischengespeicherte Bibliothek, Favoriten, Später ansehen und Verlauf dieses Anbieters in allen Profilen.",
+  "es": "Esto elimina la conexión, la biblioteca en caché, los favoritos, Ver más tarde y el historial de este proveedor en todos los perfiles.",
+  "fr": "Cela supprime la connexion, la bibliothèque en cache, les favoris, À regarder plus tard et l'historique de ce fournisseur pour tous les profils.",
+  "tr": "Bu sağlayıcının kayıtlı bağlantısını, önbellekteki kitaplığını, favorilerini, Sonra İzle listesini ve geçmişini tüm profillerde siler."
+ },
+ "This saves the new provider and uses it instead of {1}.": {
+  "ar": "يحفظ هذا المزوّد الجديد ويستخدمه بدلًا من {1}.",
+  "de": "Speichert den neuen Anbieter und verwendet ihn statt {1}.",
+  "es": "Esto guarda el proveedor nuevo y lo usa en lugar de {1}.",
+  "fr": "Cela enregistre le nouveau fournisseur et l'utilise à la place de {1}.",
+  "tr": "Yeni sağlayıcıyı kaydeder ve {1} yerine kullanır."
+ },
+ "This stream can't be downloaded.": {
+  "ar": "لا يمكن تنزيل هذا البث.",
+  "de": "Dieser Stream kann nicht geladen werden.",
+  "es": "Esta emisión no se puede descargar.",
+  "fr": "Ce flux ne peut pas être téléchargé.",
+  "tr": "Bu yayın indirilemez."
+ },
+ "This stream is no longer available from the provider.": {
+  "ar": "لم يعد هذا البث متاحًا من المزوّد.",
+  "de": "Dieser Stream ist beim Anbieter nicht mehr verfügbar.",
+  "es": "El proveedor ya no ofrece esta emisión.",
+  "fr": "Ce flux n'est plus proposé par le fournisseur.",
+  "tr": "Bu yayın artık sağlayıcıda yok."
+ },
+ "This title is no longer available from the provider.": {
+  "ar": "لم يعد هذا العنوان متاحًا لدى المزوّد.",
+  "de": "Dieser Titel ist beim Anbieter nicht mehr verfügbar.",
+  "es": "Este título ya no está disponible en el proveedor.",
+  "fr": "Ce titre n’est plus disponible chez le fournisseur.",
+  "tr": "Bu içerik artık sağlayıcıda yok."
+ },
+ "Timer stays visible in the top bar and video player.": {
+  "ar": "يبقى المؤقّت ظاهرًا في الشريط العلوي ومشغّل الفيديو.",
+  "de": "Der Timer bleibt in der oberen Leiste und im Player sichtbar.",
+  "es": "El temporizador sigue visible en la barra superior y el reproductor.",
+  "fr": "Le minuteur reste visible dans la barre supérieure et le lecteur.",
+  "tr": "Zamanlayıcı üst çubukta ve oynatıcıda görünür kalır."
+ },
+ "Top 10 Movies": {
+  "ar": "أفضل 10 أفلام",
+  "de": "Top 10 Filme",
+  "es": "Top 10 de películas",
+  "fr": "Top 10 des films",
+  "tr": "İlk 10 Film"
+ },
+ "Top 10 Series": {
+  "ar": "أفضل 10 مسلسلات",
+  "de": "Top 10 Serien",
+  "es": "Top 10 de series",
+  "fr": "Top 10 des séries",
+  "tr": "İlk 10 Dizi"
+ },
+ "Try Again": {
+  "ar": "حاول مجددًا",
+  "de": "Erneut versuchen",
+  "es": "Reintentar",
+  "fr": "Réessayer",
+  "tr": "Yeniden dene"
+ },
+ "Turn Off": {
+  "ar": "إيقاف",
+  "de": "Ausschalten",
+  "es": "Desactivar",
+  "fr": "Désactiver",
+  "tr": "Kapat"
+ },
+ "Turn off automatic driving audio?": {
+  "ar": "هل تريد إيقاف الصوت التلقائي أثناء القيادة؟",
+  "de": "Automatischen Ton beim Fahren ausschalten?",
+  "es": "¿Desactivar el audio automático al conducir?",
+  "fr": "Désactiver l'audio automatique en conduite ?",
+  "tr": "Sürüşte otomatik ses kapatılsın mı?"
+ },
+ "Unlock Screen": {
+  "ar": "فتح قفل الشاشة",
+  "de": "Bildschirm entsperren",
+  "es": "Desbloquear pantalla",
+  "fr": "Déverrouiller l'écran",
+  "tr": "Ekran kilidini aç"
+ },
+ "Unlock Settings": {
+  "ar": "فتح الإعدادات",
+  "de": "Einstellungen entsperren",
+  "es": "Desbloquear ajustes",
+  "fr": "Déverrouiller les réglages",
+  "tr": "Ayarların kilidini aç"
+ },
+ "Unpin {1}": {
+  "ar": "إلغاء تثبيت {1}",
+  "de": "{1} lösen",
+  "es": "Dejar de fijar {1}",
+  "fr": "Désépingler {1}",
+  "tr": "{1} sabitlemesini kaldır"
+ },
+ "Unplug when ready or add 5 minutes if you need more charge.": {
+  "ar": "افصل الشاحن عندما تكون جاهزًا أو أضف 5 دقائق لشحن أكثر.",
+  "de": "Stecker ziehen, wenn du bereit bist, oder 5 Minuten für mehr Ladung hinzufügen.",
+  "es": "Desconecta cuando quieras o añade 5 minutos si necesitas más carga.",
+  "fr": "Débranchez quand vous êtes prêt, ou ajoutez 5 minutes pour charger davantage.",
+  "tr": "Hazır olunca fişi çekin veya daha fazla şarj için 5 dakika ekleyin."
+ },
+ "Use Demo Streams": {
+  "ar": "استخدام البث التجريبي",
+  "de": "Demo-Streams verwenden",
+  "es": "Usar demostración",
+  "fr": "Utiliser les flux de démo",
+  "tr": "Demo yayınları kullan"
+ },
+ "Use Demo Streams instead of {1}? Your provider will stay saved.": {
+  "ar": "هل تريد استخدام البث التجريبي بدلًا من {1}؟ سيبقى مزوّدك محفوظًا.",
+  "de": "Demo-Streams statt {1} verwenden? Dein Anbieter bleibt gespeichert.",
+  "es": "¿Usar la demostración en lugar de {1}? Tu proveedor seguirá guardado.",
+  "fr": "Utiliser les flux de démo à la place de {1} ? Votre fournisseur restera enregistré.",
+  "tr": "{1} yerine demo yayınlar kullanılsın mı? Sağlayıcınız kayıtlı kalır."
+ },
+ "Use {1} instead of {2}?": {
+  "ar": "هل تريد استخدام {1} بدلًا من {2}؟",
+  "de": "{1} statt {2} verwenden?",
+  "es": "¿Usar {1} en lugar de {2}?",
+  "fr": "Utiliser {1} à la place de {2} ?",
+  "tr": "{2} yerine {1} kullanılsın mı?"
+ },
+ "Vehicle Is Parked · Continue": {
+  "ar": "السيارة متوقفة · متابعة",
+  "de": "Fahrzeug geparkt · weiter",
+  "es": "Vehículo estacionado · continuar",
+  "fr": "Véhicule stationné · continuer",
+  "tr": "Araç park halinde · devam et"
+ },
+ "Version {1}": {
+  "ar": "الإصدار {1}",
+  "de": "Version {1}",
+  "es": "Versión {1}",
+  "fr": "Version {1}",
+  "tr": "Sürüm {1}"
+ },
+ "Video is only available in Park. Automatic driving audio is off.": {
+  "ar": "الفيديو متاح في وضع الوقوف فقط. الصوت التلقائي أثناء القيادة متوقف.",
+  "de": "Video ist nur in Parkstellung verfügbar. Automatischer Ton beim Fahren ist aus.",
+  "es": "El vídeo solo está disponible en P. El audio automático al conducir está desactivado.",
+  "fr": "La vidéo n'est disponible qu'en position P. L'audio automatique en conduite est désactivé.",
+  "tr": "Video yalnızca Park konumunda kullanılabilir. Sürüşte otomatik ses kapalı."
+ },
+ "Video playback and catalog browsing are designed exclusively for parked breaks and charging stops. Always keep your eyes on the road while driving.": {
+  "ar": "تشغيل الفيديو وتصفح المكتبة مخصّصان فقط لأوقات الوقوف والشحن. أبقِ عينيك على الطريق دائمًا أثناء القيادة.",
+  "de": "Video und Stöbern sind nur für Pausen im Stand und Ladestopps gedacht. Behalte beim Fahren immer die Straße im Blick.",
+  "es": "El vídeo y la navegación son solo para paradas y recargas. Mantén siempre la vista en la carretera al conducir.",
+  "fr": "La vidéo et la navigation sont réservées aux pauses à l'arrêt et aux recharges. Gardez toujours les yeux sur la route en conduisant.",
+  "tr": "Video ve gezinme yalnızca park molaları ve şarj durakları içindir. Sürerken gözünüzü yoldan ayırmayın."
+ },
+ "Waiting": {
+  "ar": "في الانتظار",
+  "de": "Wartet",
+  "es": "En espera",
+  "fr": "En attente",
+  "tr": "Bekliyor"
+ },
+ "Watch Catch-Up": {
+  "ar": "شاهد الإعادة",
+  "de": "Nachträglich ansehen",
+  "es": "Ver en diferido",
+  "fr": "Voir en rattrapage",
+  "tr": "Tekrarını İzle"
+ },
+ "Watch from Start": {
+  "ar": "شاهد من البداية",
+  "de": "Von Anfang an ansehen",
+  "es": "Ver desde el principio",
+  "fr": "Regarder depuis le début",
+  "tr": "Baştan İzle"
+ },
+ "Watched up to here": {
+  "ar": "شوهد حتى هنا",
+  "de": "Bis hier gesehen",
+  "es": "Visto hasta aquí",
+  "fr": "Vu jusqu'ici",
+  "tr": "Buraya kadar izlendi"
+ },
+ "Welcome to OzOTV": {
+  "ar": "مرحبًا بك في OzOTV",
+  "de": "Willkommen bei OzOTV",
+  "es": "Te damos la bienvenida a OzOTV",
+  "fr": "Bienvenue sur OzOTV",
+  "tr": "OzOTV'ye hoş geldiniz"
+ },
+ "When off, downloads wait for Wi-Fi. A phone hotspot counts as mobile data.": {
+  "ar": "عند الإيقاف، تنتظر التنزيلات شبكة Wi-Fi. تُعد نقطة اتصال الهاتف بيانات جوال.",
+  "de": "Wenn aus, warten Downloads auf WLAN. Ein Handy-Hotspot zählt als mobile Daten.",
+  "es": "Si está desactivado, las descargas esperan a una red Wi-Fi. Un punto de acceso móvil cuenta como datos móviles.",
+  "fr": "Si désactivé, les téléchargements attendent le Wi-Fi. Un partage de connexion compte comme données mobiles.",
+  "tr": "Kapalıyken indirmeler Wi-Fi bekler. Telefon erişim noktası mobil veri sayılır."
+ },
+ "{1} left": {
+  "ar": "متبقٍ {1}",
+  "de": "Noch {1}",
+  "es": "Quedan {1}",
+  "fr": "{1} restantes",
+  "tr": "{1} kaldı"
+ },
+ "{1} used": {
+  "ar": "{1} مستخدمة",
+  "de": "{1} belegt",
+  "es": "{1} usados",
+  "fr": "{1} utilisés",
+  "tr": "{1} kullanılıyor"
+ },
+ "{1} versions": {
+  "ar": "{1} نسخ",
+  "de": "{1} Versionen",
+  "es": "{1} versiones",
+  "fr": "{1} versions",
+  "tr": "{1} sürüm"
+ },
+ "{1} watched": {
+  "ar": "تمت مشاهدة {1}",
+  "de": "{1} angesehen",
+  "es": "{1} vistos",
+  "fr": "{1} visionnées",
+  "tr": "{1} izlendi"
+ },
+ "‹ Back": {
+  "ar": "‹ رجوع",
+  "de": "‹ Zurück",
+  "es": "‹ Atrás",
+  "fr": "‹ Retour",
+  "tr": "‹ Geri"
+ },
+ "‹ Back to Settings": {
+  "ar": "‹ العودة إلى الإعدادات",
+  "de": "‹ Zurück zu Einstellungen",
+  "es": "‹ Volver a Ajustes",
+  "fr": "‹ Retour aux réglages",
+  "tr": "‹ Ayarlara dön"
+ },
+ "★ 6.5+": {
+  "ar": "★ 6.5+",
+  "de": "★ 6,5+",
+  "es": "★ 6.5+",
+  "fr": "★ 6,5+",
+  "tr": "★ 6,5+"
+ },
+ "★ 7.5+": {
+  "ar": "★ 7.5+",
+  "de": "★ 7,5+",
+  "es": "★ 7.5+",
+  "fr": "★ 7,5+",
+  "tr": "★ 7,5+"
+ }
+}

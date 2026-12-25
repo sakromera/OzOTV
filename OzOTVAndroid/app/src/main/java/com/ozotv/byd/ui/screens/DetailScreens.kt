@@ -1,5 +1,6 @@
 package com.ozotv.byd.ui.screens
 
+import com.ozotv.byd.l10n.tr
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -67,9 +69,14 @@ import com.ozotv.byd.state.OzOTVViewModel
 import com.ozotv.byd.ui.components.CarChip
 import com.ozotv.byd.ui.components.CarPrimaryButton
 import com.ozotv.byd.ui.components.CarSecondaryButton
+import com.ozotv.byd.ui.components.DownloadIconButton
+import com.ozotv.byd.ui.components.DownloadMovieButton
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import com.ozotv.byd.ui.components.formatDurationSeconds
 import com.ozotv.byd.ui.theme.LocalOzPalette
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MovieDetailScreen(
     item: StreamItem,
@@ -91,7 +98,7 @@ fun MovieDetailScreen(
     ) {
         item {
             CarSecondaryButton(
-                text = "Back",
+                text = tr("Back"),
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                 onClick = { viewModel.closeMovieDetails() }
             )
@@ -101,7 +108,7 @@ fun MovieDetailScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(320.dp)
+                    .heightIn(min = 320.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .background(palette.surfaceElevated)
             ) {
@@ -111,12 +118,12 @@ fun MovieDetailScreen(
                         model = bg,
                         contentDescription = item.name,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier.matchParentSize()
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .matchParentSize()
                         .background(
                             Brush.horizontalGradient(
                                 colors = listOf(Color(0xF2070A10), Color(0xC8070A10), Color(0x44070A10))
@@ -149,34 +156,36 @@ fun MovieDetailScreen(
                         Text(meta, style = MaterialTheme.typography.titleMedium, color = palette.accent)
                     }
 
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.padding(top = 6.dp)
                     ) {
                         CarPrimaryButton(
-                            text = if (resumeMs > 0L) "Resume (${formatDurationSeconds(resumeMs / 1000L)})" else "Play Movie",
+                            text = if (resumeMs > 0L) "${tr("Resume")} (${formatDurationSeconds(resumeMs / 1000L)})" else tr("Play Movie"),
                             icon = Icons.Rounded.PlayArrow,
                             onClick = { viewModel.startPlayback(LibrarySection.MOVIES, item) }
                         )
                         if (resumeMs > 0L) {
                             CarSecondaryButton(
-                                text = "Start Over",
+                                text = tr("Start Over"),
                                 icon = Icons.Rounded.Replay,
                                 onClick = { viewModel.startPlayback(LibrarySection.MOVIES, item, startFromBeginning = true) }
                             )
                         }
                         CarSecondaryButton(
-                            text = if (isFav) "Favourited" else "Favourite",
+                            text = if (isFav) tr("Favourited") else tr("Favourite"),
                             icon = if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                             active = isFav,
                             onClick = { viewModel.toggleFavourite(LibrarySection.MOVIES, item) }
                         )
                         CarSecondaryButton(
-                            text = if (isWatchLater) "In Watch Later" else "Watch Later",
+                            text = if (isWatchLater) tr("In Watch Later") else tr("Watch Later"),
                             icon = if (isWatchLater) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                             active = isWatchLater,
                             onClick = { viewModel.toggleWatchLater(LibrarySection.MOVIES, item) }
                         )
+                        DownloadMovieButton(state, viewModel, item)
                     }
                 }
             }
@@ -196,19 +205,19 @@ fun MovieDetailScreen(
                     if (state.isLoadingMovieDetails) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             CircularProgressIndicator(modifier = Modifier.size(22.dp), color = palette.accent)
-                            Text("Fetching synopsis & cast...", color = palette.textSecondary)
+                            Text(tr("Fetching synopsis & cast..."), color = palette.textSecondary)
                         }
                     }
                     Text(
-                        text = details?.plot ?: "Ready to stream on OzOTV.",
+                        text = details?.plot ?: tr("Ready to stream on OzOTV."),
                         style = MaterialTheme.typography.bodyLarge,
                         color = palette.textPrimary
                     )
                     if (!details?.director.isNullOrBlank()) {
-                        Text("Director: ${details?.director}", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+                        Text("${tr("Director")}: ${details?.director}", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
                     }
                     if (!details?.cast.isNullOrBlank()) {
-                        Text("Cast: ${details?.cast}", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+                        Text("${tr("Cast")}: ${details?.cast}", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
                     }
                 }
             }
@@ -216,6 +225,7 @@ fun MovieDetailScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SeriesDetailScreen(
     item: StreamItem,
@@ -235,6 +245,7 @@ fun SeriesDetailScreen(
     val isFav = state.isFavourite(LibrarySection.SERIES, item)
     val isWatchLater = state.isWatchLater(LibrarySection.SERIES, item)
     val seriesTitle = details?.title ?: item.name
+    val seriesEntry = state.seriesEntry(item.id)
 
     LazyColumn(
         modifier = Modifier
@@ -245,7 +256,7 @@ fun SeriesDetailScreen(
     ) {
         item {
             CarSecondaryButton(
-                text = "Back",
+                text = tr("Back"),
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                 onClick = { viewModel.closeSeriesDetails() }
             )
@@ -255,7 +266,7 @@ fun SeriesDetailScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(260.dp)
+                    .heightIn(min = 260.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .background(palette.surfaceElevated)
             ) {
@@ -265,12 +276,12 @@ fun SeriesDetailScreen(
                         model = bg,
                         contentDescription = item.name,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier.matchParentSize()
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .matchParentSize()
                         .background(
                             Brush.horizontalGradient(
                                 colors = listOf(Color(0xF2070A10), Color(0xC8070A10), Color(0x44070A10))
@@ -300,7 +311,7 @@ fun SeriesDetailScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         val nextTarget = activeSeason?.let { s ->
                             s.episodes.firstOrNull { !state.isEpisodeWatched(item.id, it.id) }?.let { s to it }
                         } ?: seasons.firstNotNullOfOrNull { s ->
@@ -312,7 +323,7 @@ fun SeriesDetailScreen(
                             val (playSeason, nextEp) = nextTarget
                             val nextIdx = playSeason.episodes.indexOfFirst { it.id == nextEp.id }.coerceAtLeast(0)
                             CarPrimaryButton(
-                                text = "Play S${playSeason.seasonNumber} E${nextEp.episodeNumber ?: (nextIdx + 1)}",
+                                text = "${tr("Play")} S${playSeason.seasonNumber} E${nextEp.episodeNumber ?: (nextIdx + 1)}",
                                 icon = Icons.Rounded.PlayArrow,
                                 onClick = {
                                     viewModel.startPlayback(
@@ -327,13 +338,13 @@ fun SeriesDetailScreen(
                             )
                         }
                         CarSecondaryButton(
-                            text = if (isFav) "Favourited" else "Favourite",
+                            text = if (isFav) tr("Favourited") else tr("Favourite"),
                             icon = if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                             active = isFav,
                             onClick = { viewModel.toggleFavourite(LibrarySection.SERIES, item) }
                         )
                         CarSecondaryButton(
-                            text = if (isWatchLater) "Saved" else "Watch Later",
+                            text = if (isWatchLater) tr("Saved") else tr("Watch Later"),
                             icon = if (isWatchLater) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                             active = isWatchLater,
                             onClick = { viewModel.toggleWatchLater(LibrarySection.SERIES, item) }
@@ -347,7 +358,7 @@ fun SeriesDetailScreen(
             item {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     CircularProgressIndicator(modifier = Modifier.size(24.dp), color = palette.accent)
-                    Text("Loading seasons & episodes...", color = palette.textSecondary)
+                    Text(tr("Loading seasons & episodes..."), color = palette.textSecondary)
                 }
             }
         } else if (seasons.isNotEmpty()) {
@@ -357,11 +368,11 @@ fun SeriesDetailScreen(
                         val doneInS = season.episodes.count { ep -> state.isEpisodeWatched(item.id, ep.id) }
                         val label = when {
                             season.episodes.isNotEmpty() && doneInS == season.episodes.size ->
-                                "Season ${season.seasonNumber} ✓"
+                                "${tr("Season {1}", season.seasonNumber)} ✓"
                             doneInS > 0 ->
-                                "Season ${season.seasonNumber} ($doneInS/${season.episodes.size})"
+                                "${tr("Season {1}", season.seasonNumber)} ($doneInS/${season.episodes.size})"
                             else ->
-                                "Season ${season.seasonNumber} (${season.episodes.size})"
+                                "${tr("Season {1}", season.seasonNumber)} (${season.episodes.size})"
                         }
                         CarChip(
                             label = label,
@@ -378,12 +389,10 @@ fun SeriesDetailScreen(
             if (activeSeason != null) {
                 val indexedEpisodes = activeSeason.episodes.mapIndexed { idx, ep -> idx to ep }
                 val watchedIndexed = indexedEpisodes.filter { (_, ep) ->
-                    val h = state.historyEntry(LibrarySection.SERIES, ep)
-                    state.isEpisodeWatched(item.id, ep.id) || h?.isNearlyComplete == true
+                    state.isEpisodeWatched(item.id, ep.id)
                 }
                 val unwatchedIndexed = indexedEpisodes.filter { (_, ep) ->
-                    val h = state.historyEntry(LibrarySection.SERIES, ep)
-                    !(state.isEpisodeWatched(item.id, ep.id) || h?.isNearlyComplete == true)
+                    !state.isEpisodeWatched(item.id, ep.id)
                 }
                 val watchedCount = watchedIndexed.size
                 val allSeasonWatched = activeSeason.episodes.isNotEmpty() && unwatchedIndexed.isEmpty()
@@ -398,28 +407,22 @@ fun SeriesDetailScreen(
                             ) {
                                 Text(
                                     text = if (watchedCount > 0) {
-                                        "$watchedCount of ${activeSeason.episodes.size} watched"
+                                        tr("{1} of {2} watched", watchedCount, activeSeason.episodes.size)
                                     } else {
-                                        "${activeSeason.episodes.size} episodes"
+                                        tr("{1} episodes", activeSeason.episodes.size)
                                     },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = if (allSeasonWatched) Color(0xFF22C55E) else palette.textSecondary,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 CarSecondaryButton(
-                                    text = if (allSeasonWatched) "Mark Season Unwatched" else "Mark Season Watched",
+                                    text = if (allSeasonWatched) tr("Mark Season Unwatched") else tr("Mark Season Watched"),
                                     icon = if (allSeasonWatched) Icons.Rounded.VisibilityOff else Icons.Rounded.DoneAll,
                                     onClick = {
                                         if (!allSeasonWatched) {
                                             manualSeasonIndex = null
                                         }
-                                        viewModel.setEpisodesWatched(
-                                            seriesId = item.id,
-                                            seriesName = seriesTitle,
-                                            seasonNumber = activeSeason.seasonNumber,
-                                            episodes = activeSeason.episodes,
-                                            watched = !allSeasonWatched
-                                        )
+                                        viewModel.setEpisodesWatched(item, activeSeason.episodes, watched = !allSeasonWatched)
                                     }
                                 )
                             }
@@ -442,7 +445,7 @@ fun SeriesDetailScreen(
                     if (watchedCount > 0) {
                         item(key = "remaining-label-${activeSeason.seasonNumber}") {
                             Text(
-                                text = "Remaining (${unwatchedIndexed.size})",
+                                text = "${tr("Remaining")} (${unwatchedIndexed.size})",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = palette.accent,
                                 fontWeight = FontWeight.Bold
@@ -459,7 +462,7 @@ fun SeriesDetailScreen(
                             episode = ep,
                             episodeIndex = idx,
                             seasonEpisodes = activeSeason.episodes,
-                            history = state.historyEntry(LibrarySection.SERIES, ep),
+                            entry = seriesEntry,
                             isWatched = false,
                             dimmed = false,
                             showCatchUp = showCatchUp,
@@ -474,23 +477,12 @@ fun SeriesDetailScreen(
                                 )
                             },
                             onToggleWatched = {
-                                viewModel.setEpisodesWatched(
-                                    seriesId = item.id,
-                                    seriesName = seriesTitle,
-                                    seasonNumber = activeSeason.seasonNumber,
-                                    episodes = listOf(ep),
-                                    watched = true
-                                )
+                                viewModel.setEpisodesWatched(item, listOf(ep), watched = true)
                             },
                             onCatchUpToHere = {
-                                viewModel.setEpisodesWatched(
-                                    seriesId = item.id,
-                                    seriesName = seriesTitle,
-                                    seasonNumber = activeSeason.seasonNumber,
-                                    episodes = upToHere,
-                                    watched = true
-                                )
-                            }
+                                viewModel.setEpisodesWatched(item, upToHere, watched = true)
+                            },
+                            downloadButton = { DownloadIconButton(state, viewModel, ep, item, activeSeason.seasonNumber) }
                         )
                     }
                 }
@@ -519,7 +511,7 @@ fun SeriesDetailScreen(
                                         modifier = Modifier.size(20.dp)
                                     )
                                     Text(
-                                        text = "Watched Episodes (${watchedIndexed.size})",
+                                        text = "${tr("Watched Episodes")} (${watchedIndexed.size})",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = palette.textPrimary,
                                         fontWeight = FontWeight.Bold,
@@ -527,7 +519,7 @@ fun SeriesDetailScreen(
                                     )
                                     Icon(
                                         imageVector = if (showWatchedEpisodes) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                        contentDescription = if (showWatchedEpisodes) "Hide" else "Show",
+                                        contentDescription = if (showWatchedEpisodes) tr("Hide") else tr("Show"),
                                         tint = Color(0xFF22C55E)
                                     )
                                 }
@@ -542,7 +534,7 @@ fun SeriesDetailScreen(
                                     episode = ep,
                                     episodeIndex = idx,
                                     seasonEpisodes = activeSeason.episodes,
-                                    history = state.historyEntry(LibrarySection.SERIES, ep),
+                                    entry = seriesEntry,
                                     isWatched = true,
                                     dimmed = true,
                                     showCatchUp = false,
@@ -557,15 +549,10 @@ fun SeriesDetailScreen(
                                         )
                                     },
                                     onToggleWatched = {
-                                        viewModel.setEpisodesWatched(
-                                            seriesId = item.id,
-                                            seriesName = seriesTitle,
-                                            seasonNumber = activeSeason.seasonNumber,
-                                            episodes = listOf(ep),
-                                            watched = false
-                                        )
+                                        viewModel.setEpisodesWatched(item, listOf(ep), watched = false)
                                     },
-                                    onCatchUpToHere = {}
+                                    onCatchUpToHere = {},
+                                    downloadButton = { DownloadIconButton(state, viewModel, ep, item, activeSeason.seasonNumber) }
                                 )
                             }
                         }
@@ -578,7 +565,7 @@ fun SeriesDetailScreen(
                                 episode = ep,
                                 episodeIndex = idx,
                                 seasonEpisodes = activeSeason.episodes,
-                                history = state.historyEntry(LibrarySection.SERIES, ep),
+                                entry = seriesEntry,
                                 isWatched = true,
                                 dimmed = false,
                                 showCatchUp = false,
@@ -593,15 +580,10 @@ fun SeriesDetailScreen(
                                     )
                                 },
                                 onToggleWatched = {
-                                    viewModel.setEpisodesWatched(
-                                        seriesId = item.id,
-                                        seriesName = seriesTitle,
-                                        seasonNumber = activeSeason.seasonNumber,
-                                        episodes = listOf(ep),
-                                        watched = false
-                                    )
+                                    viewModel.setEpisodesWatched(item, listOf(ep), watched = false)
                                 },
-                                onCatchUpToHere = {}
+                                onCatchUpToHere = {},
+                                downloadButton = { DownloadIconButton(state, viewModel, ep, item, activeSeason.seasonNumber) }
                             )
                         }
                     }
@@ -611,16 +593,16 @@ fun SeriesDetailScreen(
             item {
                 Text(
                     text = if (!item.directSource.isNullOrBlank()) {
-                        "This M3U series item plays directly."
+                        tr("This M3U series item plays directly.")
                     } else {
-                        "No episodes returned by provider."
+                        tr("No episodes returned by provider.")
                     },
                     color = palette.textSecondary
                 )
                 if (!item.directSource.isNullOrBlank()) {
                     Spacer(Modifier.height(10.dp))
                     CarPrimaryButton(
-                        text = "Play Direct Stream",
+                        text = tr("Play Direct Stream"),
                         icon = Icons.Rounded.PlayArrow,
                         onClick = { viewModel.startPlayback(LibrarySection.SERIES, item) }
                     )
@@ -638,15 +620,19 @@ private fun AndroidEpisodeRow(
     episode: StreamItem,
     episodeIndex: Int,
     seasonEpisodes: List<StreamItem>,
-    history: com.ozotv.byd.model.WatchHistoryEntry?,
+    entry: com.ozotv.byd.model.WatchHistoryEntry?,
     isWatched: Boolean,
     dimmed: Boolean,
     showCatchUp: Boolean,
     onPlay: () -> Unit,
     onToggleWatched: () -> Unit,
-    onCatchUpToHere: () -> Unit
+    onCatchUpToHere: () -> Unit,
+    downloadButton: @Composable () -> Unit
 ) {
     val palette = LocalOzPalette.current
+    val resumeMs = entry?.resumeMs(episode.id) ?: 0L
+    // Only the current episode's length is saved, so only it can show how far along it is.
+    val progress = if (resumeMs > 0L && entry?.playableItem?.id == episode.id) entry.progressFraction else 0f
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -692,9 +678,9 @@ private fun AndroidEpisodeRow(
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = Color(0xFF041017))
                     }
-                    if (history != null && !isWatched && history.progressFraction > 0.02f) {
+                    if (!isWatched && progress > 0.02f) {
                         LinearProgressIndicator(
-                            progress = { history.progressFraction },
+                            progress = { progress },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)
@@ -721,7 +707,7 @@ private fun AndroidEpisodeRow(
                                 color = Color(0xFF22C55E)
                             ) {
                                 Text(
-                                    text = "WATCHED",
+                                    text = tr("WATCHED"),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFF041017),
                                     fontWeight = FontWeight.ExtraBold,
@@ -737,9 +723,9 @@ private fun AndroidEpisodeRow(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (history != null && !isWatched) {
+                    if (resumeMs > 0L && !isWatched) {
                         Text(
-                            text = "Resume at ${formatDurationSeconds(history.positionMs / 1000L)}",
+                            text = tr("Resume at {1}", formatDurationSeconds(resumeMs / 1000L)),
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary
                         )
@@ -760,7 +746,7 @@ private fun AndroidEpisodeRow(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "Watched up to here",
+                                text = tr("Watched up to here"),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.accent,
                                 fontWeight = FontWeight.SemiBold
@@ -772,15 +758,16 @@ private fun AndroidEpisodeRow(
                     IconButton(onClick = onCatchUpToHere) {
                         Icon(
                             imageVector = Icons.Rounded.DoneAll,
-                            contentDescription = "Mark Episode & Previous as Watched",
+                            contentDescription = tr("Mark Episode & Previous as Watched"),
                             tint = palette.accent
                         )
                     }
                 }
+                downloadButton()
                 IconButton(onClick = onToggleWatched) {
                     Icon(
                         imageVector = if (isWatched) Icons.Rounded.CheckCircle else Icons.Rounded.CheckCircleOutline,
-                        contentDescription = if (isWatched) "Mark as Unwatched" else "Mark as Watched",
+                        contentDescription = if (isWatched) tr("Mark as Unwatched") else tr("Mark as Watched"),
                         tint = if (isWatched) Color(0xFF22C55E) else palette.textSecondary
                     )
                 }

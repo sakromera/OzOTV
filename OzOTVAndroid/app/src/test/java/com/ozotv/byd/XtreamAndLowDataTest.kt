@@ -75,7 +75,7 @@ class XtreamAndLowDataTest {
     fun distinguishesForbiddenStreamsFromTransientFailures() {
         val denied = PlaybackSourcePolicy.failure(403, invalidFormat = false)
         assertFalse(denied.retryable)
-        assertTrue(denied.message.contains("HTTP 403"))
+        assertEquals(403, denied.httpStatus)
         assertFalse(PlaybackSourcePolicy.failure(null, invalidFormat = true).retryable)
         assertTrue(PlaybackSourcePolicy.failure(503, invalidFormat = false).retryable)
     }

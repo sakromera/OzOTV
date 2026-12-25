@@ -1,5 +1,6 @@
 package com.ozotv.byd.ui.screens
 
+import com.ozotv.byd.l10n.tr
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
@@ -71,6 +72,14 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import kotlinx.coroutines.launch
+import com.ozotv.byd.state.DownloadedSubtitle
+import com.ozotv.byd.data.Trakt
+import com.ozotv.byd.data.SubtitleResult
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.Search
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -118,6 +127,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -164,7 +174,8 @@ fun PlayerScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val palette = LocalOzPalette.current
-    val isLive = request.section == LibrarySection.LIVE
+    val isLive = request.section == LibrarySection.LIVE && request.catchUp == null
+    val guide by viewModel.guide.collectAsState()
 
     var showControls by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
@@ -211,8 +222,9 @@ fun PlayerScreen(
     val trackSelector = remember { DefaultTrackSelector(context) }
 
     val exoPlayer = remember(context) {
-        val dataSourceFactory = OkHttpDataSource.Factory(XtreamClient.sharedHttpClient)
-            .setUserAgent(XtreamClient.USER_AGENT)
+        val dataSourceFactory = DefaultDataSource.Factory(
+            context, OkHttpDataSource.Factory(XtreamClient.sharedHttpClient).setUserAgent(XtreamClient.USER_AGENT)
+        )
         // Live uses the user's buffer preference (0.6s-5s start); VOD keeps a snappy 1.5s start.
         // 35s max buffer for hotspot resilience.
         val startBufferMs = if (isLive) state.settings.liveBufferMs.coerceIn(250, 8_000) else 1_500
@@ -338,6 +350,8 @@ fun PlayerScreen(
         }
     }
 
+    var downloadedSubtitle by remember(request.resolvedUrl) { mutableStateOf<DownloadedSubtitle?>(null) }
+
     fun prepareMedia(url: String, asHls: Boolean = false, playWhenReady: Boolean = true) {
         val metadata = MediaMetadata.Builder()
             .setTitle(request.item.name)
@@ -347,6 +361,17 @@ fun PlayerScreen(
             .setUri(Uri.parse(url))
             .setMimeType(if (asHls) MimeTypes.APPLICATION_M3U8 else null)
             .setMediaMetadata(metadata)
+            .setSubtitleConfigurations(listOfNotNull(downloadedSubtitle?.let { subtitle ->
+                MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subtitle.file))
+                    .setMimeType(
+                        when (subtitle.format) {
+                            "vtt" -> MimeTypes.TEXT_VTT
+                            "ass", "ssa" -> MimeTypes.TEXT_SSA
+                            else -> MimeTypes.APPLICATION_SUBRIP
+                        }
+                    )
+                    .setLanguage(subtitle.language).setLabel(DOWNLOADED_SUBTITLE).setSelectionFlags(C.SELECTION_FLAG_DEFAULT).build()
+            }))
             .build()
         exoPlayer.setMediaItem(mediaItem)
         if (!isLive && savedVodPositionMs > 0L) {
@@ -354,6 +379,15 @@ fun PlayerScreen(
         }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = playWhenReady && canPlay()
+    }
+
+    /** Media3 only reads extra subtitles while preparing, so the video reloads at the same position. */
+    fun showDownloadedSubtitle(subtitle: DownloadedSubtitle) {
+        savedVodPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = exoPlayer.playWhenReady
+        downloadedSubtitle = subtitle
+        trackSelector.parameters = trackSelector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).clearOverridesOfType(C.TRACK_TYPE_TEXT).build()
+        prepareMedia(request.resolvedUrl, playWhenReady = wasPlaying)
     }
 
     // Reconnects after an error or an unexpected end. Live rejoins the live edge; VOD resumes in place.
@@ -406,6 +440,7 @@ fun PlayerScreen(
     // Player listener (state, track updates, auto-play next episode, error generation).
     DisposableEffect(exoPlayer, request) {
         var triedHls = false
+        var selectedSubtitleFor: DownloadedSubtitle? = null
         var loadFailure: LoadEventInfo? = null
         val analyticsListener = object : AnalyticsListener {
             override fun onLoadError(
@@ -431,10 +466,13 @@ fun PlayerScreen(
                 if (playbackState == Player.STATE_ENDED && isLive) {
                     // A live stream should never end; recover through the same path as a playback error.
                     isBuffering = false
-                    playerError = PlaybackSourcePolicy.Failure("The live stream ended. Reconnecting to the live edge.", true)
+                    playerError = PlaybackSourcePolicy.Failure(/* l10n */ "The live stream ended. Reconnecting to the live edge.", true)
                     errorGeneration += 1
                 }
                 if (playbackState == Player.STATE_ENDED && !isLive) {
+                    // Saved before the next episode starts, which makes this one no longer the current episode.
+                    val length = exoPlayer.duration.coerceAtLeast(0L)
+                    viewModel.recordPlaybackProgress(request, length, length, forcePersist = true)
                     if (sleepChoice == SLEEP_END_OF_EPISODE) {
                         sleepChoice = SLEEP_OFF
                         exoPlayer.pause()
@@ -445,9 +483,11 @@ fun PlayerScreen(
                     val currentIdx = queue.indexOfFirst { it.id == request.item.id }
                     if (currentIdx >= 0 && currentIdx + 1 < queue.size) {
                         val currentUi = viewModel.uiState.value
+                        // A download from another provider isn't in the active provider's watch history.
+                        val hasHistory = request.providerAccountKey == currentUi.activeProvider.accountKey
                         val nextEp = queue.subList(currentIdx + 1, queue.size).firstOrNull { ep ->
-                            !currentUi.isEpisodeWatched(request.seriesId, ep.id)
-                        } ?: return
+                            !hasHistory || !currentUi.isEpisodeWatched(request.seriesId, ep.id)
+                        }?.takeIf(request::mayFollow) ?: return
                         viewModel.startPlayback(
                             section = LibrarySection.SERIES,
                             item = nextEp,
@@ -463,11 +503,19 @@ fun PlayerScreen(
 
             override fun onTracksChanged(tracks: Tracks) {
                 currentTracks = tracks
+                // The video may have its own track in the same language; the one just downloaded should show.
+                val subtitle = tracks.groups.firstOrNull { it.type == C.TRACK_TYPE_TEXT && it.getTrackFormat(0).label == DOWNLOADED_SUBTITLE }
+                if (subtitle != null && selectedSubtitleFor != downloadedSubtitle) {
+                    selectedSubtitleFor = downloadedSubtitle
+                    trackSelector.parameters = trackSelector.buildUponParameters()
+                        .setOverrideForType(TrackSelectionOverride(subtitle.mediaTrackGroup, 0)).build()
+                }
                 updatePiPReadiness()
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                viewModel.scrobble(request, if (playing) Trakt.Action.START else Trakt.Action.PAUSE, exoPlayer.currentPosition, exoPlayer.duration)
                 updatePiPReadiness()
             }
 
@@ -522,6 +570,11 @@ fun PlayerScreen(
             exoPlayer.removeListener(listener)
             exoPlayer.removeAnalyticsListener(analyticsListener)
         }
+    }
+
+    // Separate from the listener above, which restarts when the rest of the series loads during playback.
+    DisposableEffect(exoPlayer, request.item.id, request.resolvedUrl) {
+        onDispose { viewModel.scrobble(request, Trakt.Action.STOP, exoPlayer.currentPosition, exoPlayer.duration) }
     }
 
     // Smart exponential-backoff reconnect (1.5s -> 3s -> 6s) keyed on errorGeneration so an in-flight retry
@@ -737,13 +790,6 @@ fun PlayerScreen(
                         val allowVideo = viewModel.canShowVideoNow()
                         player = if (allowVideo) exoPlayer else null
                         visibility = if (allowVideo) View.VISIBLE else View.INVISIBLE
-                        subtitleView?.setFractionalTextSize(
-                            when (state.settings.subtitleSize) {
-                                "small" -> 0.042f
-                                "large" -> 0.072f
-                                else -> 0.056f
-                            }
-                        )
                         layoutParams = FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
@@ -751,6 +797,26 @@ fun PlayerScreen(
                     }
                 },
                 update = { view ->
+                    view.subtitleView?.setFractionalTextSize(
+                        when (state.settings.subtitleSize) {
+                            "small" -> 0.042f
+                            "large" -> 0.072f
+                            else -> 0.056f
+                        }
+                    )
+                    view.subtitleView?.setApplyEmbeddedStyles(state.settings.subtitleColor == "white")
+                    view.subtitleView?.setStyle(
+                        CaptionStyleCompat(
+                            when (state.settings.subtitleColor) {
+                                "yellow" -> android.graphics.Color.YELLOW
+                                "cyan" -> android.graphics.Color.CYAN
+                                "green" -> android.graphics.Color.GREEN
+                                else -> android.graphics.Color.WHITE
+                            },
+                            android.graphics.Color.argb(state.settings.subtitleBackground, 0, 0, 0), android.graphics.Color.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_OUTLINE, android.graphics.Color.BLACK, null
+                        )
+                    )
                     view.resizeMode = resizeMode
                     view.keepScreenOn = isPlaying
                 },
@@ -769,12 +835,12 @@ fun PlayerScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Text("Playback paused until Park is confirmed", style = MaterialTheme.typography.titleLarge)
+                Text(tr("Playback paused until Park is confirmed"), style = MaterialTheme.typography.titleLarge)
                 Text(
-                    if (state.vehicleGear == VehicleGear.UNKNOWN) "OzOTV cannot verify the vehicle gear."
-                    else "Video is only available in Park. Automatic driving audio is off."
+                    if (state.vehicleGear == VehicleGear.UNKNOWN) tr("OzOTV cannot verify the vehicle gear.")
+                    else tr("Video is only available in Park. Automatic driving audio is off.")
                 )
-                CarSecondaryButton(text = "Close", onClick = { viewModel.closePlayback() })
+                CarSecondaryButton(text = tr("Close"), onClick = { viewModel.closePlayback() })
             }
             return@Box
         }
@@ -796,7 +862,7 @@ fun PlayerScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     CarSecondaryButton(
-                        text = "Exit Player",
+                        text = tr("Exit Player"),
                         icon = Icons.AutoMirrored.Rounded.ArrowBack,
                         onClick = { viewModel.closePlayback() }
                     )
@@ -808,15 +874,15 @@ fun PlayerScreen(
                         ) {
                             Icon(Icons.Rounded.DirectionsCar, contentDescription = null, tint = palette.warning)
                             Text(
-                                if (state.isCarHardware && state.vehicleGear == VehicleGear.UNKNOWN) "Audio only · Park could not be verified"
-                                else "Audio only · Video is off",
+                                if (state.isCarHardware && state.vehicleGear == VehicleGear.UNKNOWN) tr("Audio only · Park could not be verified")
+                                else tr("Audio only · Video is off"),
                                 color = palette.textPrimary
                             )
                         }
                     }
                     if (state.isVideoParked) {
                         CarPrimaryButton(
-                            text = "Show Video",
+                            text = tr("Show Video"),
                             icon = Icons.Rounded.PlayArrow,
                             onClick = { viewModel.setDrivingAudioOnlyMode(false) }
                         )
@@ -849,7 +915,7 @@ fun PlayerScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (isLive) "Live Audio Stream" else "VOD Audio Stream · ${formatDurationSeconds(positionMs / 1000L)}",
+                        text = if (isLive) tr("Live Audio Stream") else "${tr("Audio Only")} · ${formatDurationSeconds(positionMs / 1000L)}",
                         style = MaterialTheme.typography.titleMedium,
                         color = palette.textSecondary
                     )
@@ -860,7 +926,7 @@ fun PlayerScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isLive) {
-                        LargeRoundControl(Icons.Rounded.SkipPrevious, "Prev Channel") { zapLive(-1) }
+                        LargeRoundControl(Icons.Rounded.SkipPrevious, tr("Prev Channel")) { zapLive(-1) }
                     } else {
                         LargeRoundControl(Icons.Rounded.Replay10, "-${skipStepSeconds}s") {
                             exoPlayer.seekTo((exoPlayer.currentPosition - skipStepMs).coerceAtLeast(0L))
@@ -868,14 +934,14 @@ fun PlayerScreen(
                     }
                     LargeRoundControl(
                         icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        description = "Play / Pause",
+                        description = tr("Play / Pause"),
                         primary = true,
                         sizeDp = 86
                     ) {
                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                     }
                     if (isLive) {
-                        LargeRoundControl(Icons.Rounded.SkipNext, "Next Channel") { zapLive(1) }
+                        LargeRoundControl(Icons.Rounded.SkipNext, tr("Next Channel")) { zapLive(1) }
                     } else {
                         LargeRoundControl(Icons.Rounded.Forward10, "+${skipStepSeconds}s") {
                             exoPlayer.seekTo(exoPlayer.currentPosition + skipStepMs)
@@ -909,18 +975,18 @@ fun PlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        if (playerError?.retryable == true && reconnectAttempt < 3) "Reconnecting (${reconnectAttempt + 1}/3)..." else "Stream Interrupted",
+                        if (playerError?.retryable == true && reconnectAttempt < 3) tr("Reconnecting ({1}/3)…", reconnectAttempt + 1) else tr("Stream Interrupted"),
                         style = MaterialTheme.typography.titleLarge,
                         color = palette.textPrimary
                     )
                     Text(
-                        playerError?.message.orEmpty(),
+                        playerError?.let { tr(it.message) + it.httpStatus?.let { code -> " (HTTP $code)" }.orEmpty() }.orEmpty(),
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textSecondary
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         CarPrimaryButton(
-                            text = "Retry Now",
+                            text = tr("Retry Now"),
                             icon = Icons.Rounded.Refresh,
                             onClick = {
                                 playerError = null
@@ -930,7 +996,7 @@ fun PlayerScreen(
                             }
                         )
                         CarSecondaryButton(
-                            text = "Close",
+                            text = tr("Close"),
                             onClick = { viewModel.closePlayback() }
                         )
                     }
@@ -967,7 +1033,7 @@ fun PlayerScreen(
                     .padding(24.dp)
             ) {
                 CarPrimaryButton(
-                    text = "Unlock Screen",
+                    text = tr("Unlock Screen"),
                     icon = Icons.Rounded.LockOpen,
                     onClick = { isLocked = false }
                 )
@@ -1012,7 +1078,7 @@ fun PlayerScreen(
                                 .clip(CircleShape)
                                 .background(Color(0x88101624))
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = tr("Back"), tint = Color.White)
                         }
                         Column {
                             Row(
@@ -1049,7 +1115,8 @@ fun PlayerScreen(
                                 }
                             }
                             val nowProgram = if (isLive) {
-                                state.shortEpgByStreamId[request.item.streamId]?.firstOrNull { it.isNow() }?.title
+                                (remember(guide.guide, request.item) { guide.guide?.forChannel(request.item) }?.ifEmpty { null }
+                                    ?: state.shortEpgByStreamId[request.item.streamId])?.firstOrNull { it.isNow() }?.title
                             } else request.seriesName
                             if (!nowProgram.isNullOrBlank()) {
                                 Text(nowProgram, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
@@ -1063,18 +1130,18 @@ fun PlayerScreen(
                     ) {
                         PlayerChargingTimerPill(viewModel = viewModel)
                         if (compactWidth) {
-                            HudIconButton(Icons.Rounded.Headphones, "Audio-Only") { viewModel.setDrivingAudioOnlyMode(true) }
-                            HudIconButton(Icons.Rounded.Settings, "Player Options", active = showOptions) {
+                            HudIconButton(Icons.Rounded.Headphones, tr("Audio-Only")) { viewModel.setDrivingAudioOnlyMode(true) }
+                            HudIconButton(Icons.Rounded.Settings, tr("Player Options"), active = showOptions) {
                                 showOptions = !showOptions; showDrawer = false; showCcPanel = false
                             }
                         } else {
                             CarSecondaryButton(
-                                text = "Audio-Only",
+                                text = tr("Audio-Only"),
                                 icon = Icons.Rounded.Headphones,
                                 onClick = { viewModel.setDrivingAudioOnlyMode(true) }
                             )
                             CarSecondaryButton(
-                                text = "Options",
+                                text = tr("Options"),
                                 icon = Icons.Rounded.Settings,
                                 active = showOptions,
                                 onClick = { showOptions = !showOptions; showDrawer = false; showCcPanel = false }
@@ -1087,29 +1154,29 @@ fun PlayerScreen(
                                 .clip(CircleShape)
                                 .background(Color(0x88101624))
                         ) {
-                            Icon(Icons.Rounded.Lock, contentDescription = "Lock screen", tint = Color.White)
+                            Icon(Icons.Rounded.Lock, contentDescription = tr("Lock screen"), tint = Color.White)
                         }
                     }
                 }
 
                 // Center Play/Pause & Skip / Zap Controls
-                if (!showOptions && !showCcPanel) {
+                if (!showOptions && !showCcPanel && playerError == null) {
                     Row(
                         modifier = Modifier.align(Alignment.Center),
                         horizontalArrangement = Arrangement.spacedBy(32.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (isLive) {
-                            LargeRoundControl(Icons.Rounded.SkipPrevious, "Previous Channel") { zapLive(-1) }
+                            LargeRoundControl(Icons.Rounded.SkipPrevious, tr("Previous Channel")) { zapLive(-1) }
                         } else {
-                            LargeRoundControl(Icons.Rounded.Replay10, "Back ${skipStepSeconds}s") {
+                            LargeRoundControl(Icons.Rounded.Replay10, tr("Back {1} seconds", skipStepSeconds)) {
                                 exoPlayer.seekTo((exoPlayer.currentPosition - skipStepMs).coerceAtLeast(0L))
                             }
                         }
 
                         LargeRoundControl(
                             icon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            description = "Play / Pause",
+                            description = tr("Play / Pause"),
                             primary = true,
                             sizeDp = 78
                         ) {
@@ -1117,9 +1184,9 @@ fun PlayerScreen(
                         }
 
                         if (isLive) {
-                            LargeRoundControl(Icons.Rounded.SkipNext, "Next Channel") { zapLive(1) }
+                            LargeRoundControl(Icons.Rounded.SkipNext, tr("Next Channel")) { zapLive(1) }
                         } else {
-                            LargeRoundControl(Icons.Rounded.Forward10, "Forward ${skipStepSeconds}s") {
+                            LargeRoundControl(Icons.Rounded.Forward10, tr("Forward {1} seconds", skipStepSeconds)) {
                                 exoPlayer.seekTo(exoPlayer.currentPosition + skipStepMs)
                             }
                         }
@@ -1182,6 +1249,12 @@ fun PlayerScreen(
                     AudioSubtitlesPanel(
                         tracks = currentTracks,
                         trackSelector = trackSelector,
+                        search = if (isLive) null else ({ viewModel.searchSubtitles(request) }),
+                        downloaded = downloadedSubtitle,
+                        onDownload = { result -> viewModel.downloadSubtitle(result)?.also(::showDownloadedSubtitle) != null },
+                        onDelay = { change ->
+                            downloadedSubtitle?.let { current -> showDownloadedSubtitle(viewModel.withSubtitleDelay(current, current.delayMs + change)) }
+                        },
                         compact = compactWidth,
                         modifier = Modifier.align(Alignment.Center)
                     )
@@ -1245,7 +1318,7 @@ fun PlayerScreen(
                         }
                         if (drawerItems.isNotEmpty()) {
                             CarSecondaryButton(
-                                text = if (isLive) "Channels (${drawerItems.size})" else "Episodes (${drawerItems.size})",
+                                text = if (isLive) "${tr("Channels")} (${drawerItems.size})" else "${tr("Episodes")} (${drawerItems.size})",
                                 icon = Icons.AutoMirrored.Rounded.QueueMusic,
                                 active = showDrawer,
                                 onClick = { showDrawer = !showDrawer; showOptions = false; showCcPanel = false }
@@ -1255,7 +1328,7 @@ fun PlayerScreen(
                         }
 
                         CarSecondaryButton(
-                            text = if (compactWidth) "CC" else "Audio & Subtitles",
+                            text = if (compactWidth) "CC" else tr("Audio & Subtitles"),
                             icon = Icons.Rounded.ClosedCaption,
                             active = showCcPanel,
                             onClick = { showCcPanel = !showCcPanel; showOptions = false; showDrawer = false }
@@ -1375,6 +1448,8 @@ private fun HudIconButton(
         Icon(icon, contentDescription = description, tint = if (active) palette.accent else Color.White)
     }
 }
+
+private const val DOWNLOADED_SUBTITLE = "OpenSubtitles"
 
 private enum class PlayerOptionsPage { MAIN, FIX_PLAYBACK }
 
@@ -1515,13 +1590,13 @@ private fun PlayerOptionsOverlay(
     LaunchedEffect(page) { runCatching { firstFocus.requestFocus() } }
 
     PlayerPanel(
-        title = if (page == PlayerOptionsPage.MAIN) "Player Options" else "Fix Playback",
+        title = if (page == PlayerOptionsPage.MAIN) tr("Player Options") else tr("Fix Playback"),
         compact = compact,
         modifier = modifier
     ) {
         if (page == PlayerOptionsPage.MAIN) {
             if (!isLive) {
-                OptionSection(Icons.Rounded.Speed, "Playback Speed") {
+                OptionSection(Icons.Rounded.Speed, tr("Playback Speed")) {
                     SPEED_OPTIONS.forEachIndexed { idx, speed ->
                         CarChip(
                             label = speedLabel(speed),
@@ -1534,13 +1609,13 @@ private fun PlayerOptionsOverlay(
             }
 
             val sleepDetail = when {
-                sleepChoice == SLEEP_END_OF_EPISODE -> "End of episode"
-                sleepChoice > 0 && sleepRemainingSec > 0L -> "${formatDurationSeconds(sleepRemainingSec)} left"
+                sleepChoice == SLEEP_END_OF_EPISODE -> tr("End of episode")
+                sleepChoice > 0 && sleepRemainingSec > 0L -> tr("{1} left", formatDurationSeconds(sleepRemainingSec))
                 else -> null
             }
-            OptionSection(Icons.Rounded.Bedtime, "Sleep Timer", sleepDetail) {
+            OptionSection(Icons.Rounded.Bedtime, tr("Sleep Timer"), sleepDetail) {
                 CarChip(
-                    label = "Off",
+                    label = tr("Off"),
                     selected = sleepChoice == SLEEP_OFF,
                     onClick = { onSleepChange(SLEEP_OFF) },
                     modifier = if (isLive) Modifier.focusRequester(firstFocus) else Modifier
@@ -1554,45 +1629,45 @@ private fun PlayerOptionsOverlay(
                 }
                 if (!isLive) {
                     CarChip(
-                        label = "End of Episode",
+                        label = tr("End of Episode"),
                         selected = sleepChoice == SLEEP_END_OF_EPISODE,
                         onClick = { onSleepChange(SLEEP_END_OF_EPISODE) }
                     )
                 }
             }
 
-            OptionSection(Icons.Rounded.AspectRatio, "Aspect Ratio") {
-                CarChip("Auto / Fit", resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT, { onResizeModeChange(AspectRatioFrameLayout.RESIZE_MODE_FIT) })
-                CarChip("Fill / Crop", resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM, { onResizeModeChange(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) })
-                CarChip("Stretch", resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FILL, { onResizeModeChange(AspectRatioFrameLayout.RESIZE_MODE_FILL) })
+            OptionSection(Icons.Rounded.AspectRatio, tr("Aspect Ratio")) {
+                CarChip(tr("Auto / Fit"), resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT, { onResizeModeChange(AspectRatioFrameLayout.RESIZE_MODE_FIT) })
+                CarChip(tr("Fill / Crop"), resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM, { onResizeModeChange(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) })
+                CarChip(tr("Stretch"), resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FILL, { onResizeModeChange(AspectRatioFrameLayout.RESIZE_MODE_FILL) })
             }
 
-            OptionSection(Icons.Rounded.HighQuality, "Quality") {
-                CarChip("Full Quality", !lowDataEnabled, { if (lowDataEnabled) onLowDataToggle() })
-                CarChip("Low Data", lowDataEnabled, { if (!lowDataEnabled) onLowDataToggle() })
+            OptionSection(Icons.Rounded.HighQuality, tr("Quality")) {
+                CarChip(tr("Full Quality"), !lowDataEnabled, { if (lowDataEnabled) onLowDataToggle() })
+                CarChip(tr("Low Data"), lowDataEnabled, { if (!lowDataEnabled) onLowDataToggle() })
             }
 
             CarSecondaryButton(
-                text = "Fix Playback ›",
+                text = tr("Fix Playback ›"),
                 icon = Icons.Rounded.Build,
                 onClick = { onPageChange(PlayerOptionsPage.FIX_PLAYBACK) },
                 modifier = Modifier.fillMaxWidth()
             )
         } else {
             CarChip(
-                label = "‹ Back",
+                label = tr("‹ Back"),
                 selected = false,
                 onClick = { onPageChange(PlayerOptionsPage.MAIN) },
                 modifier = Modifier.focusRequester(firstFocus)
             )
             if (isLive) {
-                OptionSection(Icons.Rounded.Refresh, "Restart Stream", "Reconnects at the live edge") {
-                    CarChip("Restart Stream", false, onRestartStream)
+                OptionSection(Icons.Rounded.Refresh, tr("Restart Stream"), tr("Reconnects at the live edge")) {
+                    CarChip(tr("Restart Stream"), false, onRestartStream)
                 }
             }
-            OptionSection(Icons.Rounded.Build, "Stream Diagnostics", if (diagnosticsEnabled) "On" else "Off") {
-                CarChip("On", diagnosticsEnabled, { if (!diagnosticsEnabled) onDiagnosticsToggle() })
-                CarChip("Off", !diagnosticsEnabled, { if (diagnosticsEnabled) onDiagnosticsToggle() })
+            OptionSection(Icons.Rounded.Build, tr("Stream Diagnostics"), if (diagnosticsEnabled) tr("On") else tr("Off")) {
+                CarChip(tr("On"), diagnosticsEnabled, { if (!diagnosticsEnabled) onDiagnosticsToggle() })
+                CarChip(tr("Off"), !diagnosticsEnabled, { if (diagnosticsEnabled) onDiagnosticsToggle() })
             }
         }
     }
@@ -1602,19 +1677,36 @@ private fun PlayerOptionsOverlay(
 private fun AudioSubtitlesPanel(
     tracks: Tracks,
     trackSelector: DefaultTrackSelector,
+    search: (suspend () -> List<SubtitleResult>?)?,
+    downloaded: DownloadedSubtitle?,
+    onDownload: suspend (SubtitleResult) -> Boolean,
+    onDelay: suspend (Long) -> Unit,
     compact: Boolean,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalOzPalette.current
-    val audioOptions = remember(tracks) { trackOptions(tracks, C.TRACK_TYPE_AUDIO, "Audio") }
+    val scope = rememberCoroutineScope()
+    var results by remember { mutableStateOf<List<SubtitleResult>?>(null) }
+    var isBusy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    fun run(work: suspend () -> Unit) {
+        if (isBusy) return
+        scope.launch {
+            isBusy = true
+            message = null
+            try { work() } finally { isBusy = false }
+        }
+    }
+    val audioLabel = tr("Audio")
+    val audioOptions = remember(tracks, audioLabel) { trackOptions(tracks, C.TRACK_TYPE_AUDIO, audioLabel) }
     val subtitleOptions = remember(tracks) { trackOptions(tracks, C.TRACK_TYPE_TEXT, "CC") }
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    PlayerPanel(title = "Audio & Subtitles", compact = compact, modifier = modifier) {
-        OptionSection(Icons.Rounded.Headphones, "Audio") {
+    PlayerPanel(title = tr("Audio & Subtitles"), compact = compact, modifier = modifier) {
+        OptionSection(Icons.Rounded.Headphones, tr("Audio")) {
             if (audioOptions.isEmpty()) {
-                Text("No alternate audio tracks", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+                Text(tr("No alternate audio tracks"), style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
             }
             audioOptions.forEachIndexed { idx, opt ->
                 CarChip(
@@ -1630,9 +1722,9 @@ private fun AudioSubtitlesPanel(
             }
         }
 
-        OptionSection(Icons.Rounded.ClosedCaption, "Subtitles") {
+        OptionSection(Icons.Rounded.ClosedCaption, tr("Subtitles")) {
             CarChip(
-                label = "Off",
+                label = tr("Off"),
                 selected = subtitleOptions.none { it.isSelected },
                 onClick = {
                     trackSelector.parameters = trackSelector.buildUponParameters()
@@ -1652,6 +1744,31 @@ private fun AudioSubtitlesPanel(
                             .build()
                     }
                 )
+            }
+        }
+
+        if (search != null) {
+            OptionSection(Icons.Rounded.Search, tr("Download Subtitles"), "OpenSubtitles") {
+                results?.forEach { result ->
+                    CarChip(label = listOf(result.language, result.title.take(48)).filter { it.isNotBlank() }.joinToString(" · "), selected = false, onClick = {
+                        run { message = if (onDownload(result)) null else /* l10n */ "Could not download these subtitles. Try another." }
+                    })
+                }
+                if (results == null) CarChip(label = tr("Search"), selected = false, onClick = {
+                    run {
+                        val found = search()
+                        results = found?.ifEmpty { null }
+                        message = if (found == null) /* l10n */ "Subtitle search is unavailable right now." else if (found.isEmpty()) /* l10n */ "No subtitles found." else null
+                    }
+                })
+                if (isBusy) CircularProgressIndicator(modifier = Modifier.size(24.dp), color = palette.accent)
+                message?.let { Text(tr(it), style = MaterialTheme.typography.bodyMedium, color = palette.warning) }
+            }
+        }
+        if (downloaded != null) {
+            OptionSection(Icons.Rounded.Timer, tr("Subtitle Timing"), "%+.1fs".format(Locale.US, downloaded.delayMs / 1000.0)) {
+                CarChip(label = tr("0.5s Earlier"), selected = false, onClick = { run { onDelay(-500L) } })
+                CarChip(label = tr("0.5s Later"), selected = false, onClick = { run { onDelay(500L) } })
             }
         }
     }

@@ -5,11 +5,17 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.BYDAUTO_GEARBOX_GET" />
 
     <!-- Optional hardware declarations so phones, tablets, Android TV, and car head units all accept the APK -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
+
+    <!-- OzO Assist can report Park on cars that don't let other apps read the gear -->
+    <queries>
+        <package android:name="ozo.assist" />
+    </queries>
 
     <application
         android:name=".OzOTVBydApp"
@@ -37,5 +43,7 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <receiver android:name=".guide.ReminderReceiver" android:exported="false" />
     </application>
 </manifest>

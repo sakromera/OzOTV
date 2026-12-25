@@ -1,5 +1,12 @@
 package com.ozotv.byd.ui.components
 
+import com.ozotv.byd.l10n.tr
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -171,7 +178,11 @@ fun CarChip(
     }
 }
 
+/** [label] is an English key for [tr]. */
+data class CardAction(val label: String, val icon: ImageVector, val onClick: () -> Unit)
+
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 fun MediaCard(
     item: StreamItem,
     section: LibrarySection,
@@ -180,10 +191,14 @@ fun MediaCard(
     width: Dp = 210.dp,
     progressFraction: Float? = null,
     subtitle: String? = null,
-    badge: String? = null
+    badge: String? = null,
+    highlightBadge: Boolean = false,
+    /** Shown behind a "more" button on the card, so it works by touch, remote and mouse. */
+    actions: List<CardAction> = emptyList()
 ) {
     val palette = LocalOzPalette.current
     val isLive = section == LibrarySection.LIVE
+    var showActions by remember { mutableStateOf(false) }
     val aspect = if (isLive) 16f / 10f else 16f / 10f
     var focused by remember { mutableStateOf(false) }
 
@@ -193,7 +208,7 @@ fun MediaCard(
             .onFocusChanged { focused = it.isFocused }
             .scale(if (focused) 1.04f else 1f)
             .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick),
+            .combinedClickable(onLongClick = if (actions.isEmpty()) null else ({ showActions = true }), onClick = onClick),
         shape = RoundedCornerShape(18.dp),
         color = palette.surface,
         border = BorderStroke(if (focused) 2.5.dp else 1.dp, if (focused) palette.accent else palette.border)
@@ -254,13 +269,37 @@ fun MediaCard(
                         )
                 )
 
+                if (actions.isNotEmpty()) {
+                    Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                        IconButton(onClick = { showActions = true }, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = tr("More Options"), tint = Color.White)
+                        }
+                        DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
+                            actions.forEach { action ->
+                                DropdownMenuItem(
+                                    text = { Text(tr(action.label)) },
+                                    leadingIcon = { Icon(action.icon, contentDescription = null) },
+                                    onClick = {
+                                        showActions = false
+                                        action.onClick()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (badge != null) {
                     Surface(
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(10.dp),
                         shape = RoundedCornerShape(8.dp),
-                        color = if (isLive) palette.danger else palette.accentContainer.copy(alpha = 0.92f)
+                        color = when {
+                            highlightBadge -> Color(0xFF22C55E)
+                            isLive -> palette.danger
+                            else -> palette.accentContainer.copy(alpha = 0.92f)
+                        }
                     ) {
                         Text(
                             text = badge,
@@ -311,7 +350,7 @@ fun MediaCard(
                 ) {
                     Icon(
                         Icons.Rounded.PlayArrow,
-                        contentDescription = "Play",
+                        contentDescription = tr("Play"),
                         tint = Color(0xFF041017),
                         modifier = Modifier.size(22.dp)
                     )
@@ -344,7 +383,7 @@ fun MediaCard(
                 val meta = subtitle ?: listOfNotNull(
                     item.releaseYear?.toString(),
                     item.genreText
-                ).joinToString(" · ").ifBlank { section.label }
+                ).joinToString(" · ").ifBlank { tr(section.label) }
                 Text(
                     text = meta,
                     style = MaterialTheme.typography.bodyMedium,
