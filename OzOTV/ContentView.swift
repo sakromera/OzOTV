@@ -448,7 +448,7 @@ struct ContentView: View {
                     var mutableSettings = appSettings
                     let local = userStore.exportSyncBundle(credentials: clean, appSettings: mutableSettings)
                     let outcome = OzSyncMerger.merge(local: local, remote: pendingSetupBundle, allowCrossAccountOverride: true)
-                    _ = userStore.applyMergedSyncBundle(outcome.merged, currentSettings: &mutableSettings, iptvStore: store, allowCrossAccount: true)
+                    userStore.applyMergedSyncBundle(outcome.merged, currentSettings: &mutableSettings, iptvStore: store)
                     appSettings = mutableSettings
                     if var summary = providerSwitchResult {
                         summary.restoredFavouritesCount = userStore.favourites.count
@@ -536,18 +536,20 @@ struct ContentView: View {
     private func refreshLANShareState() {
         // Advertise on home Wi-Fi for Companion remote, 2-way profile/taste/config sync, and Handoff
         lanSync.syncAccountKey = OzSyncAccountKey.make(from: credentials)
-        lanSync.syncExchangeHandler = { incoming in
+        lanSync.syncExchangeHandler = { sealed in
+            guard userStore.holdsData(for: credentials),
+                  let incoming = OzSyncSeal.open(sealed, for: credentials) else { return nil }
             var mutableSettings = appSettings
             let local = userStore.exportSyncBundle(credentials: credentials, appSettings: mutableSettings)
             let outcome = OzSyncMerger.merge(local: local, remote: incoming)
             if outcome.didChangeLocal {
-                _ = userStore.applyMergedSyncBundle(outcome.merged, currentSettings: &mutableSettings, iptvStore: store)
+                userStore.applyMergedSyncBundle(outcome.merged, currentSettings: &mutableSettings, iptvStore: store)
                 appSettings = mutableSettings
                 let effective = userStore.effectiveSettingsForProfile(mutableSettings)
                 userStore.refreshRecommendations(store: store, settings: effective)
                 userStore.syncTopShelf(store: store, credentials: credentials, settings: effective, playbackURLProvider: resolvePlaybackURL)
             }
-            return outcome.merged
+            return OzSyncSeal.seal(outcome.merged, for: credentials).map { (reply: $0, peerName: incoming.deviceName) }
         }
         lanSync.deviceSetupHandler = { setup in
             guard setup.credentials.isComplete, receivedProviderSetup == nil else { return false }

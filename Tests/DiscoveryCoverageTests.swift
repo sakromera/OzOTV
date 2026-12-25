@@ -956,14 +956,29 @@ enum DiscoveryCoverageTests {
                      "Must reject sync merge across different provider accounts")
 
         // 4. Framed zlib wire codec + NearbySyncEnvelope round-trip for syncExchange & deviceSetup
-        let rawSync = NearbySyncEnvelope.encode(.syncExchange(outcome.merged))!
+        let sealed = OzSyncSeal.seal(outcome.merged, for: credsA)!
+        let rawSync = NearbySyncEnvelope.encode(.syncExchange(sealed))!
         let framedSync = OzSyncFrameCodec.encode(rawSync)!
         precondition(OzSyncFrameCodec.hasMagicHeader(framedSync) && OzSyncFrameCodec.expectedTotalLength(fromHeader: framedSync) == framedSync.count)
-        if case let .syncExchange(decodedBundle)? = NearbySyncEnvelope.decode(from: framedSync) {
-            precondition(decodedBundle == outcome.merged, "Framed zlib syncExchange must round-trip identically")
+        if case let .syncExchange(received)? = NearbySyncEnvelope.decode(from: framedSync) {
+            precondition(OzSyncSeal.open(received, for: credsA) == outcome.merged, "Framed zlib syncExchange must round-trip identically")
         } else {
             preconditionFailure("Failed to decode framed .syncExchange envelope")
         }
+
+        // Only the same provider sign-in opens it, and nothing readable is left in the message
+        var wrongPassword = credsA
+        wrongPassword.password += "x"
+        precondition(OzSyncSeal.open(sealed, for: wrongPassword) == nil && OzSyncSeal.open(sealed, for: credsB) == nil
+                     && OzSyncSeal.open(sealed, for: .empty) == nil && OzSyncSeal.seal(outcome.merged, for: .empty) == nil)
+        var tampered = sealed
+        tampered[tampered.count / 2] ^= 1
+        precondition(OzSyncSeal.open(tampered, for: credsA) == nil, "A changed message must be refused")
+        precondition(!String(decoding: rawSync, as: UTF8.self).contains(keyA) && !String(decoding: rawSync, as: UTF8.self).contains("4321"))
+        let unsealed = try! JSONSerialization.data(withJSONObject: [
+            "kind": "syncExchange", "syncBundle": try! JSONSerialization.jsonObject(with: JSONEncoder().encode(outcome.merged))
+        ])
+        precondition(NearbySyncEnvelope.decode(from: unsealed) == nil, "Unencrypted requests must no longer be answered")
 
         let setupPayload = OzDeviceSetupPayload(pairingCode: "4829", credentials: credsA, bundle: outcome.merged)
         let framedSetup = OzSyncFrameCodec.encode(NearbySyncEnvelope.encode(.deviceSetup(setupPayload))!)!

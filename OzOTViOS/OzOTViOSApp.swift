@@ -3444,17 +3444,19 @@ private struct IOSRootView: View {
     private func refreshLANShareState() {
         guard scenePhase == .active else { return }
         lanSync.syncAccountKey = OzSyncAccountKey.make(from: credentials)
-        lanSync.syncExchangeHandler = { incoming in
+        lanSync.syncExchangeHandler = { sealed in
+            guard userStore.holdsData(for: credentials),
+                  let incoming = OzSyncSeal.open(sealed, for: credentials) else { return nil }
             var mutableSettings = appSettings
             let local = userStore.exportSyncBundle(credentials: credentials, appSettings: mutableSettings)
             let outcome = OzSyncMerger.merge(local: local, remote: incoming)
             if outcome.didChangeLocal {
-                _ = userStore.applyMergedSyncBundle(outcome.merged, currentSettings: &mutableSettings, iptvStore: store)
+                userStore.applyMergedSyncBundle(outcome.merged, currentSettings: &mutableSettings, iptvStore: store)
                 appSettings = mutableSettings
                 let effective = userStore.effectiveSettingsForProfile(mutableSettings)
                 userStore.refreshRecommendations(store: store, settings: effective)
             }
-            return outcome.merged
+            return OzSyncSeal.seal(outcome.merged, for: credentials).map { (reply: $0, peerName: incoming.deviceName) }
         }
         lanSync.startCompanionHost()
         if syncWithICloud && credentials.isComplete {

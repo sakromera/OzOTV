@@ -2437,11 +2437,45 @@ nonisolated enum UserProfileStore {
 nonisolated enum OzSyncAccountKey {
     /// Deterministic SHA-256 account key from normalized provider server + username so unrelated accounts never merge.
     static func make(from credentials: ProviderCredentials) -> String {
-        let clean = credentials.normalized
-        guard clean.isComplete else { return "" }
-        let raw = "\(clean.sourceType.rawValue)|\(clean.server.lowercased())|\(clean.username.lowercased())"
+        guard let raw = identity(of: credentials) else { return "" }
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    fileprivate static func identity(of credentials: ProviderCredentials) -> String? {
+        let clean = credentials.normalized
+        guard clean.isComplete else { return nil }
+        return "\(clean.sourceType.rawValue)|\(clean.server.lowercased())|\(clean.username.lowercased())"
+    }
+}
+
+/// Encrypts sync data with a key made from the provider sign-in, so only devices with the same account can read or send it.
+/// `OzSyncAccountKey` can't protect it, because that is no secret. The Android app's `SyncSeal` must match.
+nonisolated enum OzSyncSeal {
+    static func seal(_ bundle: OzSyncBundle, for credentials: ProviderCredentials) -> Data? {
+        guard let key = key(for: credentials),
+              let raw = try? JSONEncoder().encode(bundle),
+              let framed = OzSyncFrameCodec.encode(raw) else { return nil }
+        return try? AES.GCM.seal(framed, using: key).combined
+    }
+
+    static func open(_ sealed: Data, for credentials: ProviderCredentials) -> OzSyncBundle? {
+        guard let key = key(for: credentials),
+              let box = try? AES.GCM.SealedBox(combined: sealed),
+              let framed = try? AES.GCM.open(box, using: key),
+              let raw = OzSyncFrameCodec.decodePayload(fromFrame: framed) else { return nil }
+        return try? JSONDecoder().decode(OzSyncBundle.self, from: raw)
+    }
+
+    private static func key(for credentials: ProviderCredentials) -> SymmetricKey? {
+        guard let identity = OzSyncAccountKey.identity(of: credentials) else { return nil }
+        // A playlist has no password; its link is already part of the identity.
+        let password = credentials.sourceType == .xtream ? credentials.password.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data("\(identity)|\(password)".utf8)),
+            info: Data("OzOTV sync v1".utf8),
+            outputByteCount: 32
+        )
     }
 }
 
@@ -3121,7 +3155,8 @@ nonisolated enum NearbySyncMessage: Equatable, Sendable {
     case handoff(HandoffPlaybackPayload)
     case companionCommand(CompanionCommand)
     case companionStatus(CompanionNowPlayingState)
-    case syncExchange(OzSyncBundle)
+    /// Sealed by `OzSyncSeal`.
+    case syncExchange(Data)
     case deviceSetup(OzDeviceSetupPayload)
 }
 
@@ -3140,7 +3175,7 @@ nonisolated struct NearbySyncEnvelope: Codable, Sendable {
     var handoff: HandoffPlaybackPayload?
     var companionCommand: CompanionCommand?
     var companionStatus: CompanionNowPlayingState?
-    var syncBundle: OzSyncBundle?
+    var sealedSync: Data?
     var deviceSetup: OzDeviceSetupPayload?
 
     static func encode(_ message: NearbySyncMessage) -> Data? {
@@ -3153,8 +3188,8 @@ nonisolated struct NearbySyncEnvelope: Codable, Sendable {
             return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .companionCommand, companionCommand: cmd))
         case .companionStatus(let status):
             return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .companionStatus, companionStatus: status))
-        case .syncExchange(let bundle):
-            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .syncExchange, syncBundle: bundle))
+        case .syncExchange(let sealed):
+            return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .syncExchange, sealedSync: sealed))
         case .deviceSetup(let setup):
             return try? JSONEncoder().encode(NearbySyncEnvelope(kind: .deviceSetup, deviceSetup: setup))
         }
@@ -3183,8 +3218,8 @@ nonisolated struct NearbySyncEnvelope: Codable, Sendable {
                     return .companionStatus(status)
                 }
             case .syncExchange:
-                if let bundle = envelope.syncBundle {
-                    return .syncExchange(bundle)
+                if let sealed = envelope.sealedSync {
+                    return .syncExchange(sealed)
                 }
             case .deviceSetup:
                 if let setup = envelope.deviceSetup, setup.credentials.normalized.isComplete {

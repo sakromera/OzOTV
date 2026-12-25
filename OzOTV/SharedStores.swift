@@ -4797,6 +4797,11 @@ final class UserLibraryStore {
 
     // MARK: Multi-Device Canonical Sync Bundle Export & Apply
 
+    /// False while switching providers, when the saved lists and the sign-in briefly belong to different accounts.
+    func holdsData(for credentials: ProviderCredentials) -> Bool {
+        activeProviderScopeKey == ProviderScopeKey.make(from: credentials)
+    }
+
     /// Exports ALL profiles' data, shared settings, and EPG config into a portable `OzSyncBundle`.
     func exportSyncBundle(
         credentials: ProviderCredentials,
@@ -4884,23 +4889,12 @@ final class UserLibraryStore {
     }
 
     /// Persists a merged `OzSyncBundle` across ALL profiles, updates active live state, merges shared AppSettings
-    /// (preserving device-local settings), and updates EPG config.
-    @discardableResult
+    /// (preserving device-local settings), and updates EPG config. Callers check first that it belongs to the active provider.
     func applyMergedSyncBundle(
         _ merged: OzSyncBundle,
         currentSettings: inout AppSettings,
-        iptvStore: IPTVStore? = nil,
-        allowCrossAccount: Bool = false
-    ) -> Bool {
-        // Never allow an in-flight sync from a previous provider to overwrite the newly active provider's library
-        if !allowCrossAccount, !merged.accountKey.isEmpty, !activeProviderScopeKey.isEmpty {
-            let expectedWireKey = OzSyncAccountKey.make(from: cachedCredentials)
-            let matchesCanonical = (merged.accountKey == activeProviderScopeKey)
-            let matchesWire = (!expectedWireKey.isEmpty && merged.accountKey == expectedWireKey)
-            if !matchesCanonical && !matchesWire {
-                return false
-            }
-        }
+        iptvStore: IPTVStore? = nil
+    ) {
         let defaults = UserDefaults.standard
 
         // 1. Profiles & tombstones
@@ -4999,7 +4993,6 @@ final class UserLibraryStore {
 
         migrateWatchLaterIntoFavourites(syncCloud: false)
         pruneStaleLastPlayed()
-        return true
     }
 
     @ObservationIgnored private weak var cachedStore: IPTVStore?
@@ -5539,7 +5532,8 @@ final class NearbyProviderSync {
     var lastSyncedAt: Date? = UserDefaults.standard.object(forKey: "ozotv.lastDeviceSyncAt.v1") as? Date
     var lastSyncedPeerName: String? = UserDefaults.standard.string(forKey: "ozotv.lastDeviceSyncPeer.v1")
     var lastSyncSummary: String?
-    @ObservationIgnored var syncExchangeHandler: ((OzSyncBundle) -> OzSyncBundle?)?
+    /// Takes and returns sealed data. Returns nil, so nothing is answered, when the sender has a different provider account.
+    @ObservationIgnored var syncExchangeHandler: ((Data) -> (reply: Data, peerName: String)?)?
     @ObservationIgnored var deviceSetupHandler: ((OzDeviceSetupPayload) -> Bool)?
     @ObservationIgnored private var debouncedSyncTask: Task<Void, Never>?
 
@@ -5634,11 +5628,11 @@ final class NearbyProviderSync {
                     }
                     if let data, let message = NearbySyncEnvelope.decode(from: data) {
                         switch message {
-                        case .syncExchange(let incomingBundle):
-                            if let mergedReply = self.syncExchangeHandler?(incomingBundle),
-                               let rawReply = NearbySyncEnvelope.encode(.syncExchange(mergedReply)),
+                        case .syncExchange(let sealed):
+                            if let answer = self.syncExchangeHandler?(sealed),
+                               let rawReply = NearbySyncEnvelope.encode(.syncExchange(answer.reply)),
                                let framed = OzSyncFrameCodec.encode(rawReply) {
-                                self.recordSyncSuccess(peerName: incomingBundle.deviceName, summary: "Synced with \(incomingBundle.deviceName)")
+                                self.recordSyncSuccess(peerName: answer.peerName, summary: "Synced with \(answer.peerName)")
                                 connection.send(content: framed, isComplete: true, completion: .contentProcessed { _ in
                                     connection.cancel()
                                 })
@@ -5755,8 +5749,9 @@ final class NearbyProviderSync {
     }
 
     /// 1-RTT bidirectional profile/taste/history/settings sync over framed zlib TCP with a discovered peer.
-    func exchangeSyncBundle(_ localBundle: OzSyncBundle, with peer: Peer) async -> OzSyncBundle? {
-        guard let raw = NearbySyncEnvelope.encode(.syncExchange(localBundle)),
+    func exchangeSyncBundle(_ localBundle: OzSyncBundle, credentials: ProviderCredentials, with peer: Peer) async -> OzSyncBundle? {
+        guard let sealed = OzSyncSeal.seal(localBundle, for: credentials),
+              let raw = NearbySyncEnvelope.encode(.syncExchange(sealed)),
               let framed = OzSyncFrameCodec.encode(raw) else {
             return nil
         }
@@ -5781,8 +5776,8 @@ final class NearbyProviderSync {
                         }
                         Self.receiveFramedMessage(on: connection) { replyData in
                             if let replyData,
-                               case let .syncExchange(replyBundle) = NearbySyncEnvelope.decode(from: replyData) {
-                                finish(replyBundle)
+                               case let .syncExchange(sealedReply) = NearbySyncEnvelope.decode(from: replyData) {
+                                finish(OzSyncSeal.open(sealedReply, for: credentials))
                             } else {
                                 finish(nil)
                             }
@@ -5850,7 +5845,7 @@ final class NearbyProviderSync {
         appSettings: AppSettings,
         onSettingsUpdated: @escaping @MainActor (AppSettings) -> Void
     ) async {
-        guard credentials.isComplete, !isSyncing else { return }
+        guard credentials.isComplete, !isSyncing, userStore.holdsData(for: credentials) else { return }
         isSyncing = true
         defer { isSyncing = false }
 
@@ -5866,7 +5861,7 @@ final class NearbyProviderSync {
                 let outcome = OzSyncMerger.merge(local: workingBundle, remote: cloudBundle)
                 if outcome.didChangeLocal {
                     workingBundle = outcome.merged
-                    _ = userStore.applyMergedSyncBundle(workingBundle, currentSettings: &mutableSettings, iptvStore: store)
+                    userStore.applyMergedSyncBundle(workingBundle, currentSettings: &mutableSettings, iptvStore: store)
                     anyLocalChange = true
                     syncedPeers.append("iCloud")
                 }
@@ -5890,12 +5885,12 @@ final class NearbyProviderSync {
                     continue
                 }
             }
-            if let remoteMerged = await exchangeSyncBundle(workingBundle, with: peer) {
+            if let remoteMerged = await exchangeSyncBundle(workingBundle, credentials: credentials, with: peer) {
                 guard userStore.activeProviderScopeKey == expectedScopeKey else { return }
                 let outcome = OzSyncMerger.merge(local: workingBundle, remote: remoteMerged)
                 if outcome.didChangeLocal {
                     workingBundle = outcome.merged
-                    _ = userStore.applyMergedSyncBundle(workingBundle, currentSettings: &mutableSettings, iptvStore: store)
+                    userStore.applyMergedSyncBundle(workingBundle, currentSettings: &mutableSettings, iptvStore: store)
                     anyLocalChange = true
                 }
                 syncedPeers.append(peer.name)
@@ -5922,7 +5917,7 @@ final class NearbyProviderSync {
                 ? "Saved to iCloud · No nearby devices awake"
                 : "No nearby devices awake on Wi-Fi"
         } else {
-            lastSyncSummary = "Up to date"
+            lastSyncSummary = "No nearby device with the same provider answered. Update OzOTV on all your devices."
         }
     }
 
