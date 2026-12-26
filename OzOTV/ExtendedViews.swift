@@ -447,6 +447,20 @@ enum OzVLCPlayerConfig {
     private nonisolated(unsafe) static var offMainDeinitSentinelKey: UInt8 = 0
     #endif
 
+    private nonisolated(unsafe) static var eventsHandlerKey: UInt8 = 0
+
+    /// Always create players here. When a player is deallocated, VLCKit frees the object that receives libvlc's events
+    /// before it shuts libvlc down, so a late event crashes. Associated objects are released only after that shutdown,
+    /// which keeps the receiver alive long enough. It holds the player weakly, so late events do nothing.
+    @MainActor
+    static func makePlayer() -> VLCMediaPlayer {
+        let player = VLCMediaPlayer()
+        let handler = class_getInstanceVariable(VLCMediaPlayer.self, "_eventsHandler").flatMap { object_getIvar(player, $0) }
+        assert(handler != nil, "VLCKit no longer has _eventsHandler; check whether this workaround is still needed")
+        objc_setAssociatedObject(player, &eventsHandlerKey, handler, .OBJC_ASSOCIATION_RETAIN)
+        return player
+    }
+
     private nonisolated static let retirementQueue = DispatchQueue(label: "com.ozotv.vlc.retire", qos: .utility)
     private nonisolated static let retirementGroup = DispatchGroup()
     private nonisolated static let pendingRetirementsLock = OSAllocatedUnfairLock(initialState: 0)
@@ -474,13 +488,6 @@ enum OzVLCPlayerConfig {
         adjustPendingRetirements(1)
         retirementGroup.enter()
         retirementQueue.async {
-            defer {
-                adjustPendingRetirements(-1)
-                retirementGroup.leave()
-                DispatchQueue.main.async {
-                    drawableBox.value = nil
-                }
-            }
             if let owned = playerBox.value {
                 // `drawable = nil` uses dispatch_sync on VLCKit's internal queue, draining any
                 // queued async `play()` before calling `stop()`. Avoid touching `media = nil`
@@ -488,7 +495,38 @@ enum OzVLCPlayerConfig {
                 owned.drawable = nil
                 owned.stop()
             }
-            playerBox.value = nil
+            releaseOnceStopped(playerBox, drawable: drawableBox)
+        }
+    }
+
+    /// `stop()` returns at once, but libvlc's threads keep sending events until the stream has closed. Releasing the player
+    /// before then can leave one of those threads to deallocate it, and VLCKit aborts.
+    private nonisolated static func releaseOnceStopped(
+        _ playerBox: UncheckedBox<VLCMediaPlayer?>,
+        drawable: UncheckedBox<AnyObject?>? = nil,
+        idleChecks: Int = 0
+    ) {
+        retirementQueue.asyncAfter(deadline: .now() + .milliseconds(50)) {
+            let state = playerBox.value?.state
+            guard state == .stopped || state == .error || state == nil else {
+                releaseOnceStopped(playerBox, drawable: drawable)
+                return
+            }
+            // A second look covers a stream that was closed before libvlc had reported it as opening.
+            guard idleChecks > 0 else {
+                releaseOnceStopped(playerBox, drawable: drawable, idleChecks: 1)
+                return
+            }
+            adjustPendingRetirements(-1)
+            retirementGroup.leave()
+            // The connection is closed, but the last event may still be finishing.
+            retirementQueue.asyncAfter(deadline: .now() + 1) {
+                playerBox.value = nil
+                // Last, so the video view is always released on the main thread.
+                DispatchQueue.main.async {
+                    drawable?.value = nil
+                }
+            }
         }
     }
 
@@ -498,16 +536,12 @@ enum OzVLCPlayerConfig {
         adjustPendingRetirements(1)
         retirementGroup.enter()
         retirementQueue.async {
-            defer {
-                adjustPendingRetirements(-1)
-                retirementGroup.leave()
-            }
             if let owned = playerBox.value {
                 owned.delegate = nil
                 owned.drawable = nil
                 owned.stop()
             }
-            playerBox.value = nil
+            releaseOnceStopped(playerBox)
         }
     }
 
@@ -610,7 +644,7 @@ final class OzVLCPlayerBox: ObservableObject {
     var lastState: VLCMediaPlayerState { delegateProxy.lastState }
 
     init() {
-        let created = VLCMediaPlayer()
+        let created = OzVLCPlayerConfig.makePlayer()
         let proxy = OzVLCPlayerDelegateProxy(generation: 1)
         created.delegate = proxy
         self.player = created
@@ -647,7 +681,7 @@ final class OzVLCPlayerBox: ObservableObject {
         if playedPlayerForDeinit != nil || player.media != nil {
             let outgoing = player
             playedPlayerForDeinit = nil
-            let freshPlayer = VLCMediaPlayer()
+            let freshPlayer = OzVLCPlayerConfig.makePlayer()
             let freshProxy = OzVLCPlayerDelegateProxy(generation: generation)
             freshPlayer.delegate = freshProxy
             self.player = freshPlayer
