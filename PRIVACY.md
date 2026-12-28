@@ -1,6 +1,6 @@
 # Privacy Policy — OzOTV IPTV Player
 
-**Effective Date:** December 3, 2026  
+**Effective Date:** December 28, 2026  
 **Developer:** Sakr Omera
 
 OzOTV IPTV Player ("OzOTV") is a standalone media player for Apple TV, iPhone, iPad, and Android (Phones, Tablets, Android TV, and Car Infotainment). Your privacy is built in by design: **OzOTV does not collect, sell, share, or track personal data.**
@@ -8,7 +8,7 @@ OzOTV IPTV Player ("OzOTV") is a standalone media player for Apple TV, iPhone, i
 ---
 
 ## 1. Data We Collect
-**None.** OzOTV does not collect personal information, usage analytics, crash telemetry, advertising identifiers, or tracking data. There are no third-party ad SDKs or analytics SDKs in the app.
+**None.** OzOTV does not collect personal information, usage analytics, crash telemetry, advertising identifiers, or tracking data. There are no third-party ad SDKs or analytics SDKs in the app. From version 2.2, YouTube trailers play in YouTube's own player, which collects some data itself. Section 5 explains what.
 
 ## 2. On-Device Storage
 To provide core media player features, OzOTV stores the following data **locally on your device**:
@@ -28,6 +28,12 @@ When you use iPhone QR setup or local Wi-Fi transfer to configure an Apple TV, o
 - **Your Configured Provider:** Live TV, Movies, Series, and EPG requests are sent directly from your device to the Xtream-compatible server you configure. Your use of that server is subject to your provider's privacy policy.
 - **Public Metadata & Channel Logos:** To enrich title details and channel logos, OzOTV may send non-personal title or channel names to public metadata endpoints (such as Wikipedia, IMDb suggestion lookup, Screenwise, and `iptv-org` channel/logo lists). No user accounts, credentials, or device identifiers are sent.
 - **Subtitle Search:** When you search for subtitles in the player, OzOTV sends the title, season, and episode number to OpenSubtitles.
+- **Trailers (version 2.2 and later):**
+  - **Finding one:** When you open a movie or series, OzOTV may send its IMDb ID to KinoCheck, which [keeps the request's IP address for 60 days](https://kinocheck.com/api-terms-of-use). It may also ask YouTube whether a trailer is available.
+  - **Playing one from YouTube:** On iPhone and iPad, OzOTV uses YouTube API Services to play YouTube trailers in YouTube's own player, in its privacy-enhanced mode. While a trailer plays, YouTube receives your IP address, your device type, what you watch and for how long, and the playback quality. YouTube may show ads. It may also store cookies or similar data, which OzOTV deletes when you close the trailer. By playing a YouTube trailer, you agree to [YouTube's Terms of Service](https://www.youtube.com/t/terms). The [Google Privacy Policy](https://policies.google.com/privacy) explains how Google uses this information.
+  - **On Apple TV:** YouTube trailers show a code that opens them on your iPhone.
+  - **Other trailers:** Trailers that your provider or Demo Streams supply as a video file play directly from that server.
+  - **Kids profiles:** OzOTV doesn't look up or play YouTube trailers in a Kids profile.
 - **Optional Trakt.tv Scrobbling:** If you explicitly connect a Trakt.tv account in Settings, OzOTV sends watched movie/episode titles, IDs, and playback progress directly to Trakt using your Trakt account token. Disconnecting Trakt stops all reporting immediately.
 - **Demo Streams:** If you choose **Try Demo Streams**, playback connects directly to public Apple HLS test streams and Blender Foundation open-source demo media hosts.
 
